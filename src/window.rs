@@ -708,6 +708,7 @@ pub(crate) struct DeferredDraw {
 }
 
 pub(crate) struct Frame {
+    pub(crate) semantic_paint: Vec<crate::accessibility::SemanticPaint>,
     pub(crate) focus: Option<FocusId>,
     pub(crate) window_active: bool,
     pub(crate) element_states: FxHashMap<(GlobalElementId, TypeId), ElementStateBox>,
@@ -748,12 +749,14 @@ pub(crate) struct PaintIndex {
     cursor_styles_index: usize,
     accessed_element_states_index: usize,
     tab_handle_index: usize,
+    semantic_index: usize,
     line_layout_index: LineLayoutIndex,
 }
 
 impl Frame {
     pub(crate) fn new(dispatch_tree: DispatchTree) -> Self {
         Frame {
+            semantic_paint: Vec::new(),
             focus: None,
             window_active: false,
             element_states: FxHashMap::default(),
@@ -789,6 +792,7 @@ impl Frame {
         self.input_handlers.clear();
         self.tooltip_requests.clear();
         self.cursor_styles.clear();
+        self.semantic_paint.clear();
         self.hitboxes.clear();
         self.window_control_hitboxes.clear();
         self.deferred_draws.clear();
@@ -866,6 +870,7 @@ enum InputModality {
 
 /// Holds the state for a specific window.
 pub struct Window {
+    accessibility: crate::accessibility::AccessibilityTree,
     pub(crate) handle: AnyWindowHandle,
     pub(crate) invalidator: WindowInvalidator,
     pub(crate) removed: bool,
@@ -1250,6 +1255,24 @@ impl Window {
                     .log_err();
             }
         }));
+        platform_window.on_accessibility_action({
+            let mut cx = cx.to_async();
+            Box::new(move |request| {
+                handle
+                    .update(&mut cx, |_, window, cx| {
+                        if let Some(element) = window.accessibility.target(&request) {
+                            if request.action == accesskit::Action::Focus
+                                && let Some(focus) = &element.focus
+                            {
+                                focus.focus(window);
+                            } else if let Some(handler) = &element.action {
+                                handler(&request, window, cx);
+                            }
+                        }
+                    })
+                    .log_err();
+            })
+        });
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
@@ -1347,6 +1370,7 @@ impl Window {
             layout_engine: Some(TaffyLayoutEngine::new()),
             root: None,
             element_id_stack: SmallVec::default(),
+            accessibility: Default::default(),
             text_style_stack: Vec::new(),
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
@@ -1425,6 +1449,18 @@ pub struct ContentMask<P: Clone + Debug + Default + PartialEq> {
 }
 
 impl ContentMask<Pixels> {
+    /// The mask is in screen space, so clip after transforming the element.
+    pub(crate) fn visible_bounds(
+        &self,
+        bounds: Bounds<Pixels>,
+        transform: TransformationMatrix,
+        scale_factor: f32,
+    ) -> Bounds<ScaledPixels> {
+        transform
+            .bounding_box(&bounds.scale(scale_factor))
+            .intersect(&self.bounds.scale(scale_factor))
+    }
+
     /// Scale the content mask's pixel units by the given scaling factor.
     pub fn scale(&self, factor: f32) -> ContentMask<ScaledPixels> {
         ContentMask {
@@ -2256,6 +2292,21 @@ impl Window {
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.next_frame.clear();
+        let viewport = self.viewport_size();
+        let scale = self.scale_factor() as f64;
+        if let Some(update) = self.accessibility.update(
+            &self.rendered_frame.semantic_paint,
+            self.rendered_frame.focus,
+            accesskit::Rect::new(
+                0.,
+                0.,
+                f64::from(viewport.width.0),
+                f64::from(viewport.height.0),
+            ),
+            scale,
+        ) {
+            self.platform_window.update_accessibility(update);
+        }
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
 
@@ -2646,11 +2697,16 @@ impl Window {
             cursor_styles_index: self.next_frame.cursor_styles.len(),
             accessed_element_states_index: self.next_frame.accessed_element_states.len(),
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
+            semantic_index: self.next_frame.semantic_paint.len(),
             line_layout_index: self.text_system.layout_index(),
         }
     }
 
     pub(crate) fn reuse_paint(&mut self, range: Range<PaintIndex>) {
+        self.next_frame.semantic_paint.extend_from_slice(
+            &self.rendered_frame.semantic_paint
+                [range.start.semantic_index..range.end.semantic_index],
+        );
         self.next_frame.cursor_styles.extend(
             self.rendered_frame.cursor_styles
                 [range.start.cursor_styles_index..range.end.cursor_styles_index]
@@ -3169,16 +3225,11 @@ impl Window {
     pub fn paint_layer<R>(&mut self, bounds: Bounds<Pixels>, f: impl FnOnce(&mut Self) -> R) -> R {
         self.invalidator.debug_assert_paint();
 
-        let scale_factor = self.scale_factor();
-        let content_mask = self.content_mask().scale(scale_factor);
-        // Порядок примитивов сцена считает по их рамкам на экране, после преобразования
-        // элемента, и маска задана там же. Рамка слоя до преобразования разошлась бы с
-        // ними: слой строки масштабированной карточки не пересёкся бы с её фоном в
-        // BoundsTree и рисовался бы под ним.
-        let clipped_bounds = self
-            .element_transform()
-            .bounding_box(&bounds.scale(scale_factor))
-            .intersect(&content_mask.bounds);
+        let clipped_bounds = self.content_mask().visible_bounds(
+            bounds,
+            self.element_transform(),
+            self.scale_factor(),
+        );
         if !clipped_bounds.is_empty() {
             self.next_frame.scene.push_layer(clipped_bounds);
         }

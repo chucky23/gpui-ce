@@ -6,6 +6,8 @@
 
 extern crate self as gpui;
 
+mod accessibility;
+pub use accesskit;
 #[macro_use]
 mod action;
 mod app;

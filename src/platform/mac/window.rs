@@ -1,3 +1,4 @@
+use super::accessibility::MacAccessibility;
 use super::{BoolExt, MacDisplay, NSRange, NSStringExt, ns_string, renderer};
 use crate::{
     AnyWindowHandle, Bounds, Capslock, DisplayLink, ExternalPaths, FileDropEvent,
@@ -110,9 +111,13 @@ unsafe fn build_classes() {
         PANEL_CLASS = build_window_class("GPUIPanel", class!(NSPanel));
         VIEW_CLASS = {
             let mut decl = ClassDecl::new("GPUIView", class!(NSView)).unwrap();
+            super::accessibility::register(&mut decl);
             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
             unsafe {
-                decl.add_method(sel!(dealloc), dealloc_view as extern "C" fn(&Object, Sel));
+                decl.add_method(
+                    sel!(dealloc),
+                    dealloc_view as extern "C" fn(&mut Object, Sel),
+                );
 
                 decl.add_method(
                     sel!(performKeyEquivalent:),
@@ -505,6 +510,7 @@ struct MacWindowState {
     executor: ForegroundExecutor,
     native_window: id,
     native_view: NonNull<Object>,
+    accessibility: std::rc::Weak<MacAccessibility>,
     blurred_view: Option<id>,
     display_link: Option<DisplayLink>,
     idle_wake_link: Option<IdleWakeLink>,
@@ -709,7 +715,7 @@ impl MacWindowState {
 
 unsafe impl Send for MacWindowState {}
 
-pub(crate) struct MacWindow(Arc<Mutex<MacWindowState>>);
+pub(crate) struct MacWindow(Arc<Mutex<MacWindowState>>, Rc<MacAccessibility>);
 
 impl MacWindow {
     pub fn open(
@@ -826,11 +832,14 @@ impl MacWindow {
             let native_view = NSView::initWithFrame_(native_view, NSView::bounds(content_view));
             assert!(!native_view.is_null());
 
-            let mut window = Self(Arc::new(Mutex::new(MacWindowState {
+            let accessibility = MacAccessibility::new(native_view.cast(), executor.clone());
+            super::accessibility::attach(native_view, accessibility.clone());
+            let state = Arc::new(Mutex::new(MacWindowState {
                 handle,
                 executor,
                 native_window,
                 native_view: NonNull::new_unchecked(native_view),
+                accessibility: Rc::downgrade(&accessibility),
                 blurred_view: None,
                 display_link: None,
                 idle_wake_link: None,
@@ -875,7 +884,8 @@ impl MacWindow {
                 last_requested_trace_display_tick: None,
                 #[cfg(not(feature = "macos-blade"))]
                 frame_waits_for_drawable: false,
-            })));
+            }));
+            let mut window = Self(state, accessibility);
 
             (*native_window).set_ivar(
                 WINDOW_STATE_IVAR,
@@ -1551,6 +1561,14 @@ impl PlatformWindow for MacWindow {
         self.0.as_ref().lock().event_callback = Some(callback);
     }
 
+    fn update_accessibility(&self, tree: accesskit::TreeUpdate) {
+        self.1.update(tree);
+    }
+
+    fn on_accessibility_action(&self, callback: Box<dyn FnMut(accesskit::ActionRequest)>) {
+        self.1.on_action(callback);
+    }
+
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
         self.0.as_ref().lock().activate_callback = Some(callback);
     }
@@ -1884,8 +1902,9 @@ extern "C" fn dealloc_window(this: &Object, _: Sel) {
     }
 }
 
-extern "C" fn dealloc_view(this: &Object, _: Sel) {
+extern "C" fn dealloc_view(this: &mut Object, _: Sel) {
     unsafe {
+        super::accessibility::detach(this);
         drop_window_state(this);
         let _: () = msg_send![super(this, class!(NSView)), dealloc];
     }
@@ -2376,7 +2395,11 @@ extern "C" fn window_did_change_key_status(this: &Object, selector: Sel, _: id) 
     }
 
     let executor = lock.executor.clone();
+    let accessibility = lock.accessibility.upgrade();
     drop(lock);
+    if let Some(accessibility) = accessibility {
+        accessibility.set_window_focus(is_active);
+    }
 
     // When a window becomes active, trigger an immediate synchronous frame request to prevent
     // tab flicker when switching between windows in native tabs mode.

@@ -1079,6 +1079,35 @@ pub trait InteractiveElement: Sized {
 /// A trait for elements that want to use the standard GPUI interactivity features
 /// that require state.
 pub trait StatefulInteractiveElement: InteractiveElement {
+    /// Publishes a semantic node for this element. GPUI provides the node ID,
+    /// bounds, child relationships, and focus from the painted element tree.
+    /// Keep the element ID stable as its label, selection, or value changes.
+    ///
+    /// ```
+    /// use gpui::{accesskit::{Action, Node, Role, Toggled}, div, prelude::*};
+    ///
+    /// let mut node = Node::new(Role::RadioButton);
+    /// node.set_label("Compact");
+    /// node.set_toggled(Toggled::False);
+    /// node.add_action(Action::Click);
+    /// let radio = div().id("compact").accessibility(node)
+    ///     .on_accessibility_action(|_, _, _| { /* select this value */ });
+    /// ```
+    fn accessibility(mut self, node: accesskit::Node) -> Self {
+        self.interactivity().semantic_node = Some(Box::new(node));
+        self
+    }
+
+    /// Handles supported actions requested by assistive technology.
+    /// Advertise each supported action on the node passed to `accessibility`.
+    fn on_accessibility_action(
+        mut self,
+        callback: impl Fn(&accesskit::ActionRequest, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().semantic_action = Some(Rc::new(callback));
+        self
+    }
+
     /// Set this element to focusable.
     fn focusable(mut self) -> Self {
         self.interactivity().focusable = true;
@@ -1589,6 +1618,8 @@ impl IntoElement for Div {
 /// interactivity in the `Div` element.
 #[derive(Default)]
 pub struct Interactivity {
+    pub(crate) semantic_node: Option<Box<accesskit::Node>>,
+    pub(crate) semantic_action: Option<crate::accessibility::ActionCallback>,
     /// The element ID of the element. In id is required to support a stateful subset of the interactivity such as on_click.
     pub element_id: Option<ElementId>,
     /// Whether the element was clicked. This will only be present after layout.
@@ -2037,7 +2068,27 @@ impl Interactivity {
                                             }
 
                                             self.paint_keyboard_listeners(window, cx);
+                                            let semantic = if let (Some(id), Some(node)) =
+                                                (global_id, self.semantic_node.take())
+                                                && style.display != Display::None
+                                            {
+                                                window.begin_semantic_element(
+                                                    id.clone(),
+                                                    *node,
+                                                    bounds,
+                                                    self.tracked_focus_handle.clone(),
+                                                    self.semantic_action.take(),
+                                                );
+                                                true
+                                            } else {
+                                                false
+                                            };
                                             f(&style, window, cx);
+                                            if semantic {
+                                                window.next_frame.semantic_paint.push(
+                                                    crate::accessibility::SemanticPaint::Exit,
+                                                );
+                                            }
 
                                             if let Some(_hitbox) = hitbox {
                                                 #[cfg(any(

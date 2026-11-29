@@ -508,6 +508,8 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Requests a frame without waiting for the platform's next display refresh callback.
     fn request_frame(&self) {}
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
+    fn update_accessibility(&self, _tree: accesskit::TreeUpdate) {}
+    fn on_accessibility_action(&self, _callback: Box<dyn FnMut(accesskit::ActionRequest)>) {}
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);

@@ -1,0 +1,250 @@
+//! Semantic elements collected in paint order for the platform accessibility tree.
+
+use std::rc::Rc;
+
+use accesskit::{
+    Action, ActionRequest, Affine, Node, NodeId, Rect, Role, Tree, TreeId, TreeUpdate,
+};
+use collections::FxHashMap;
+
+use crate::{App, Bounds, FocusHandle, FocusId, GlobalElementId, Pixels, Window};
+
+pub(crate) type ActionCallback = Rc<dyn Fn(&ActionRequest, &mut Window, &mut App)>;
+
+#[derive(Clone)]
+pub(crate) enum SemanticPaint {
+    Enter(Rc<SemanticElement>),
+    Exit,
+}
+
+pub(crate) struct SemanticElement {
+    pub key: GlobalElementId,
+    pub node: Node,
+    pub focus: Option<FocusHandle>,
+    pub action: Option<ActionCallback>,
+}
+
+fn logical_rect(bounds: Bounds<crate::ScaledPixels>, scale: f32) -> Rect {
+    if bounds.is_empty() {
+        return Rect::ZERO;
+    }
+    Rect::new(
+        (bounds.left().0 / scale).into(),
+        (bounds.top().0 / scale).into(),
+        (bounds.right().0 / scale).into(),
+        (bounds.bottom().0 / scale).into(),
+    )
+}
+
+impl Window {
+    pub(crate) fn begin_semantic_element(
+        &mut self,
+        key: GlobalElementId,
+        mut node: Node,
+        bounds: Bounds<Pixels>,
+        focus: Option<FocusHandle>,
+        action: Option<ActionCallback>,
+    ) {
+        let scale = self.scale_factor();
+        let visible = self
+            .content_mask()
+            .visible_bounds(bounds, self.element_transform(), scale);
+        node.set_bounds(logical_rect(visible, scale));
+        let element = SemanticElement {
+            key,
+            node,
+            focus,
+            action,
+        };
+        self.next_frame
+            .semantic_paint
+            .push(SemanticPaint::Enter(Rc::new(element)));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct AccessibilityTree {
+    next_id: u64,
+    ids: FxHashMap<GlobalElementId, NodeId>,
+    handlers: FxHashMap<NodeId, Rc<SemanticElement>>,
+    previous: Option<TreeUpdate>,
+}
+
+impl AccessibilityTree {
+    pub fn update(
+        &mut self,
+        elements: &[SemanticPaint],
+        focused: Option<FocusId>,
+        viewport: Rect,
+        scale: f64,
+    ) -> Option<TreeUpdate> {
+        let root = NodeId(0);
+        let mut root_node = Node::new(Role::Window);
+        root_node.set_bounds(viewport);
+        root_node.set_transform(Affine::scale(scale));
+        let mut nodes = vec![(root, root_node)];
+        let mut parents = vec![(0, false)];
+        let mut live_ids = FxHashMap::default();
+        self.handlers.clear();
+        let mut focus = root;
+        for event in elements {
+            match event {
+                SemanticPaint::Enter(element) => {
+                    let id = self.ids.remove(&element.key).unwrap_or_else(|| {
+                        self.next_id += 1;
+                        NodeId(self.next_id)
+                    });
+                    live_ids.insert(element.key.clone(), id);
+                    let mut node = element.node.clone();
+                    node.clear_children();
+                    if let Some(&(parent, ancestor_blocked)) = parents.last() {
+                        let blocked = ancestor_blocked || node.is_disabled() || node.is_hidden();
+                        if !blocked {
+                            if let Some(handle) = &element.focus {
+                                node.add_action(Action::Focus);
+                                if focused == Some(handle.id) {
+                                    focus = id;
+                                }
+                            }
+                            self.handlers.insert(id, element.clone());
+                        }
+                        nodes[parent].1.push_child(id);
+                        parents.push((nodes.len(), blocked));
+                        nodes.push((id, node));
+                    }
+                }
+                SemanticPaint::Exit => {
+                    parents.pop();
+                }
+            }
+        }
+        self.ids = live_ids;
+        let tree = TreeUpdate {
+            nodes,
+            tree: Some(Tree::new(root)),
+            tree_id: TreeId::ROOT,
+            focus,
+        };
+        if self.previous.as_ref() == Some(&tree) {
+            return None;
+        }
+        self.previous = Some(tree.clone());
+        Some(tree)
+    }
+
+    pub fn target(&self, request: &ActionRequest) -> Option<Rc<SemanticElement>> {
+        if request.target_tree != TreeId::ROOT {
+            return None;
+        }
+        let element = self.handlers.get(&request.target_node)?;
+        (element.node.supports_action(request.action)
+            || (request.action == Action::Focus && element.focus.is_some()))
+        .then(|| element.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ElementId;
+    use std::sync::Arc;
+
+    fn enter(key: &'static str, node: Node) -> SemanticPaint {
+        SemanticPaint::Enter(Rc::new(SemanticElement {
+            key: GlobalElementId(Arc::from([ElementId::from(key)])),
+            focus: None,
+            action: None,
+            node,
+        }))
+    }
+
+    fn click(id: NodeId) -> ActionRequest {
+        ActionRequest {
+            action: Action::Click,
+            target_tree: TreeId::ROOT,
+            target_node: id,
+            data: None,
+        }
+    }
+
+    #[test]
+    fn retina_transformed_elements_are_clipped_in_screen_space() {
+        use crate::{ContentMask, TransformationMatrix, point, px, size};
+
+        let bounds =
+            |x, y, width, height| Bounds::new(point(px(x), px(y)), size(px(width), px(height)));
+        let mask = ContentMask {
+            bounds: bounds(0., 0., 100., 60.),
+        };
+        let transform = TransformationMatrix {
+            rotation_scale: [[2., 0.], [0., 2.]],
+            translation: [-160., 10.],
+        };
+        let rect = |bounds, transform| logical_rect(mask.visible_bounds(bounds, transform, 2.), 2.);
+        assert_eq!(
+            rect(bounds(80., 10., 40., 20.), transform),
+            Rect::new(80., 25., 100., 60.)
+        );
+        assert_eq!(rect(bounds(0., 10., 30., 20.), transform), Rect::ZERO);
+
+        let moved_into_view = TransformationMatrix {
+            translation: [-320., 10.],
+            ..transform
+        };
+        assert_eq!(
+            rect(bounds(115., 10., 10., 10.), moved_into_view),
+            Rect::new(70., 25., 90., 45.)
+        );
+    }
+
+    #[test]
+    fn replay_preserves_identity_and_removal_discards_stale_actions() {
+        let mut tree = AccessibilityTree::default();
+        let mut button = Node::new(Role::Button);
+        button.add_action(Action::Click);
+        let group = enter("group", Node::new(Role::Group));
+        let original = [
+            group.clone(),
+            enter("one", button.clone()),
+            SemanticPaint::Exit,
+            SemanticPaint::Exit,
+        ];
+        let initial = tree.update(&original, None, Rect::ZERO, 2.0).unwrap();
+        let group_id = initial.nodes[1].0;
+        let button_id = initial.nodes[2].0;
+        assert_eq!(initial.nodes[0].1.children(), &[group_id]);
+        assert_eq!(initial.nodes[1].1.children(), &[button_id]);
+        assert_eq!(initial.nodes[0].1.transform(), Some(&Affine::scale(2.0)));
+        assert!(tree.target(&click(button_id)).is_some());
+        assert!(tree.update(&original, None, Rect::ZERO, 2.0).is_none());
+
+        button.set_disabled();
+        let disabled = [
+            group.clone(),
+            enter("one", button.clone()),
+            SemanticPaint::Exit,
+            SemanticPaint::Exit,
+        ];
+        let updated = tree.update(&disabled, None, Rect::ZERO, 2.0).unwrap();
+        assert_eq!(updated.nodes[2].0, button_id);
+        assert!(tree.target(&click(button_id)).is_none());
+
+        let mut hidden_group = Node::new(Role::Group);
+        hidden_group.set_hidden();
+        let hidden = [
+            enter("group", hidden_group),
+            original[1].clone(),
+            SemanticPaint::Exit,
+            SemanticPaint::Exit,
+        ];
+        tree.update(&hidden, None, Rect::ZERO, 2.0);
+        assert!(tree.target(&click(button_id)).is_none());
+
+        tree.update(&[], None, Rect::ZERO, 2.0);
+        let replaced = tree.update(&original, None, Rect::ZERO, 2.0).unwrap();
+        let new_id = replaced.nodes[2].0;
+        assert_ne!(new_id, button_id);
+        assert!(tree.target(&click(button_id)).is_none());
+        assert!(tree.target(&click(new_id)).is_some());
+    }
+}
