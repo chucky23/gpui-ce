@@ -1223,6 +1223,7 @@ pub(crate) struct PolychromeSprite {
     pub pad: u32, // align to 8 bytes
     pub grayscale: bool,
     pub opacity: f32,
+    pub texture_region: Bounds<f32>,
     pub bounds: Bounds<ScaledPixels>,
     pub content_mask: ContentMask<ScaledPixels>,
     pub corner_radii: Corners<ScaledPixels>,

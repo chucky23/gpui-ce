@@ -705,7 +705,9 @@ vertex PolychromeSpriteVertexOutput polychrome_sprite_vertex(
       to_device_position_transformed(unit_vertex, sprite.bounds, sprite.transformation, viewport);
   float4 clip_distance = distance_from_clip_rect_transformed(unit_vertex, sprite.bounds,
                                                  sprite.content_mask.bounds, sprite.transformation);
-  float2 tile_position = to_tile_position(unit_vertex, sprite.tile, atlas_size);
+  float2 source_vertex = float2(sprite.texture_region.origin.x, sprite.texture_region.origin.y)
+                       + unit_vertex * float2(sprite.texture_region.size.width, sprite.texture_region.size.height);
+  float2 tile_position = to_tile_position(source_vertex, sprite.tile, atlas_size);
   return PolychromeSpriteVertexOutput{
       device_position,
       tile_position,

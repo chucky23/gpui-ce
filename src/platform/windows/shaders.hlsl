@@ -1130,10 +1130,12 @@ struct PolychromeSprite {
     uint pad;
     uint grayscale;
     float opacity;
+    Bounds texture_region;
     Bounds bounds;
     Bounds content_mask;
     Corners corner_radii;
     AtlasTile tile;
+    TransformationMatrix transformation;
 };
 
 struct PolychromeSpriteVertexOutput {
@@ -1157,7 +1159,7 @@ PolychromeSpriteVertexOutput polychrome_sprite_vertex(uint vertex_id: SV_VertexI
     float4 device_position = to_device_position(unit_vertex, sprite.bounds);
     float4 clip_distance = distance_from_clip_rect(unit_vertex, sprite.bounds,
                                                     sprite.content_mask);
-    float2 tile_position = to_tile_position(unit_vertex, sprite.tile);
+    float2 tile_position = to_tile_position(sprite.texture_region.origin + unit_vertex * sprite.texture_region.size, sprite.tile);
 
     PolychromeSpriteVertexOutput output;
     output.position = device_position;

@@ -3525,6 +3525,7 @@ impl Window {
                 order: 0,
                 pad: 0,
                 grayscale: false,
+                texture_region: Bounds::new(point(0., 0.), size(1., 1.)),
                 bounds,
                 corner_radii: Default::default(),
                 content_mask,
@@ -3614,10 +3615,24 @@ impl Window {
         frame_index: usize,
         grayscale: bool,
     ) -> Result<()> {
-        self.invalidator.debug_assert_paint();
+        self.paint_image_in_frame(bounds, bounds, corner_radii, data, frame_index, grayscale)
+    }
 
+    pub(crate) fn paint_image_in_frame(
+        &mut self,
+        frame: Bounds<Pixels>,
+        raster: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        data: Arc<RenderImage>,
+        frame_index: usize,
+        grayscale: bool,
+    ) -> Result<()> {
+        self.invalidator.debug_assert_paint();
+        let Some((visible, texture_region)) = image_region(frame, raster) else {
+            return Ok(());
+        };
         let scale_factor = self.scale_factor();
-        let bounds = bounds.scale(scale_factor);
+        let bounds = visible.scale(scale_factor);
         let params = RenderImageParams {
             image_id: data.id,
             frame_index,
@@ -3644,6 +3659,7 @@ impl Window {
             order: 0,
             pad: 0,
             grayscale,
+            texture_region,
             bounds: bounds
                 .map_origin(|origin| origin.floor())
                 .map_size(|size| size.ceil()),
@@ -5656,6 +5672,30 @@ pub fn outline(
     }
 }
 
+// Нормализованные координаты сохраняют дробные тексели на границе кадрирования.
+fn image_region(
+    frame: Bounds<Pixels>,
+    raster: Bounds<Pixels>,
+) -> Option<(Bounds<Pixels>, Bounds<f32>)> {
+    let visible = frame.intersect(&raster);
+    if !(visible.size.width > px(0.)
+        && visible.size.height > px(0.)
+        && raster.size.width > px(0.)
+        && raster.size.height > px(0.))
+    {
+        return None;
+    }
+    let start = visible.origin - raster.origin;
+    let texture_region = Bounds::new(
+        point(start.x / raster.size.width, start.y / raster.size.height),
+        size(
+            visible.size.width / raster.size.width,
+            visible.size.height / raster.size.height,
+        ),
+    );
+    Some((visible, texture_region))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5664,6 +5704,33 @@ mod tests {
         Drawable, IntoElement, MonochromeSprite, ParentElement, PrimitiveBatch, Styled,
         TestAppContext, TileId, VisualTestContext, canvas, div, hsla, px,
     };
+
+    #[test]
+    fn image_cover_samples_fractional_texels_in_the_visible_frame() {
+        let rect = |x, y, w, h| Bounds::new(point(px(x), px(y)), size(px(w), px(h)));
+        let frame = rect(0., 0., 1., 1.);
+        for (raster, expected) in [
+            (frame, Bounds::new(point(0., 0.), size(1., 1.))),
+            (
+                rect(-1.5, 0., 4., 1.),
+                Bounds::new(point(0.375, 0.), size(0.25, 1.)),
+            ),
+            (
+                rect(0., -1.5, 1., 4.),
+                Bounds::new(point(0., 0.375), size(1., 0.25)),
+            ),
+        ] {
+            assert_eq!(image_region(frame, raster), Some((frame, expected)));
+        }
+        let contained = rect(0.25, 0., 0.5, 1.);
+        assert_eq!(
+            image_region(frame, contained),
+            Some((contained, Bounds::new(point(0., 0.), size(1., 1.))))
+        );
+        assert!(image_region(frame, rect(2., 0., 1., 1.)).is_none());
+        assert!(image_region(frame, rect(0., 0., 0., 1.)).is_none());
+        assert!(image_region(rect(0., 0., 1., 0.), frame).is_none());
+    }
 
     /// Перекрывающиеся слои цвета и треугольников, часть вершин которых лежит за маской.
     /// Координаты кратны четверти пикселя: на них `Bounds::union` в `push_triangle` не

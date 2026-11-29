@@ -469,12 +469,17 @@ impl Element for Img {
                         .style
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
+                    let frame = match self.style.object_fit {
+                        ObjectFit::Cover => bounds,
+                        _ => new_bounds,
+                    };
                     let corner_radii = style
                         .corner_radii
                         .to_pixels(window.rem_size())
-                        .clamp_radii_for_quad_size(new_bounds.size);
+                        .clamp_radii_for_quad_size(frame.size);
                     window
-                        .paint_image(
+                        .paint_image_in_frame(
+                            frame,
                             new_bounds,
                             corner_radii,
                             data,
