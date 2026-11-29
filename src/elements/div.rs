@@ -1324,6 +1324,13 @@ pub struct Div {
 }
 
 impl Div {
+    /// Publishes a semantic node at this position among its anonymous siblings.
+    /// Use stable element IDs for items in lists that can be inserted, removed, or reordered.
+    pub fn accessibility(mut self, node: accesskit::Node) -> Self {
+        self.interactivity.semantic_node = Some(Box::new(node));
+        self
+    }
+
     /// Marks this `Div` as the Canvas subtree root for frame-trace correlation.
     #[cfg(feature = "frame-trace")]
     pub fn frame_trace_canvas_root(
@@ -2068,12 +2075,12 @@ impl Interactivity {
                                             }
 
                                             self.paint_keyboard_listeners(window, cx);
-                                            let semantic = if let (Some(id), Some(node)) =
-                                                (global_id, self.semantic_node.take())
+                                            let semantic = if let Some(node) =
+                                                self.semantic_node.take()
                                                 && style.display != Display::None
                                             {
                                                 window.begin_semantic_element(
-                                                    id.clone(),
+                                                    global_id,
                                                     *node,
                                                     bounds,
                                                     self.tracked_focus_handle.clone(),

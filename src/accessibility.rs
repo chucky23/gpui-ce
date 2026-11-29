@@ -18,7 +18,8 @@ pub(crate) enum SemanticPaint {
 }
 
 pub(crate) struct SemanticElement {
-    pub key: GlobalElementId,
+    pub scope: GlobalElementId,
+    pub anonymous: bool,
     pub node: Node,
     pub focus: Option<FocusHandle>,
     pub action: Option<ActionCallback>,
@@ -39,7 +40,7 @@ fn logical_rect(bounds: Bounds<crate::ScaledPixels>, scale: f32) -> Rect {
 impl Window {
     pub(crate) fn begin_semantic_element(
         &mut self,
-        key: GlobalElementId,
+        key: Option<&GlobalElementId>,
         mut node: Node,
         bounds: Bounds<Pixels>,
         focus: Option<FocusHandle>,
@@ -51,7 +52,10 @@ impl Window {
             .visible_bounds(bounds, self.element_transform(), scale);
         node.set_bounds(logical_rect(visible, scale));
         let element = SemanticElement {
-            key,
+            scope: key
+                .cloned()
+                .unwrap_or_else(|| GlobalElementId(self.element_id_stack.as_slice().into())),
+            anonymous: key.is_none(),
             node,
             focus,
             action,
@@ -62,10 +66,21 @@ impl Window {
     }
 }
 
+#[derive(Clone, Hash, PartialEq, Eq)]
+enum SemanticId {
+    Element(GlobalElementId),
+    Position {
+        scope: GlobalElementId,
+        parent: NodeId,
+        role: Role,
+        index: usize,
+    },
+}
+
 #[derive(Default)]
 pub(crate) struct AccessibilityTree {
     next_id: u64,
-    ids: FxHashMap<GlobalElementId, NodeId>,
+    ids: FxHashMap<SemanticId, NodeId>,
     handlers: FxHashMap<NodeId, Rc<SemanticElement>>,
     previous: Option<TreeUpdate>,
 }
@@ -85,16 +100,33 @@ impl AccessibilityTree {
         let mut nodes = vec![(root, root_node)];
         let mut parents = vec![(0, false)];
         let mut live_ids = FxHashMap::default();
+        let mut positions = FxHashMap::default();
         self.handlers.clear();
         let mut focus = root;
         for event in elements {
             match event {
                 SemanticPaint::Enter(element) => {
-                    let id = self.ids.remove(&element.key).unwrap_or_else(|| {
+                    // Count the final paint stream, including replayed cached subtrees.
+                    let key = if element.anonymous {
+                        let parent = nodes[parents.last().map_or(0, |&(index, _)| index)].0;
+                        let role = element.node.role();
+                        let index = positions.entry((&element.scope, parent, role)).or_insert(0);
+                        let key = SemanticId::Position {
+                            scope: element.scope.clone(),
+                            parent,
+                            role,
+                            index: *index,
+                        };
+                        *index += 1;
+                        key
+                    } else {
+                        SemanticId::Element(element.scope.clone())
+                    };
+                    let id = self.ids.remove(&key).unwrap_or_else(|| {
                         self.next_id += 1;
                         NodeId(self.next_id)
                     });
-                    live_ids.insert(element.key.clone(), id);
+                    live_ids.insert(key, id);
                     let mut node = element.node.clone();
                     node.clear_children();
                     if let Some(&(parent, ancestor_blocked)) = parents.last() {
@@ -151,7 +183,8 @@ mod tests {
 
     fn enter(key: &'static str, node: Node) -> SemanticPaint {
         SemanticPaint::Enter(Rc::new(SemanticElement {
-            key: GlobalElementId(Arc::from([ElementId::from(key)])),
+            scope: GlobalElementId(Arc::from([ElementId::from(key)])),
+            anonymous: false,
             focus: None,
             action: None,
             node,
@@ -165,6 +198,41 @@ mod tests {
             target_node: id,
             data: None,
         }
+    }
+
+    #[test]
+    fn repeated_anonymous_headings_survive_repaint_and_rename() {
+        let heading = |label: &str| {
+            let mut node = Node::new(Role::Heading);
+            node.set_label(label);
+            SemanticPaint::Enter(Rc::new(SemanticElement {
+                scope: GlobalElementId::default(),
+                anonymous: true,
+                focus: None,
+                action: None,
+                node,
+            }))
+        };
+        let pair = |label: &str| {
+            [
+                heading("Quiet interfaces"),
+                SemanticPaint::Exit,
+                heading(label),
+                SemanticPaint::Exit,
+            ]
+        };
+        let mut tree = AccessibilityTree::default();
+        let original = tree
+            .update(&pair("Quiet interfaces"), None, Rect::ZERO, 1.)
+            .unwrap();
+        assert_ne!(original.nodes[1].0, original.nodes[2].0);
+        assert!(
+            tree.update(&pair("Quiet interfaces"), None, Rect::ZERO, 1.)
+                .is_none()
+        );
+        let changed = tree.update(&pair("Renamed"), None, Rect::ZERO, 1.).unwrap();
+        assert_eq!(original.nodes[1].0, changed.nodes[1].0);
+        assert_eq!(original.nodes[2].0, changed.nodes[2].0);
     }
 
     #[test]

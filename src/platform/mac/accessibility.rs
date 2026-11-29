@@ -1,5 +1,5 @@
 use crate::ForegroundExecutor;
-use accesskit::{ActionHandler, ActionRequest, ActivationHandler, TreeUpdate};
+use accesskit::{ActionHandler, ActionRequest, ActivationHandler, Role, TreeUpdate};
 use accesskit_macos::Adapter;
 use cocoa::{
     base::{id, nil},
@@ -84,7 +84,18 @@ impl MacAccessibility {
         self.callback.replace(Some(handler));
     }
 
-    pub(super) fn update(&self, tree: TreeUpdate) {
+    pub(super) fn update(&self, mut tree: TreeUpdate) {
+        // accesskit_macos 0.26 exposes Heading as "Heading", which AppKit
+        // does not recognize. DocSubtitle maps to AXHeading in this adapter.
+        // The platform copy also carries the level as a numeric AXValue.
+        for (_, node) in &mut tree.nodes {
+            if node.role() == Role::Heading {
+                node.set_role(Role::DocSubtitle);
+                if let Some(level) = node.level() {
+                    node.set_numeric_value(level as f64);
+                }
+            }
+        }
         if self.tree.borrow().as_ref() == Some(&tree) {
             return;
         }
