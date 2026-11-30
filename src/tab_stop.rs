@@ -4,12 +4,13 @@ use ::sum_tree::SumTree;
 use collections::FxHashMap;
 use sum_tree::Bias;
 
-use crate::{FocusHandle, FocusId};
+use crate::{FocusHandle, FocusId, key_dispatch::DispatchTree};
 
 /// Represents a collection of focus handles using the tab-index APIs.
 #[derive(Debug)]
 pub(crate) struct TabStopMap {
     current_path: TabStopPath,
+    suppressed_scopes: Vec<FocusId>,
     pub(crate) insertion_history: Vec<TabStopOperation>,
     by_id: FxHashMap<FocusId, TabStopNode>,
     order: SumTree<TabStopNode>,
@@ -20,6 +21,7 @@ pub enum TabStopOperation {
     Insert(FocusHandle),
     Group(TabIndex),
     GroupEnd,
+    SuppressDescendants(FocusId),
 }
 
 impl TabStopOperation {
@@ -67,6 +69,7 @@ impl Default for TabStopMap {
     fn default() -> Self {
         Self {
             current_path: TabStopPath::default(),
+            suppressed_scopes: Vec::new(),
             insertion_history: Vec::new(),
             by_id: FxHashMap::default(),
             order: SumTree::new(()),
@@ -98,6 +101,18 @@ impl TabStopMap {
     pub fn end_group(&mut self) {
         self.insertion_history.push(TabStopOperation::GroupEnd);
         self.current_path.0.pop();
+    }
+
+    pub fn suppress_descendants(&mut self, scope: FocusId) {
+        self.insertion_history
+            .push(TabStopOperation::SuppressDescendants(scope));
+        self.suppressed_scopes.push(scope);
+    }
+
+    pub fn is_suppressed(&self, candidate: FocusId, dispatch_tree: &DispatchTree) -> bool {
+        self.suppressed_scopes
+            .iter()
+            .any(|scope| *scope != candidate && dispatch_tree.focus_contains(*scope, candidate))
     }
 
     pub fn clear(&mut self) {
@@ -188,6 +203,7 @@ impl TabStopMap {
                 TabStopOperation::Insert(focus_handle) => self.insert(focus_handle),
                 TabStopOperation::Group(tab_index) => self.begin_group(*tab_index),
                 TabStopOperation::GroupEnd => self.end_group(),
+                TabStopOperation::SuppressDescendants(scope) => self.suppress_descendants(*scope),
             }
         }
     }
@@ -314,6 +330,111 @@ mod tests {
 
     use crate::{FocusHandle, FocusId, FocusMap, TabStopMap};
     use std::sync::Arc;
+
+    #[test]
+    fn history_replays_suppression_for_cached_element_paint() {
+        let focus_map = Arc::new(FocusMap::default());
+        let scope = FocusHandle::new(&focus_map);
+        let mut original = TabStopMap::default();
+        original.suppress_descendants(scope.id);
+
+        let mut replayed = TabStopMap::default();
+        replayed.replay(&original.insertion_history);
+        assert_eq!(replayed.suppressed_scopes, vec![scope.id]);
+
+        replayed.clear();
+        assert!(replayed.suppressed_scopes.is_empty());
+    }
+
+    #[crate::test]
+    fn suppression_keeps_focus_order_with_nested_and_deferred_elements(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::{Context, Render, Window, deferred, div, prelude::*};
+
+        struct Probe {
+            outer_suppressed: bool,
+            inner_suppressed: bool,
+            handles: [FocusHandle; 5],
+        }
+
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let [before, outer, inside, popup, after] = &self.handles;
+                div()
+                    .child(div().id("before").track_focus(before))
+                    .child(
+                        div()
+                            .id("outer")
+                            .track_focus(outer)
+                            .when(self.outer_suppressed, |el| {
+                                el.suppress_descendant_tab_stops()
+                            })
+                            .child(div().id("inside").track_focus(inside))
+                            .child(
+                                div()
+                                    .id("inner")
+                                    .when(self.inner_suppressed, |el| {
+                                        el.suppress_descendant_tab_stops()
+                                    })
+                                    .child(deferred(div().id("popup").track_focus(popup))),
+                            ),
+                    )
+                    .child(div().id("after").track_focus(after))
+            }
+        }
+
+        let (probe, window) = cx.add_window_view(|_, cx| Probe {
+            outer_suppressed: true,
+            inner_suppressed: false,
+            handles: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+        });
+        window.update(|window, cx| {
+            let [before, outer, inside, popup, after] = probe.read(cx).handles.clone();
+            window.draw(cx).clear();
+
+            before.focus(window);
+            window.focus_next();
+            assert!(outer.is_focused(window), "a scope keeps its own stop");
+            window.focus_next();
+            assert!(after.is_focused(window));
+            window.focus_next();
+            assert!(before.is_focused(window), "deferred focus is skipped");
+            window.focus_prev();
+            assert!(after.is_focused(window));
+            window.focus_prev();
+            assert!(outer.is_focused(window));
+
+            probe.update(cx, |probe, cx| {
+                probe.outer_suppressed = false;
+                probe.inner_suppressed = true;
+                cx.notify();
+            });
+            window.draw(cx).clear();
+            window.focus_next();
+            assert!(inside.is_focused(window));
+            after.focus(window);
+            window.focus_next();
+            assert!(
+                before.is_focused(window),
+                "inner scope still suppresses its child"
+            );
+
+            probe.update(cx, |probe, cx| {
+                probe.inner_suppressed = false;
+                cx.notify();
+            });
+            window.draw(cx).clear();
+            after.focus(window);
+            window.focus_next();
+            assert!(
+                popup.is_focused(window),
+                "reopening restores deferred focus order"
+            );
+            window.focus_prev();
+            assert!(after.is_focused(window));
+        });
+    }
 
     #[test]
     fn test_tab_handles() {

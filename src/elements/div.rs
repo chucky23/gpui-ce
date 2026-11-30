@@ -1108,6 +1108,15 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Exclude this element's focus descendants from sequential keyboard navigation.
+    /// The element's own tab stop, layout, drawing, and explicit focus are unaffected.
+    fn suppress_descendant_tab_stops(mut self) -> Self {
+        let interactivity = self.interactivity();
+        interactivity.focusable = true;
+        interactivity.suppress_descendant_tab_stops = true;
+        self
+    }
+
     /// Set this element to focusable.
     fn focusable(mut self) -> Self {
         self.interactivity().focusable = true;
@@ -1677,6 +1686,7 @@ pub struct Interactivity {
     pub(crate) hitbox_behavior: HitboxBehavior,
     pub(crate) tab_index: Option<isize>,
     pub(crate) tab_group: bool,
+    pub(crate) suppress_descendant_tab_stops: bool,
     pub(crate) tab_stop: bool,
 
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1970,6 +1980,12 @@ impl Interactivity {
                 }
                 if let Some(focus_handle) = &self.tracked_focus_handle {
                     window.next_frame.tab_stops.insert(focus_handle);
+                    if self.suppress_descendant_tab_stops {
+                        window
+                            .next_frame
+                            .tab_stops
+                            .suppress_descendants(focus_handle.id);
+                    }
                 }
 
                 window.with_element_opacity(style.opacity, |window| {

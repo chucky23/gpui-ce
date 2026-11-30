@@ -1651,23 +1651,45 @@ impl Window {
 
     /// Move focus to next tab stop.
     pub fn focus_next(&mut self) {
-        if !self.focus_enabled {
-            return;
-        }
-
-        if let Some(handle) = self.rendered_frame.tab_stops.next(self.focus.as_ref()) {
-            self.focus(&handle)
-        }
+        self.advance_tab_focus(true);
     }
 
     /// Move focus to previous tab stop.
     pub fn focus_prev(&mut self) {
+        self.advance_tab_focus(false);
+    }
+
+    fn advance_tab_focus(&mut self, forward: bool) {
         if !self.focus_enabled {
             return;
         }
 
-        if let Some(handle) = self.rendered_frame.tab_stops.prev(self.focus.as_ref()) {
-            self.focus(&handle)
+        let frame = &self.rendered_frame;
+        let mut cursor = self.focus;
+        let mut first_skipped = None;
+        loop {
+            let candidate = if forward {
+                frame.tab_stops.next(cursor.as_ref())
+            } else {
+                frame.tab_stops.prev(cursor.as_ref())
+            };
+            let Some(handle) = candidate else {
+                return;
+            };
+
+            if !frame
+                .tab_stops
+                .is_suppressed(handle.id, &frame.dispatch_tree)
+            {
+                self.focus(&handle);
+                return;
+            }
+            // A window may contain only suppressed tab stops.
+            if first_skipped == Some(handle.id) {
+                return;
+            }
+            first_skipped.get_or_insert(handle.id);
+            cursor = Some(handle.id);
         }
     }
 
