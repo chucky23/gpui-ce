@@ -166,7 +166,11 @@ mod tests {
     fn without_variables_keepalive_is_one_second_after_input() {
         // Без переменных удержание то же, что до режимов: только секунда после ввода.
         let config = IdleWakeConfig::parse(None, None, None).unwrap();
-        for since_present in [Duration::ZERO, Duration::from_millis(100), Duration::from_secs(5)] {
+        for since_present in [
+            Duration::ZERO,
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        ] {
             assert!(config.keepalive_due(Duration::ZERO, since_present));
             assert!(config.keepalive_due(Duration::from_millis(999), since_present));
             assert!(!config.keepalive_due(Duration::from_secs(1), since_present));
