@@ -88,7 +88,11 @@ impl TabStopMap {
             tab_stop: focus_handle.tab_stop,
             path,
         };
-        self.by_id.insert(focus_handle.id, order.clone());
+        if let Some(previous) = self.by_id.insert(focus_handle.id, order.clone()) {
+            // Убираем прежний узел того же `FocusId` из `order`: иначе `prev()`
+            // шагает с нового узла на старый и зацикливается на одном дескрипторе.
+            self.order.remove(&previous, ());
+        }
         self.order.insert_or_replace(order, ());
     }
 
@@ -728,5 +732,95 @@ mod tests {
             .tab_stop(3, 0)
             .tab_stop(4, 1)
             .assert();
+    }
+
+    #[test]
+    fn duplicate_focus_id_replaces_previous_order_node_for_prev_and_next() {
+        let focus_map = Arc::new(FocusMap::default());
+        let before = FocusHandle::new(&focus_map).tab_stop(true);
+        let duplicate = FocusHandle::new(&focus_map).tab_stop(true);
+        let after = FocusHandle::new(&focus_map).tab_stop(true);
+
+        let mut tab_stops = TabStopMap::default();
+        tab_stops.insert(&before);
+        tab_stops.insert(&duplicate);
+        tab_stops.insert(&duplicate);
+        tab_stops.insert(&after);
+
+        assert_eq!(tab_stops.next(Some(&before.id)), Some(duplicate.clone()));
+        assert_eq!(tab_stops.next(Some(&duplicate.id)), Some(after.clone()));
+        assert_eq!(tab_stops.next(Some(&after.id)), Some(before.clone()));
+
+        assert_eq!(tab_stops.prev(Some(&after.id)), Some(duplicate.clone()));
+        assert_eq!(tab_stops.prev(Some(&duplicate.id)), Some(before.clone()));
+        assert_eq!(tab_stops.prev(Some(&before.id)), Some(after.clone()));
+
+        let mut replayed = TabStopMap::default();
+        replayed.replay(&tab_stops.insertion_history);
+        assert_eq!(replayed.prev(Some(&duplicate.id)), Some(before.clone()));
+        assert_eq!(replayed.next(Some(&duplicate.id)), Some(after.clone()));
+    }
+
+    #[crate::test]
+    fn nested_track_focus_with_same_handle_does_not_loop_focus_prev(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::{Context, Render, Window, div, prelude::*};
+
+        struct DuplicateFocusProbe {
+            before: FocusHandle,
+            shared: FocusHandle,
+            after: FocusHandle,
+        }
+
+        impl Render for DuplicateFocusProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .child(div().id("before").track_focus(&self.before))
+                    .child(
+                        div()
+                            .id("outer-wrapper")
+                            .track_focus(&self.shared)
+                            .child(div().id("inner-input").track_focus(&self.shared)),
+                    )
+                    .child(div().id("after").track_focus(&self.after))
+            }
+        }
+
+        let (probe, window) = cx.add_window_view(|_, cx| DuplicateFocusProbe {
+            before: cx.focus_handle().tab_stop(true),
+            shared: cx.focus_handle().tab_stop(true),
+            after: cx.focus_handle().tab_stop(true),
+        });
+
+        window.update(|window, cx| {
+            let (before, shared, after) = {
+                let probe = probe.read(cx);
+                (
+                    probe.before.clone(),
+                    probe.shared.clone(),
+                    probe.after.clone(),
+                )
+            };
+            window.draw(cx).clear();
+
+            after.focus(window);
+            window.focus_prev();
+            assert!(shared.is_focused(window));
+            window.focus_prev();
+            assert!(
+                before.is_focused(window),
+                "focus_prev должен переходить с дублированного дескриптора на предыдущий элемент"
+            );
+            window.focus_prev();
+            assert!(after.is_focused(window));
+
+            window.focus_next();
+            assert!(before.is_focused(window));
+            window.focus_next();
+            assert!(shared.is_focused(window));
+            window.focus_next();
+            assert!(after.is_focused(window));
+        });
     }
 }
