@@ -718,7 +718,7 @@ pub trait InteractiveElement: Sized {
         self
     }
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     /// Set a key that can be used to look up this element's bounds
     /// in the [`crate::VisualTestContext::debug_bounds`] map
     /// This is a noop in release builds
@@ -727,7 +727,7 @@ pub trait InteractiveElement: Sized {
         self
     }
 
-    #[cfg(not(any(test, feature = "test-support")))]
+    #[cfg(not(any(test, feature = "test-support", feature = "testing-hooks")))]
     /// Set a key that can be used to look up this element's bounds
     /// in the [`crate::VisualTestContext::debug_bounds`] map
     /// This is a noop in release builds
@@ -1692,7 +1692,7 @@ pub struct Interactivity {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) source_location: Option<&'static core::panic::Location<'static>>,
 
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     pub(crate) debug_selector: Option<String>,
 }
 
@@ -1854,6 +1854,11 @@ impl Interactivity {
     }
 
     fn should_insert_hitbox(&self, style: &Style, window: &Window, cx: &App) -> bool {
+        #[cfg(feature = "testing-hooks")]
+        let has_testing_selector = self.debug_selector.is_some();
+        #[cfg(not(feature = "testing-hooks"))]
+        let has_testing_selector = false;
+
         self.hitbox_behavior != HitboxBehavior::Normal
             || self.window_control.is_some()
             || style.mouse_cursor.is_some()
@@ -1873,6 +1878,7 @@ impl Interactivity {
             || !self.drop_listeners.is_empty()
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
+            || has_testing_selector
     }
 
     fn clamp_scroll_position(
@@ -1960,12 +1966,30 @@ impl Interactivity {
 
                 let style = self.compute_style_internal(hitbox, element_state.as_mut(), window, cx);
 
-                #[cfg(any(feature = "test-support", test))]
+                #[cfg(any(feature = "test-support", feature = "testing-hooks", test))]
                 if let Some(debug_selector) = &self.debug_selector {
                     window
                         .next_frame
                         .debug_bounds
                         .insert(debug_selector.clone(), bounds);
+                }
+
+                #[cfg(feature = "testing-hooks")]
+                if let Some(hitbox) = hitbox {
+                    let stable_id = self
+                        .debug_selector
+                        .clone()
+                        .or_else(|| global_id.map(|id| format!("{id:?}")));
+                    if let Some(stable_id) = stable_id {
+                        window
+                            .next_frame
+                            .testing_hitbox_ids
+                            .insert(hitbox.id, stable_id.clone());
+                        window
+                            .next_frame
+                            .testing_node_hitboxes
+                            .insert(stable_id, hitbox.id);
+                    }
                 }
 
                 self.paint_hover_group_handler(window, cx);

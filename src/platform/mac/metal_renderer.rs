@@ -1550,7 +1550,9 @@ impl MetalRenderer {
                 self.draw_primitives(scene, &mut instance_buffer, drawable, viewport);
 
             match command_buffers {
-                Ok((command_buffer, deferred_renders, trace_command_buffer_id)) => {
+                Ok((command_buffer, deferred_renders, _trace_command_buffer_id)) => {
+                    #[cfg(feature = "frame-trace")]
+                    let trace_command_buffer_id = _trace_command_buffer_id;
                     let instance_buffer_pool = self.instance_buffer_pool.clone();
                     let instance_buffer = Cell::new(Some(instance_buffer));
                     let block = ConcreteBlock::new(move |_| {
@@ -1797,6 +1799,32 @@ impl MetalRenderer {
         drawable: &metal::MetalDrawableRef,
         viewport: Viewport,
     ) -> Result<(metal::CommandBuffer, Vec<DeferredRender>, u64)> {
+        let alpha = if self.layer.is_opaque() { 1. } else { 0. };
+        #[cfg(feature = "frame-trace")]
+        let trace_drawable_id = Some(drawable.drawable_id());
+        #[cfg(not(feature = "frame-trace"))]
+        let trace_drawable_id = None;
+        self.encode_frame_to_texture(
+            scene,
+            instance_buffer,
+            drawable.texture(),
+            viewport,
+            alpha,
+            false,
+            trace_drawable_id,
+        )
+    }
+
+    fn encode_frame_to_texture(
+        &mut self,
+        scene: &Scene,
+        instance_buffer: &mut InstanceBuffer,
+        target_texture: &metal::TextureRef,
+        viewport: Viewport,
+        alpha: f64,
+        force_sync_tiles: bool,
+        #[allow(unused_variables)] trace_drawable_id: Option<u64>,
+    ) -> Result<(metal::CommandBuffer, Vec<DeferredRender>, u64)> {
         let command_queue = self.command_queue.clone();
         let command_buffer = command_queue.new_command_buffer();
         #[cfg(feature = "frame-trace")]
@@ -1808,8 +1836,11 @@ impl MetalRenderer {
         #[cfg(not(feature = "frame-trace"))]
         let trace_command_buffer_id = 0;
         #[cfg(feature = "frame-trace")]
-        if crate::frame_trace::is_detailed_enabled() && scene.frame_trace_logical_frame_id != 0 {
-            let drawable_id = crate::frame_trace::encode_drawable_id(drawable.drawable_id());
+        if let Some(raw_drawable_id) = trace_drawable_id
+            && crate::frame_trace::is_detailed_enabled()
+            && scene.frame_trace_logical_frame_id != 0
+        {
+            let drawable_id = crate::frame_trace::encode_drawable_id(raw_drawable_id);
             let command_buffer_id = trace_command_buffer_id;
             crate::frame_trace::record(self.frame_trace_event(
                 crate::frame_trace::FrameTraceEventKind::CommandBufferCreated,
@@ -1819,7 +1850,6 @@ impl MetalRenderer {
             ));
         }
         let mut deferred_renders = Vec::new();
-        let alpha = if self.layer.is_opaque() { 1. } else { 0. };
         let mut instance_offset = 0;
 
         let protected = scene
@@ -1939,7 +1969,7 @@ impl MetalRenderer {
                     source_bounds.origin.y - ScaledPixels(gutter as f32),
                 ),
             };
-            if batch.deferred {
+            if batch.deferred && !force_sync_tiles {
                 let deferred_command_buffer = command_queue.new_command_buffer();
                 let mut deferred_instance_buffer =
                     self.instance_buffer_pool.lock().acquire(&self.device);
@@ -2034,7 +2064,7 @@ impl MetalRenderer {
 
         self.encode_scene(
             scene,
-            drawable.texture(),
+            target_texture,
             viewport,
             command_buffer,
             instance_buffer,
@@ -2051,6 +2081,157 @@ impl MetalRenderer {
             deferred_renders,
             trace_command_buffer_id,
         ))
+    }
+
+    /// Renders `scene` synchronously into a private offscreen `BGRA8Unorm` Metal texture,
+    /// blits to a 256-byte aligned `StorageModeShared` buffer, waits for GPU completion,
+    /// verifies `MTLCommandBufferStatus::Completed`, and returns tightly packed `RGBA8` pixels.
+    #[cfg(feature = "testing-hooks")]
+    pub(crate) fn render_offscreen(
+        &mut self,
+        scene: &Scene,
+        logical_size: Size<crate::Pixels>,
+        scale_factor: f32,
+        frame_id: u64,
+        request: crate::testing_hooks::OffscreenRenderRequest,
+    ) -> Result<crate::testing_hooks::OffscreenFrame> {
+        if !scene.raster_compositor_surfaces.is_empty() {
+            anyhow::bail!(
+                "offscreen Metal readback does not support scenes with {} raster_compositor_surfaces",
+                scene.raster_compositor_surfaces.len()
+            );
+        }
+        if !scale_factor.is_finite() || scale_factor <= 0.0 {
+            anyhow::bail!("invalid offscreen scale_factor: {scale_factor}");
+        }
+
+        let width_f = (f32::from(logical_size.width) * scale_factor).round();
+        let height_f = (f32::from(logical_size.height) * scale_factor).round();
+        if !width_f.is_finite() || !height_f.is_finite() || width_f <= 0.0 || height_f <= 0.0 {
+            anyhow::bail!("invalid offscreen texture dimensions: {width_f}x{height_f}");
+        }
+        let width = width_f as u32;
+        let height = height_f as u32;
+        if width > 16_384 || height > 16_384 {
+            anyhow::bail!("offscreen texture dimensions {width}x{height} exceed Metal limit");
+        }
+
+        const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+        let required = required_instance_buffer_size(scene);
+        if required > MAX_INSTANCE_BUFFER_SIZE {
+            anyhow::bail!(
+                "scene instance data requires {required} bytes, above the {MAX_INSTANCE_BUFFER_SIZE} byte limit"
+            );
+        }
+        {
+            let mut pool = self.instance_buffer_pool.lock();
+            if pool.buffer_size < required {
+                let target = required
+                    .checked_next_power_of_two()
+                    .unwrap_or(MAX_INSTANCE_BUFFER_SIZE)
+                    .min(MAX_INSTANCE_BUFFER_SIZE);
+                pool.reset(target);
+            }
+        }
+
+        let descriptor = metal::TextureDescriptor::new();
+        descriptor.set_width(u64::from(width));
+        descriptor.set_height(u64::from(height));
+        descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+        descriptor
+            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
+        let target_texture = self.device.new_texture(&descriptor);
+
+        let viewport = Viewport {
+            size: size(DevicePixels(width as i32), DevicePixels(height as i32)),
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+        };
+
+        let (command_buffer, instance_buffer) = loop {
+            let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
+            match self.encode_frame_to_texture(
+                scene,
+                &mut instance_buffer,
+                &target_texture,
+                viewport,
+                request.clear_alpha,
+                true,
+                None,
+            ) {
+                Ok((command_buffer, _deferred, _trace_id)) => {
+                    break (command_buffer, instance_buffer);
+                }
+                Err(error) => {
+                    let mut pool = self.instance_buffer_pool.lock();
+                    let next_size = pool.buffer_size.saturating_mul(2);
+                    if pool.buffer_size >= MAX_INSTANCE_BUFFER_SIZE {
+                        pool.release(instance_buffer);
+                        return Err(error);
+                    }
+                    pool.reset(next_size.min(MAX_INSTANCE_BUFFER_SIZE));
+                }
+            }
+        };
+
+        let row_bytes = u64::from(width) * 4;
+        let aligned_bytes_per_row = row_bytes.div_ceil(256) * 256;
+        let total_buffer_bytes = aligned_bytes_per_row * u64::from(height);
+        let readback_buffer = self
+            .device
+            .new_buffer(total_buffer_bytes, MTLResourceOptions::StorageModeShared);
+
+        let blit = command_buffer.new_blit_command_encoder();
+        blit.copy_from_texture_to_buffer(
+            &target_texture,
+            0,
+            0,
+            metal::MTLOrigin { x: 0, y: 0, z: 0 },
+            metal::MTLSize {
+                width: u64::from(width),
+                height: u64::from(height),
+                depth: 1,
+            },
+            &readback_buffer,
+            0,
+            aligned_bytes_per_row,
+            total_buffer_bytes,
+            metal::MTLBlitOption::empty(),
+        );
+        blit.end_encoding();
+        command_buffer.commit();
+        command_buffer.wait_until_completed();
+        self.instance_buffer_pool.lock().release(instance_buffer);
+
+        let status = command_buffer.status();
+        if status != metal::MTLCommandBufferStatus::Completed {
+            anyhow::bail!("offscreen Metal command buffer did not complete (status={status:?})");
+        }
+
+        // SAFETY: `command_buffer.wait_until_completed()` finished and `readback_buffer`
+        // uses `StorageModeShared` with length `total_buffer_bytes`.
+        let raw_bytes = unsafe {
+            std::slice::from_raw_parts(
+                readback_buffer.contents() as *const u8,
+                total_buffer_bytes as usize,
+            )
+        };
+        let mut rgba_pixels = Vec::with_capacity((width as usize) * (height as usize) * 4);
+        for row in 0..height as usize {
+            let row_start = row * (aligned_bytes_per_row as usize);
+            let row_slice = &raw_bytes[row_start..row_start + (row_bytes as usize)];
+            for bgra in row_slice.chunks_exact(4) {
+                rgba_pixels.extend_from_slice(&[bgra[2], bgra[1], bgra[0], bgra[3]]);
+            }
+        }
+
+        Ok(crate::testing_hooks::OffscreenFrame {
+            frame_id,
+            width,
+            height,
+            scale_factor,
+            rgba_pixels,
+        })
     }
 
     fn encode_scene(
@@ -5029,5 +5210,117 @@ mod path_region_tests {
                 "{name}: {differing} channels differ from full-frame passes per batch"
             );
         }
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    #[test]
+    fn render_offscreen_reads_exact_rgba_transitions_and_rejects_compositor_surfaces() {
+        if metal::Device::system_default().is_none() {
+            return;
+        }
+        let pool = Arc::new(Mutex::new(InstanceBufferPool {
+            buffer_size: 4 * 1024 * 1024,
+            buffers: Vec::new(),
+        }));
+        let mut renderer = MetalRenderer::new(pool);
+
+        let build_solid_scene = |rgba_hex: u32| {
+            let mut scene = Scene::default();
+            let quad = Quad {
+                order: 0,
+                border_style: Default::default(),
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(200.), ScaledPixels(120.)),
+                ),
+                content_mask: ContentMask {
+                    bounds: Bounds::new(
+                        point(ScaledPixels(0.), ScaledPixels(0.)),
+                        size(ScaledPixels(200.), ScaledPixels(120.)),
+                    ),
+                },
+                background: crate::rgba(rgba_hex).into(),
+                corner_radii: Default::default(),
+                border_color: crate::Hsla::transparent_black(),
+                border_widths: Default::default(),
+                transformation: Default::default(),
+            };
+            scene.insert_primitive(quad);
+            scene.finish();
+            scene
+        };
+
+        let request = crate::testing_hooks::OffscreenRenderRequest {
+            scale_override: Some(2.0),
+            clear_alpha: 1.0,
+        };
+
+        // Состояние A: #285EA0 (RGB = 0x28, 0x5E, 0xA0) при logical 100x60 и scale 2.0 -> 200x120.
+        let scene_a = build_solid_scene(0x285E_A0FF);
+        let frame_a = renderer
+            .render_offscreen(&scene_a, size(px(100.), px(60.)), 2.0, 1, request)
+            .expect("offscreen render state A");
+        assert_eq!(frame_a.frame_id, 1);
+        assert_eq!((frame_a.width, frame_a.height), (200, 120));
+        assert_eq!(frame_a.rgba_pixels.len(), 200 * 120 * 4);
+        let center_offset = ((60 * 200) + 100) * 4;
+        let pixel_a = &frame_a.rgba_pixels[center_offset..center_offset + 4];
+        assert!(
+            (pixel_a[0] as i16 - 0x28).abs() <= 1
+                && (pixel_a[1] as i16 - 0x5E).abs() <= 1
+                && (pixel_a[2] as i16 - 0xA0).abs() <= 1
+                && pixel_a[3] == 0xFF,
+            "unexpected RGBA for #285EA0: {pixel_a:?}"
+        );
+
+        // Состояние B: #1F8A70 (RGB = 0x1F, 0x8A, 0x70), монотонный frame_id = 2, отсутствие stale-кадра.
+        let scene_b = build_solid_scene(0x1F8A_70FF);
+        let frame_b = renderer
+            .render_offscreen(&scene_b, size(px(100.), px(60.)), 2.0, 2, request)
+            .expect("offscreen render state B");
+        assert_eq!(frame_b.frame_id, 2);
+        assert_ne!(frame_a.rgba_pixels, frame_b.rgba_pixels);
+        let pixel_b = &frame_b.rgba_pixels[center_offset..center_offset + 4];
+        assert!(
+            (pixel_b[0] as i16 - 0x1F).abs() <= 1
+                && (pixel_b[1] as i16 - 0x8A).abs() <= 1
+                && (pixel_b[2] as i16 - 0x70).abs() <= 1
+                && pixel_b[3] == 0xFF,
+            "unexpected RGBA for #1F8A70: {pixel_b:?}"
+        );
+
+        // Непустой `raster_compositor_surfaces` обязан возвращать явную ошибку (никогда не молча пустой слой).
+        let mut scene_with_compositor = build_solid_scene(0x285E_A0FF);
+        scene_with_compositor
+            .raster_compositor_surfaces
+            .push(crate::RasterCompositorSurface {
+                handle: crate::RasterCompositorTransformHandle::new(
+                    crate::RasterCompositorTransform::default(),
+                )
+                .expect("valid transform handle"),
+                captured_transform: crate::RasterCompositorTransform::default(),
+                clip_bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(100.), ScaledPixels(60.)),
+                ),
+                raster_bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(100.), ScaledPixels(60.)),
+                ),
+                scene: Scene::default(),
+            });
+        let err = renderer
+            .render_offscreen(
+                &scene_with_compositor,
+                size(px(100.), px(60.)),
+                2.0,
+                3,
+                request,
+            )
+            .expect_err("must reject scenes with raster_compositor_surfaces");
+        assert!(
+            err.to_string().contains("raster_compositor_surfaces"),
+            "unexpected error: {err}"
+        );
     }
 }

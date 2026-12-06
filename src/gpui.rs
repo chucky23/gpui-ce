@@ -51,6 +51,8 @@ mod tab_stop;
 mod taffy;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test;
+#[cfg(feature = "testing-hooks")]
+pub mod testing_hooks;
 mod text_system;
 mod util;
 mod view;
@@ -117,6 +119,8 @@ use taffy::TaffyLayoutEngine;
 pub use taffy::{AvailableSpace, LayoutId};
 #[cfg(any(test, feature = "test-support"))]
 pub use test::*;
+#[cfg(feature = "testing-hooks")]
+pub use testing_hooks::*;
 pub use text_system::*;
 #[cfg(any(test, feature = "test-support"))]
 pub use util::smol_timeout;

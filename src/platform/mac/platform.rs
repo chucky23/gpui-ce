@@ -242,6 +242,8 @@ pub(crate) struct MacPlatformState {
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
     headless: bool,
+    #[cfg(feature = "testing-hooks")]
+    activation_policy: crate::testing_hooks::MacActivationPolicy,
     pasteboard: id,
     text_hash_pasteboard_type: id,
     metadata_pasteboard_type: id,
@@ -267,6 +269,30 @@ impl Default for MacPlatform {
 
 impl MacPlatform {
     pub(crate) fn new(headless: bool) -> Self {
+        #[cfg(feature = "testing-hooks")]
+        {
+            Self::new_with_activation_policy(
+                headless,
+                crate::testing_hooks::MacActivationPolicy::Regular,
+            )
+        }
+        #[cfg(not(feature = "testing-hooks"))]
+        {
+            Self::build_platform(headless)
+        }
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    pub(crate) fn new_with_activation_policy(
+        headless: bool,
+        activation_policy: crate::testing_hooks::MacActivationPolicy,
+    ) -> Self {
+        let platform = Self::build_platform(headless);
+        platform.0.lock().activation_policy = activation_policy;
+        platform
+    }
+
+    fn build_platform(headless: bool) -> Self {
         let dispatcher = Arc::new(MacDispatcher);
 
         #[cfg(feature = "font-kit")]
@@ -280,6 +306,8 @@ impl MacPlatform {
 
         Self(Mutex::new(MacPlatformState {
             headless,
+            #[cfg(feature = "testing-hooks")]
+            activation_policy: crate::testing_hooks::MacActivationPolicy::Regular,
             text_system,
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
@@ -1476,7 +1504,21 @@ extern "C" fn will_finish_launching(_this: &mut Object, _: Sel, _: id) {
 extern "C" fn did_finish_launching(this: &mut Object, _: Sel, _: id) {
     unsafe {
         let app: id = msg_send![APP_CLASS, sharedApplication];
-        app.setActivationPolicy_(NSApplicationActivationPolicyRegular);
+        #[cfg(feature = "testing-hooks")]
+        let policy = {
+            let platform = get_mac_platform(this);
+            match platform.0.lock().activation_policy {
+                crate::testing_hooks::MacActivationPolicy::Regular => {
+                    NSApplicationActivationPolicyRegular
+                }
+                crate::testing_hooks::MacActivationPolicy::Prohibited => {
+                    cocoa::appkit::NSApplicationActivationPolicy::NSApplicationActivationPolicyProhibited
+                }
+            }
+        };
+        #[cfg(not(feature = "testing-hooks"))]
+        let policy = NSApplicationActivationPolicyRegular;
+        app.setActivationPolicy_(policy);
 
         let notification_center: *mut Object =
             msg_send![class!(NSNotificationCenter), defaultCenter];

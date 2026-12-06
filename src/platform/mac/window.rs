@@ -550,6 +550,8 @@ struct MacWindowState {
     /// `step` по сигналу готовности.
     #[cfg(not(feature = "macos-blade"))]
     frame_waits_for_drawable: bool,
+    #[cfg(feature = "testing-hooks")]
+    testing_scale_override: Option<f32>,
 }
 
 impl MacWindowState {
@@ -693,6 +695,10 @@ impl MacWindowState {
     }
 
     fn scale_factor(&self) -> f32 {
+        #[cfg(feature = "testing-hooks")]
+        if let Some(override_scale) = self.testing_scale_override {
+            return override_scale;
+        }
         get_scale_factor(self.native_window)
     }
 
@@ -884,6 +890,8 @@ impl MacWindow {
                 last_requested_trace_display_tick: None,
                 #[cfg(not(feature = "macos-blade"))]
                 frame_waits_for_drawable: false,
+                #[cfg(feature = "testing-hooks")]
+                testing_scale_override: None,
             }));
             let mut window = Self(state, accessibility);
 
@@ -899,12 +907,16 @@ impl MacWindow {
 
             #[cfg(not(feature = "macos-blade"))]
             {
-                let window_state = MainThreadWindowState(Arc::downgrade(&window.0));
-                window
-                    .0
-                    .lock()
-                    .renderer
-                    .start_drawable_prefetch(move || window_state.request_frame_on_main_thread());
+                #[cfg(feature = "testing-hooks")]
+                let skip_prefetch = !show && !focus;
+                #[cfg(not(feature = "testing-hooks"))]
+                let skip_prefetch = false;
+                if !skip_prefetch {
+                    let window_state = MainThreadWindowState(Arc::downgrade(&window.0));
+                    window.0.lock().renderer.start_drawable_prefetch(move || {
+                        window_state.request_frame_on_main_thread()
+                    });
+                }
             }
 
             if let Some(title) = titlebar
@@ -1670,6 +1682,29 @@ impl PlatformWindow for MacWindow {
         #[cfg(feature = "frame-trace")]
         record_stage(crate::frame_trace::FrameTraceEventKind::PlatformDrawStarted);
         state.renderer.draw(scene);
+    }
+
+    #[cfg(all(feature = "testing-hooks", not(feature = "macos-blade")))]
+    fn testing_render_offscreen(
+        &self,
+        scene: &crate::Scene,
+        frame_id: u64,
+        request: crate::testing_hooks::OffscreenRenderRequest,
+    ) -> anyhow::Result<crate::testing_hooks::OffscreenFrame> {
+        let mut state = self.0.lock();
+        let logical_size = state.content_size();
+        let scale = request
+            .scale_override
+            .unwrap_or_else(|| state.scale_factor());
+        state
+            .renderer
+            .render_offscreen(scene, logical_size, scale, frame_id, request)
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    fn testing_set_scale_factor_override(&self, scale: Option<f32>) {
+        self.0.lock().testing_scale_override =
+            scale.filter(|value| value.is_finite() && *value > 0.0);
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

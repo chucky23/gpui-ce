@@ -99,6 +99,13 @@ pub(crate) fn current_platform(headless: bool) -> Rc<dyn Platform> {
     Rc::new(MacPlatform::new(headless))
 }
 
+#[cfg(all(target_os = "macos", feature = "testing-hooks"))]
+pub(crate) fn current_platform_with_activation_policy(
+    policy: crate::testing_hooks::MacActivationPolicy,
+) -> Rc<dyn Platform> {
+    Rc::new(MacPlatform::new_with_activation_policy(false, policy))
+}
+
 #[cfg(any(target_os = "linux", target_os = "freebsd"))]
 pub(crate) fn current_platform(headless: bool) -> Rc<dyn Platform> {
     #[cfg(feature = "x11")]
@@ -520,6 +527,17 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn draw(&self, scene: &Scene);
     fn completed_frame(&self) {}
+    #[cfg(feature = "testing-hooks")]
+    fn testing_render_offscreen(
+        &self,
+        _scene: &Scene,
+        _frame_id: u64,
+        _request: crate::testing_hooks::OffscreenRenderRequest,
+    ) -> anyhow::Result<crate::testing_hooks::OffscreenFrame> {
+        anyhow::bail!("offscreen GPU readback is not supported on this platform")
+    }
+    #[cfg(feature = "testing-hooks")]
+    fn testing_set_scale_factor_override(&self, _scale: Option<f32>) {}
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 
     fn raster_tile_lookup(

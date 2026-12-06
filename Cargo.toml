@@ -27,6 +27,7 @@ inspector = ["gpui_macros/inspector"]
 leak-detection = ["backtrace"]
 runtime_shaders = []
 frame-trace = []
+testing-hooks = []
 macos-blade = [
     "blade-graphics",
     "blade-macros",
@@ -81,6 +82,11 @@ windows-manifest = []
 name = "gpui"
 path = "src/gpui.rs"
 doctest = false
+
+[[test]]
+name = "testing_hooks_metal"
+harness = false
+required-features = ["testing-hooks"]
 
 [dependencies]
 accesskit = "0.24.1"

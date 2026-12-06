@@ -152,6 +152,27 @@ impl Application {
         ))
     }
 
+    /// Build an app configured for non-activating background testing.
+    ///
+    /// On macOS this initializes `NSApplication` with
+    /// `NSApplicationActivationPolicyProhibited`, allowing hidden windows and offscreen
+    /// Metal rendering without creating a Dock icon or stealing foreground focus.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_background() -> Self {
+        #[cfg(target_os = "macos")]
+        let platform = crate::platform::current_platform_with_activation_policy(
+            crate::testing_hooks::MacActivationPolicy::Prohibited,
+        );
+        #[cfg(not(target_os = "macos"))]
+        let platform = current_platform(true);
+
+        Self(App::new_app(
+            platform,
+            Arc::new(()),
+            Arc::new(NullHttpClient),
+        ))
+    }
+
     /// Assign
     pub fn with_assets(self, asset_source: impl AssetSource) -> Self {
         let mut context_lock = self.0.borrow_mut();

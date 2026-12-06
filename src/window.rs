@@ -722,8 +722,12 @@ pub(crate) struct Frame {
     pub(crate) input_handlers: Vec<Option<PlatformInputHandler>>,
     pub(crate) tooltip_requests: Vec<Option<TooltipRequest>>,
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    #[cfg(feature = "testing-hooks")]
+    pub(crate) testing_hitbox_ids: FxHashMap<HitboxId, String>,
+    #[cfg(feature = "testing-hooks")]
+    pub(crate) testing_node_hitboxes: FxHashMap<String, HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -771,8 +775,12 @@ impl Frame {
             tooltip_requests: Vec::new(),
             cursor_styles: Vec::new(),
 
-            #[cfg(any(test, feature = "test-support"))]
+            #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
             debug_bounds: FxHashMap::default(),
+            #[cfg(feature = "testing-hooks")]
+            testing_hitbox_ids: FxHashMap::default(),
+            #[cfg(feature = "testing-hooks")]
+            testing_node_hitboxes: FxHashMap::default(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -798,6 +806,14 @@ impl Frame {
         self.deferred_draws.clear();
         self.tab_stops.clear();
         self.focus = None;
+
+        #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+        self.debug_bounds.clear();
+        #[cfg(feature = "testing-hooks")]
+        {
+            self.testing_hitbox_ids.clear();
+            self.testing_node_hitboxes.clear();
+        }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
         {
@@ -938,6 +954,8 @@ pub struct Window {
     frame_trace_input_sequence_id: u64,
     #[cfg(feature = "frame-trace")]
     frame_trace_display_tick: Rc<Cell<Option<crate::frame_trace::FrameTraceDisplayTick>>>,
+    #[cfg(feature = "testing-hooks")]
+    testing_frame_id: u64,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1421,6 +1439,8 @@ impl Window {
             frame_trace_input_sequence_id: 0,
             #[cfg(feature = "frame-trace")]
             frame_trace_display_tick,
+            #[cfg(feature = "testing-hooks")]
+            testing_frame_id: 0,
         })
     }
 
@@ -2314,6 +2334,10 @@ impl Window {
         let previous_window_active = self.rendered_frame.window_active;
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.next_frame.clear();
+        #[cfg(feature = "testing-hooks")]
+        {
+            self.testing_frame_id = self.testing_frame_id.wrapping_add(1);
+        }
         let viewport = self.viewport_size();
         let scale = self.scale_factor() as f64;
         if let Some(update) = self.accessibility.update(
@@ -5202,6 +5226,265 @@ impl Window {
     pub fn set_modifiers(&mut self, modifiers: Modifiers) {
         self.modifiers = modifiers;
     }
+
+    /// Returns the monotonic identifier of the most recently rendered frame.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_frame_id(&self) -> u64 {
+        self.testing_frame_id
+    }
+
+    /// Returns `true` when the window has pending layout/paint invalidations.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_is_dirty(&self) -> bool {
+        self.invalidator.is_dirty() || !self.dirty_views.is_empty()
+    }
+
+    /// Synchronously executes layout, prepaint, and paint to produce a fresh `rendered_frame`
+    /// even when the platform `CVDisplayLink` is stopped (hidden window or locked screen).
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_draw_now(&mut self, cx: &mut App) -> u64 {
+        let arena_clear = self.draw(cx);
+        arena_clear.clear();
+        self.testing_frame_id
+    }
+
+    /// Dispatches a real [`PlatformInput`] event through the full GPUI hit-test and
+    /// capture/bubble dispatch pipeline, returning a public summary of the dispatch outcome.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_dispatch_input(
+        &mut self,
+        event: PlatformInput,
+        cx: &mut App,
+    ) -> crate::testing_hooks::TestingDispatchResult {
+        let result = self.dispatch_event(event, cx);
+        crate::testing_hooks::TestingDispatchResult {
+            propagate: result.propagate,
+            default_prevented: result.default_prevented,
+        }
+    }
+
+    /// Directly inserts text through the active `PlatformInputHandler` (`replace_text_in_range`),
+    /// distinct from physical `KeyDown`/`KeyUp` events and OS IME composition.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_insert_text(&mut self, text: &str, cx: &mut App) -> bool {
+        let Some(mut input_handler) = self.platform_window.take_input_handler() else {
+            return false;
+        };
+        input_handler.dispatch_input(text, self, cx);
+        self.platform_window.set_input_handler(input_handler);
+        true
+    }
+
+    /// Overrides the window's effective display scale factor for deterministic offscreen rendering.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_set_scale_factor(&mut self, scale: Option<f32>) {
+        self.platform_window
+            .testing_set_scale_factor_override(scale);
+        self.scale_factor = self.platform_window.scale_factor();
+    }
+
+    /// Renders the current frame offscreen on the platform GPU and reads back RGBA8 pixels.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_render_offscreen(
+        &mut self,
+        cx: &mut App,
+        request: crate::testing_hooks::OffscreenRenderRequest,
+    ) -> anyhow::Result<crate::testing_hooks::OffscreenFrame> {
+        if let Some(scale_override) = request.scale_override {
+            if (self.scale_factor - scale_override).abs() > f32::EPSILON {
+                self.testing_set_scale_factor(Some(scale_override));
+                self.refresh();
+            }
+        }
+        if self.testing_frame_id == 0 || self.testing_is_dirty() {
+            self.testing_draw_now(cx);
+        }
+        self.platform_window.testing_render_offscreen(
+            &self.rendered_frame.scene,
+            self.testing_frame_id,
+            request,
+        )
+    }
+
+    /// Builds a snapshot of semantic and selector-annotated nodes from the last rendered frame,
+    /// using the real GPUI `rendered_frame.hit_test(...)` to detect occlusion.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_frame_snapshot(&self) -> crate::testing_hooks::TestingFrameSnapshot {
+        use crate::accessibility::SemanticPaint;
+        use crate::testing_hooks::{TestingFrameSnapshot, TestingSemanticNode};
+
+        let mut nodes = Vec::new();
+        let mut seen_ids = FxHashSet::default();
+        let mut parent_stack: Vec<String> = Vec::new();
+
+        for event in &self.rendered_frame.semantic_paint {
+            match event {
+                SemanticPaint::Enter(element) => {
+                    let scope_id = format!("{:?}", element.scope);
+                    let raw_bounds = element
+                        .node
+                        .bounds()
+                        .map(|rect| {
+                            Bounds::new(
+                                point(px(rect.x0 as f32), px(rect.y0 as f32)),
+                                size(
+                                    px((rect.x1 - rect.x0) as f32),
+                                    px((rect.y1 - rect.y0) as f32),
+                                ),
+                            )
+                        })
+                        .unwrap_or_default();
+                    let hitbox_id = self
+                        .rendered_frame
+                        .testing_node_hitboxes
+                        .get(&scope_id)
+                        .copied();
+                    let (receives_input, covered_by) =
+                        self.testing_evaluate_hit_test(raw_bounds, hitbox_id);
+                    let source_location = {
+                        #[cfg(any(feature = "inspector", debug_assertions))]
+                        {
+                            hitbox_id
+                                .and_then(|id| self.rendered_frame.inspector_hitboxes.get(&id))
+                                .map(|inspector_id| inspector_id.path.source_location)
+                        }
+                        #[cfg(not(any(feature = "inspector", debug_assertions)))]
+                        {
+                            None
+                        }
+                    };
+                    let focused = element
+                        .focus
+                        .as_ref()
+                        .is_some_and(|handle| self.rendered_frame.focus == Some(handle.id));
+                    let visible = !element.node.is_hidden() && !raw_bounds.is_empty();
+                    let parent_id = parent_stack.last().cloned();
+                    parent_stack.push(scope_id.clone());
+                    seen_ids.insert(scope_id.clone());
+                    nodes.push(TestingSemanticNode {
+                        stable_id: scope_id,
+                        role: format!("{:?}", element.node.role()).to_lowercase(),
+                        label: element.node.label().map(str::to_string),
+                        parent_id,
+                        bounds: raw_bounds,
+                        raw_bounds,
+                        visible,
+                        enabled: !element.node.is_disabled(),
+                        focused,
+                        clipped: false,
+                        receives_input: visible && receives_input,
+                        covered_by,
+                        hitbox_id,
+                        source_location,
+                    });
+                }
+                SemanticPaint::Exit => {
+                    parent_stack.pop();
+                }
+            }
+        }
+
+        let mut debug_entries: Vec<(&String, &Bounds<Pixels>)> =
+            self.rendered_frame.debug_bounds.iter().collect();
+        debug_entries.sort_by_key(|(left, _)| *left);
+
+        for (selector, &bounds) in debug_entries {
+            if seen_ids.contains(selector) {
+                continue;
+            }
+            let hitbox_id = self
+                .rendered_frame
+                .testing_node_hitboxes
+                .get(selector)
+                .copied();
+            let (receives_input, covered_by) = self.testing_evaluate_hit_test(bounds, hitbox_id);
+            let source_location = {
+                #[cfg(any(feature = "inspector", debug_assertions))]
+                {
+                    hitbox_id
+                        .and_then(|id| self.rendered_frame.inspector_hitboxes.get(&id))
+                        .map(|inspector_id| inspector_id.path.source_location)
+                }
+                #[cfg(not(any(feature = "inspector", debug_assertions)))]
+                {
+                    None
+                }
+            };
+            let visible = !bounds.is_empty();
+            nodes.push(TestingSemanticNode {
+                stable_id: selector.clone(),
+                role: "generic".to_string(),
+                label: None,
+                parent_id: None,
+                bounds,
+                raw_bounds: bounds,
+                visible,
+                enabled: true,
+                focused: false,
+                clipped: false,
+                receives_input: visible && receives_input,
+                covered_by,
+                hitbox_id,
+                source_location,
+            });
+        }
+
+        TestingFrameSnapshot {
+            frame_id: self.testing_frame_id,
+            viewport: self.viewport_size,
+            scale_factor: self.scale_factor,
+            window_active: self.rendered_frame.window_active,
+            nodes,
+        }
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    fn testing_evaluate_hit_test(
+        &self,
+        bounds: Bounds<Pixels>,
+        hitbox_id: Option<HitboxId>,
+    ) -> (bool, Option<String>) {
+        if bounds.is_empty() {
+            return (false, None);
+        }
+        let center = bounds.center();
+        let hit_test = self.rendered_frame.hit_test(center);
+        let active_ids = &hit_test.ids[..hit_test.hover_hitbox_count];
+
+        if let Some(target_hitbox) = hitbox_id {
+            if active_ids.contains(&target_hitbox) {
+                return (true, None);
+            }
+            let blocker = active_ids.iter().find_map(|id| {
+                self.rendered_frame
+                    .testing_hitbox_ids
+                    .get(id)
+                    .cloned()
+                    .or_else(|| Some(format!("hitbox-{}", id.0)))
+            });
+            return (false, blocker);
+        }
+
+        // Для узлов без собственного hitbox проверяем, не перехватывает ли центр блокирующий слой.
+        if let Some(occluder) = active_ids.iter().find_map(|id| {
+            let hitbox = self.rendered_frame.hitboxes.iter().find(|h| h.id == *id)?;
+            if hitbox.behavior != HitboxBehavior::Normal {
+                Some(
+                    self.rendered_frame
+                        .testing_hitbox_ids
+                        .get(id)
+                        .cloned()
+                        .unwrap_or_else(|| format!("hitbox-{}", id.0)),
+                )
+            } else {
+                None
+            }
+        }) {
+            return (false, Some(occluder));
+        }
+
+        (true, None)
+    }
 }
 
 // #[derive(Clone, Copy, Eq, PartialEq, Hash)]
@@ -6070,5 +6353,87 @@ mod tests {
         ];
         expected.sort_by(|a, b| a.partial_cmp(b).unwrap());
         assert_eq!(kept, expected);
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    #[gpui::test]
+    fn testing_frame_snapshot_detects_occlusion_via_real_hit_test(cx: &mut TestAppContext) {
+        struct OverlayView {
+            show_overlay: bool,
+        }
+
+        impl Render for OverlayView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("target-btn")
+                            .debug_selector(|| "target-btn".to_string())
+                            .absolute()
+                            .left(px(40.))
+                            .top(px(40.))
+                            .w(px(120.))
+                            .h(px(40.)),
+                    )
+                    .when(self.show_overlay, |this| {
+                        this.child(
+                            div()
+                                .id("modal-overlay")
+                                .debug_selector(|| "modal-overlay".to_string())
+                                .occlude()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(0.))
+                                .w(px(400.))
+                                .h(px(300.)),
+                        )
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| OverlayView {
+            show_overlay: false,
+        });
+
+        // Без перекрытия целевая кнопка получает ввод (`receives_input == true`).
+        cx.update(|window, cx| {
+            let first_frame = window.testing_draw_now(cx);
+            assert!(first_frame >= 1);
+            let snapshot = window.testing_frame_snapshot();
+            let target = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "target-btn")
+                .expect("target-btn should appear in snapshot");
+            assert!(target.visible);
+            assert!(target.receives_input);
+            assert_eq!(target.covered_by, None);
+        });
+
+        // С оверлеем `occlude()` поверх целевой кнопки `hit_test` обязан пометить её перекрытой.
+        view.update(cx, |state, cx| {
+            state.show_overlay = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            let second_frame = window.testing_draw_now(cx);
+            assert!(second_frame >= 2);
+            let snapshot = window.testing_frame_snapshot();
+            let target = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "target-btn")
+                .expect("target-btn must be in snapshot");
+            assert!(
+                !target.receives_input,
+                "occluded button must not report receives_input"
+            );
+            assert_eq!(target.covered_by.as_deref(), Some("modal-overlay"));
+        });
     }
 }
