@@ -522,15 +522,19 @@ impl StateInner {
 
         if self.scroll_handler.is_some() {
             let visible_range = self.visible_range(height, scroll_top);
-            self.scroll_handler.as_mut().unwrap()(
-                &ListScrollEvent {
-                    visible_range,
-                    count: self.items.summary().count,
-                    is_scrolled: self.logical_scroll_top.is_some(),
-                },
-                window,
-                cx,
-            );
+            let count = self.items.summary().count;
+            let is_scrolled = self.logical_scroll_top.is_some();
+            if let Some(scroll_handler) = self.scroll_handler.as_mut() {
+                scroll_handler(
+                    &ListScrollEvent {
+                        visible_range,
+                        count,
+                        is_scrolled,
+                    },
+                    window,
+                    cx,
+                );
+            }
         }
 
         cx.notify(current_view);

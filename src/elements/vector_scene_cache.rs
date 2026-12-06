@@ -194,6 +194,7 @@ pub struct CachedVectorSceneTranslation {
     style: StyleRefinement,
 }
 
+#[derive(Default)]
 struct VectorSceneState {
     revision: VectorSceneRevision,
     coverage: VectorSceneCoverage,
@@ -201,19 +202,6 @@ struct VectorSceneState {
     scale_factor_bits: u32,
     operations: Vec<PaintOperation>,
     ready: bool,
-}
-
-impl Default for VectorSceneState {
-    fn default() -> Self {
-        Self {
-            revision: VectorSceneRevision::default(),
-            coverage: VectorSceneCoverage::default(),
-            captured_transform: VectorSceneTransform::default(),
-            scale_factor_bits: 0,
-            operations: Vec::new(),
-            ready: false,
-        }
-    }
 }
 
 /// Внутреннее состояние одного prepaint-прохода кэшируемой сцены.

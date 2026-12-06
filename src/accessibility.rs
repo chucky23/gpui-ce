@@ -288,8 +288,8 @@ mod tests {
 
         button.set_disabled();
         let disabled = [
-            group.clone(),
-            enter("one", button.clone()),
+            group,
+            enter("one", button),
             SemanticPaint::Exit,
             SemanticPaint::Exit,
         ];

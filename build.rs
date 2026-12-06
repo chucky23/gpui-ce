@@ -195,7 +195,7 @@ mod macos {
         let shader_source_path = "./src/platform/mac/shaders.metal";
         let shader_path = PathBuf::from_str(shader_source_path).unwrap();
         stitch_header(header_path, &shader_path).unwrap();
-        println!("cargo:rerun-if-changed={}", &shader_source_path);
+        println!("cargo:rerun-if-changed={shader_source_path}");
     }
 
     #[cfg(not(feature = "runtime_shaders"))]

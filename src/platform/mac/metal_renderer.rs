@@ -1655,7 +1655,7 @@ impl MetalRenderer {
                                 .max(submitted_at);
                             samples.lock().push(FramePresentationSample {
                                 frame_id,
-                                drawable_id: presented_drawable.drawable_id() as u64,
+                                drawable_id: presented_drawable.drawable_id(),
                                 presented_time_seconds,
                                 submitted_at,
                                 presented_at,
