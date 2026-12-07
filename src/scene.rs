@@ -936,10 +936,18 @@ pub(crate) enum PrimitiveBatch<'a> {
         sprites: &'a [PolychromeSprite],
     },
     Surfaces(&'a [PaintSurface]),
+    #[cfg_attr(
+        any(not(target_os = "macos"), feature = "macos-blade"),
+        allow(dead_code)
+    )]
     RasterTiles(&'a [RasterTile]),
 }
 
 #[derive(Debug, Clone)]
+#[cfg_attr(
+    any(not(target_os = "macos"), feature = "macos-blade"),
+    allow(dead_code)
+)]
 pub(crate) struct RasterTile {
     pub order: DrawOrder,
     pub bounds: Bounds<ScaledPixels>,
@@ -956,6 +964,10 @@ impl From<RasterTile> for Primitive {
     }
 }
 
+#[cfg_attr(
+    any(not(target_os = "macos"), feature = "macos-blade"),
+    allow(dead_code)
+)]
 pub(crate) struct RasterTileUpdate {
     pub cache: RasterCacheHandle,
     pub config: RasterCacheConfig,
@@ -967,6 +979,10 @@ pub(crate) struct RasterTileUpdate {
     pub scene: Scene,
 }
 
+#[cfg_attr(
+    any(not(target_os = "macos"), feature = "macos-blade"),
+    allow(dead_code)
+)]
 pub(crate) struct RasterTileUpdateBatch {
     pub cache: RasterCacheHandle,
     pub config: RasterCacheConfig,
@@ -978,12 +994,20 @@ pub(crate) struct RasterTileUpdateBatch {
     pub verify: bool,
 }
 
+#[cfg_attr(
+    any(not(target_os = "macos"), feature = "macos-blade"),
+    allow(dead_code)
+)]
 pub(crate) struct RasterTileUpdateTarget {
     pub key: RasterTileKey,
     pub revision: RasterTileRevision,
     pub source_bounds: Bounds<ScaledPixels>,
 }
 
+#[cfg_attr(
+    any(not(target_os = "macos"), feature = "macos-blade"),
+    allow(dead_code)
+)]
 pub(crate) struct RasterCompositorSurface {
     pub handle: crate::RasterCompositorTransformHandle,
     pub captured_transform: crate::RasterCompositorTransform,

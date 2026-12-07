@@ -177,6 +177,10 @@ impl RasterCompositorTransformHandle {
         self.0.id
     }
 
+    #[cfg_attr(
+        any(not(target_os = "macos"), feature = "macos-blade"),
+        allow(dead_code)
+    )]
     pub(crate) fn updated_at(&self, revision: u64) -> Option<Instant> {
         self.0
             .updates
@@ -280,10 +284,18 @@ impl RasterCacheHandle {
         self.0.config
     }
 
+    #[cfg_attr(
+        any(not(target_os = "macos"), feature = "macos-blade"),
+        allow(dead_code)
+    )]
     pub(crate) fn weak_identity(&self) -> Weak<RasterCacheIdentity> {
         Arc::downgrade(&self.0)
     }
 
+    #[cfg_attr(
+        any(not(target_os = "macos"), feature = "macos-blade"),
+        allow(dead_code)
+    )]
     pub(crate) fn tile_hit(
         &self,
         key: RasterTileKey,
@@ -298,6 +310,10 @@ impl RasterCacheHandle {
         }
     }
 
+    #[cfg_attr(
+        any(not(target_os = "macos"), feature = "macos-blade"),
+        allow(dead_code)
+    )]
     pub(crate) fn tile_miss(
         &self,
         key: RasterTileKey,

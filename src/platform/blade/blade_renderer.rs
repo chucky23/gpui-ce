@@ -903,6 +903,7 @@ impl BladeRenderer {
                         }
                     }
                 }
+                PrimitiveBatch::RasterTiles(_) => {}
             }
         }
         drop(pass);

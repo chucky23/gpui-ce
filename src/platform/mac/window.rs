@@ -1764,6 +1764,7 @@ impl PlatformWindow for MacWindow {
         self.0.lock().renderer.sprite_atlas().clone()
     }
 
+    #[cfg(not(feature = "macos-blade"))]
     fn raster_tile_lookup(
         &self,
         cache: &crate::RasterCacheHandle,
@@ -1776,18 +1777,22 @@ impl PlatformWindow for MacWindow {
             .raster_tile_lookup(cache, key, revision)
     }
 
+    #[cfg(not(feature = "macos-blade"))]
     fn raster_cache_stats(&self, cache: &crate::RasterCacheHandle) -> crate::RasterCacheStats {
         self.0.lock().renderer.raster_cache_stats(cache)
     }
 
+    #[cfg(not(feature = "macos-blade"))]
     fn release_raster_cache(&self, cache: &crate::RasterCacheHandle) {
         self.0.lock().renderer.release_raster_cache(cache);
     }
 
+    #[cfg(not(feature = "macos-blade"))]
     fn take_presented_frame_samples(&self) -> Vec<crate::FramePresentationSample> {
         self.0.lock().renderer.take_presented_frame_samples()
     }
 
+    #[cfg(not(feature = "macos-blade"))]
     fn take_raster_compositor_presentation_samples(
         &self,
     ) -> Vec<crate::RasterCompositorPresentationSample> {
@@ -1797,6 +1802,7 @@ impl PlatformWindow for MacWindow {
             .take_raster_compositor_presentation_samples()
     }
 
+    #[cfg(not(feature = "macos-blade"))]
     fn latch_raster_compositor_transform(
         &self,
         handle: &crate::RasterCompositorTransformHandle,
