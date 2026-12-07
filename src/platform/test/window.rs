@@ -1,8 +1,9 @@
 use crate::{
-    AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTile, Bounds, DispatchEventResult, GpuSpecs,
-    Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow,
-    Point, PromptButton, RequestFrameOptions, Size, TestPlatform, TileId, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowParams,
+    AnyWindowHandle, AtlasKey, AtlasTextureId, AtlasTile, Bounds, Capslock, DispatchEventResult,
+    FileDropEvent, GpuSpecs, Modifiers, Pixels, Platform, PlatformAtlas, PlatformDisplay,
+    PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton, RequestFrameOptions,
+    Size, TestPlatform, TileId, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowParams,
 };
 use collections::HashMap;
 use parking_lot::Mutex;
@@ -27,8 +28,16 @@ pub(crate) struct TestWindowState {
     hover_status_change_callback: Option<Box<dyn FnMut(bool)>>,
     resize_callback: Option<Box<dyn FnMut(Size<Pixels>, f32)>>,
     moved_callback: Option<Box<dyn FnMut()>>,
+    appearance_changed_callback: Option<Box<dyn FnMut()>>,
     input_handler: Option<PlatformInputHandler>,
     is_fullscreen: bool,
+    is_active: bool,
+    mouse_position: Point<Pixels>,
+    modifiers: Modifiers,
+    capslock: Capslock,
+    scale_factor_override: Option<f32>,
+    appearance_override: Option<WindowAppearance>,
+    accessibility_tree: Option<accesskit::TreeUpdate>,
 }
 
 #[derive(Clone)]
@@ -72,18 +81,26 @@ impl TestWindow {
             hover_status_change_callback: None,
             resize_callback: None,
             moved_callback: None,
+            appearance_changed_callback: None,
             input_handler: None,
             is_fullscreen: false,
+            is_active: false,
+            mouse_position: Point::default(),
+            modifiers: Modifiers::default(),
+            capslock: Capslock::default(),
+            scale_factor_override: None,
+            appearance_override: None,
+            accessibility_tree: None,
         })))
     }
 
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {
         let scale_factor = self.scale_factor();
         let mut lock = self.0.lock();
+        lock.bounds.size = size;
         let Some(mut callback) = lock.resize_callback.take() else {
             return;
         };
-        lock.bounds.size = size;
         drop(lock);
         callback(size, scale_factor);
         self.0.lock().resize_callback = Some(callback);
@@ -91,6 +108,7 @@ impl TestWindow {
 
     pub(crate) fn simulate_active_status_change(&self, active: bool) {
         let mut lock = self.0.lock();
+        lock.is_active = active;
         let Some(mut callback) = lock.active_status_change_callback.take() else {
             return;
         };
@@ -99,8 +117,85 @@ impl TestWindow {
         self.0.lock().active_status_change_callback = Some(callback);
     }
 
+    pub(crate) fn testing_set_scale_factor_override(&self, scale: Option<f32>) {
+        let validated = scale.filter(|value| value.is_finite() && *value > 0.0);
+        let (size, new_scale, callback) = {
+            let mut lock = self.0.lock();
+            lock.scale_factor_override = validated;
+            (
+                lock.bounds.size,
+                lock.scale_factor_override.unwrap_or(2.0),
+                lock.resize_callback.take(),
+            )
+        };
+        if let Some(mut callback) = callback {
+            callback(size, new_scale);
+            self.0.lock().resize_callback = Some(callback);
+        }
+    }
+
+    pub(crate) fn testing_set_appearance_override(&self, appearance: Option<WindowAppearance>) {
+        let callback = {
+            let mut lock = self.0.lock();
+            lock.appearance_override = appearance;
+            lock.appearance_changed_callback.take()
+        };
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().appearance_changed_callback = Some(callback);
+        }
+    }
+
+    pub(crate) fn testing_accessibility_tree(&self) -> Option<accesskit::TreeUpdate> {
+        self.0.lock().accessibility_tree.clone()
+    }
+
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
         let mut lock = self.0.lock();
+        match &event {
+            PlatformInput::KeyDown(key_down) => {
+                lock.modifiers = key_down.keystroke.modifiers;
+            }
+            PlatformInput::KeyUp(key_up) => {
+                lock.modifiers = key_up.keystroke.modifiers;
+            }
+            PlatformInput::ModifiersChanged(changed) => {
+                lock.modifiers = changed.modifiers;
+                lock.capslock = changed.capslock;
+            }
+            PlatformInput::MouseDown(mouse_down) => {
+                lock.mouse_position = mouse_down.position;
+                lock.modifiers = mouse_down.modifiers;
+            }
+            PlatformInput::MouseUp(mouse_up) => {
+                lock.mouse_position = mouse_up.position;
+                lock.modifiers = mouse_up.modifiers;
+            }
+            PlatformInput::MouseMove(mouse_move) => {
+                lock.mouse_position = mouse_move.position;
+                lock.modifiers = mouse_move.modifiers;
+            }
+            PlatformInput::MouseExited(mouse_exited) => {
+                lock.mouse_position = mouse_exited.position;
+                lock.modifiers = mouse_exited.modifiers;
+            }
+            PlatformInput::ScrollWheel(scroll) => {
+                lock.mouse_position = scroll.position;
+                lock.modifiers = scroll.modifiers;
+            }
+            PlatformInput::Magnify(magnify) => {
+                lock.mouse_position = magnify.position;
+                lock.modifiers = magnify.modifiers;
+            }
+            PlatformInput::FileDrop(file_drop) => match file_drop {
+                FileDropEvent::Entered { position, .. }
+                | FileDropEvent::Pending { position }
+                | FileDropEvent::Submit { position } => {
+                    lock.mouse_position = *position;
+                }
+                FileDropEvent::Exited => {}
+            },
+        }
         let Some(mut callback) = lock.input_callback.take() else {
             return false;
         };
@@ -129,16 +224,43 @@ impl PlatformWindow for TestWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let mut lock = self.0.lock();
-        lock.bounds.size = size;
+        let (scale_factor, platform) = {
+            let mut lock = self.0.lock();
+            lock.bounds.size = size;
+            (
+                lock.scale_factor_override.unwrap_or(2.0),
+                lock.platform.upgrade(),
+            )
+        };
+        if let Some(platform) = platform {
+            let window = self.clone();
+            platform
+                .foreground_executor()
+                .spawn(async move {
+                    let callback = window.0.lock().resize_callback.take();
+                    if let Some(mut callback) = callback {
+                        callback(size, scale_factor);
+                        window.0.lock().resize_callback = Some(callback);
+                    }
+                })
+                .detach();
+        }
     }
 
     fn scale_factor(&self) -> f32 {
-        2.0
+        self.0.lock().scale_factor_override.unwrap_or(2.0)
     }
 
     fn appearance(&self) -> WindowAppearance {
-        WindowAppearance::Light
+        let lock = self.0.lock();
+        if let Some(appearance) = lock.appearance_override {
+            return appearance;
+        }
+        lock.platform
+            .upgrade()
+            .map_or(WindowAppearance::Light, |platform| {
+                platform.window_appearance()
+            })
     }
 
     fn display(&self) -> Option<std::rc::Rc<dyn crate::PlatformDisplay>> {
@@ -146,15 +268,15 @@ impl PlatformWindow for TestWindow {
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
-        Point::default()
+        self.0.lock().mouse_position
     }
 
     fn modifiers(&self) -> crate::Modifiers {
-        crate::Modifiers::default()
+        self.0.lock().modifiers
     }
 
     fn capslock(&self) -> crate::Capslock {
-        crate::Capslock::default()
+        self.0.lock().capslock
     }
 
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
@@ -192,7 +314,7 @@ impl PlatformWindow for TestWindow {
     }
 
     fn is_active(&self) -> bool {
-        false
+        self.0.lock().is_active
     }
 
     fn is_hovered(&self) -> bool {
@@ -264,7 +386,41 @@ impl PlatformWindow for TestWindow {
         self.0.lock().hit_test_window_control_callback = Some(callback);
     }
 
-    fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
+    fn update_accessibility(&self, tree: accesskit::TreeUpdate) {
+        self.0.lock().accessibility_tree = Some(tree);
+    }
+
+    fn on_appearance_changed(&self, callback: Box<dyn FnMut()>) {
+        self.0.lock().appearance_changed_callback = Some(callback);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    fn testing_set_scale_factor_override(&self, scale: Option<f32>) {
+        self.0.lock().scale_factor_override =
+            scale.filter(|value| value.is_finite() && *value > 0.0);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    fn testing_set_appearance_override(&self, appearance: Option<WindowAppearance>) {
+        self.0.lock().appearance_override = appearance;
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    fn testing_set_viewport_size_override(&self, size: Option<Size<Pixels>>) {
+        if let Some(size) = size.filter(|value| {
+            value.width.0.is_finite()
+                && value.height.0.is_finite()
+                && value.width.0 > 0.0
+                && value.height.0 > 0.0
+        }) {
+            self.0.lock().bounds.size = size;
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    fn testing_accessibility_tree(&self) -> Option<accesskit::TreeUpdate> {
+        self.0.lock().accessibility_tree.clone()
+    }
 
     fn draw(&self, _scene: &crate::Scene) {}
 

@@ -1,11 +1,13 @@
 use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, DrawPhase, Drawable,
-    Element, Empty, EventEmitter, ForegroundExecutor, Global, InputEvent, Keystroke, Modifiers,
-    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Platform, Point, Render, Result, Size, Task, TestDispatcher, TestPlatform,
-    TestScreenCaptureSource, TestWindow, TextSystem, VisualContext, Window, WindowBounds,
-    WindowHandle, WindowOptions, app::GpuiMode,
+    Element, Empty, EventEmitter, ExternalPaths, FileDropEvent, ForegroundExecutor, Global,
+    InputEvent, Keystroke, MagnifyEvent, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, Platform,
+    PlatformTextSystem, Point, Render, Result, ScrollDelta, ScrollWheelEvent, Size, Task,
+    TestDispatcher, TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem, TouchPhase,
+    VisualContext, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions,
+    app::GpuiMode,
 };
 use anyhow::{anyhow, bail};
 use futures::{Stream, StreamExt, channel::oneshot};
@@ -16,7 +18,6 @@ use std::{
 
 /// A TestAppContext is provided to tests created with `#[gpui::test]`, it provides
 /// an implementation of `Context` with additional methods that are useful in tests.
-#[derive(Clone)]
 pub struct TestAppContext {
     #[doc(hidden)]
     pub app: Rc<AppCell>,
@@ -30,6 +31,23 @@ pub struct TestAppContext {
     text_system: Arc<TextSystem>,
     fn_name: Option<&'static str>,
     on_quit: Rc<RefCell<Vec<Box<dyn FnOnce() + 'static>>>>,
+    owned_visual_contexts: Vec<VisualTestContext>,
+}
+
+impl Clone for TestAppContext {
+    fn clone(&self) -> Self {
+        Self {
+            app: self.app.clone(),
+            background_executor: self.background_executor.clone(),
+            foreground_executor: self.foreground_executor.clone(),
+            dispatcher: self.dispatcher.clone(),
+            test_platform: self.test_platform.clone(),
+            text_system: self.text_system.clone(),
+            fn_name: self.fn_name,
+            on_quit: self.on_quit.clone(),
+            owned_visual_contexts: Vec::new(),
+        }
+    }
 }
 
 impl AppContext for TestAppContext {
@@ -124,10 +142,44 @@ impl AppContext for TestAppContext {
 impl TestAppContext {
     /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
+        Self::build_with_text_system(dispatcher, fn_name, Arc::new(NoopTextSystem))
+    }
+
+    /// Creates a new `TestAppContext` backed by the real platform text system (for example,
+    /// `MacTextSystem` on macOS when `font-kit` is enabled) so headless L1 tests measure real
+    /// glyph and font metrics instead of `NoopTextSystem`.
+    pub fn with_platform_text_system() -> Self {
+        let dispatcher = TestDispatcher::new(StdRng::seed_from_u64(0));
+        Self::build_with_platform_text_system(dispatcher, None)
+    }
+
+    /// Creates a new `TestAppContext` with the given dispatcher and real platform text system.
+    pub fn build_with_platform_text_system(
+        dispatcher: TestDispatcher,
+        fn_name: Option<&'static str>,
+    ) -> Self {
+        #[cfg(all(target_os = "macos", feature = "font-kit"))]
+        let platform_text_system: Arc<dyn PlatformTextSystem> =
+            Arc::new(crate::MacTextSystem::new());
+        #[cfg(not(all(target_os = "macos", feature = "font-kit")))]
+        let platform_text_system: Arc<dyn PlatformTextSystem> = Arc::new(NoopTextSystem);
+
+        Self::build_with_text_system(dispatcher, fn_name, platform_text_system)
+    }
+
+    fn build_with_text_system(
+        dispatcher: TestDispatcher,
+        fn_name: Option<&'static str>,
+        platform_text_system: Arc<dyn PlatformTextSystem>,
+    ) -> Self {
         let arc_dispatcher = Arc::new(dispatcher.clone());
         let background_executor = BackgroundExecutor::new(arc_dispatcher.clone());
         let foreground_executor = ForegroundExecutor::new(arc_dispatcher);
-        let platform = TestPlatform::new(background_executor.clone(), foreground_executor.clone());
+        let platform = TestPlatform::new_with_text_system(
+            background_executor.clone(),
+            foreground_executor.clone(),
+            platform_text_system,
+        );
         let asset_source = Arc::new(());
         let http_client = http_client::FakeHttpClient::with_404_response();
         let text_system = Arc::new(TextSystem::new(platform.text_system()));
@@ -144,6 +196,7 @@ impl TestAppContext {
             text_system,
             fn_name,
             on_quit: Rc::new(RefCell::new(Vec::default())),
+            owned_visual_contexts: Vec::new(),
         }
     }
 
@@ -255,7 +308,12 @@ impl TestAppContext {
             )
             .unwrap();
         drop(cx);
-        let cx = VisualTestContext::from_window(*window.deref(), self).into_mut();
+        let visual_context = VisualTestContext::from_window(*window.deref(), self);
+        self.owned_visual_contexts.push(visual_context);
+        let cx = self
+            .owned_visual_contexts
+            .last_mut()
+            .expect("visual context was just pushed");
         cx.run_until_parked();
         cx
     }
@@ -284,10 +342,14 @@ impl TestAppContext {
             .unwrap();
         drop(cx);
         let view = window.root(self).unwrap();
-        let cx = VisualTestContext::from_window(*window.deref(), self).into_mut();
+        let visual_context = VisualTestContext::from_window(*window.deref(), self);
+        self.owned_visual_contexts.push(visual_context);
+        let cx = self
+            .owned_visual_contexts
+            .last_mut()
+            .expect("visual context was just pushed");
         cx.run_until_parked();
 
-        // it might be nice to try and cleanup these at the end of each test.
         (view, cx)
     }
 
@@ -339,6 +401,47 @@ impl TestAppContext {
     /// Simulates the user resizing the window to the new size.
     pub fn simulate_window_resize(&self, window_handle: AnyWindowHandle, size: Size<Pixels>) {
         self.test_window(window_handle).simulate_resize(size);
+    }
+
+    /// Overrides the display scale factor of the given test window and triggers its resize callback.
+    pub fn testing_set_scale_factor_override(
+        &mut self,
+        window_handle: AnyWindowHandle,
+        scale: Option<f32>,
+    ) {
+        self.test_window(window_handle)
+            .testing_set_scale_factor_override(scale);
+        self.background_executor.run_until_parked();
+    }
+
+    /// Overrides the [`WindowAppearance`] of the given test window only (without mutating the
+    /// global `TestPlatform` appearance) and invokes its `on_appearance_changed` callback.
+    pub fn testing_set_appearance_override(
+        &mut self,
+        window_handle: AnyWindowHandle,
+        appearance: Option<WindowAppearance>,
+    ) {
+        self.test_window(window_handle)
+            .testing_set_appearance_override(appearance);
+        self.background_executor.run_until_parked();
+    }
+
+    /// Overrides the default [`WindowAppearance`] reported by `TestPlatform` for windows that do
+    /// not have a per-window appearance override.
+    pub fn testing_set_platform_appearance_override(
+        &mut self,
+        appearance: Option<WindowAppearance>,
+    ) {
+        self.test_platform
+            .testing_set_appearance_override(appearance);
+    }
+
+    /// Returns the most recent AccessKit [`accesskit::TreeUpdate`] delivered to the given test window.
+    pub fn testing_accessibility_tree(
+        &self,
+        window_handle: AnyWindowHandle,
+    ) -> Option<accesskit::TreeUpdate> {
+        self.test_window(window_handle).testing_accessibility_tree()
     }
 
     /// Returns true if there's an alert dialog open.
@@ -445,16 +548,81 @@ impl TestAppContext {
         self.background_executor.run_until_parked()
     }
 
-    /// simulate_input takes a string of text to type.
-    /// cx.simulate_input("abc")
-    /// will type abc into your current editor
+    /// simulate_input takes a UTF-8 string of text (including Cyrillic, punctuation, and symbols)
+    /// and dispatches each character as a keystroke with `key_char` populated.
     /// This will also run the background executor until it's parked.
     pub fn simulate_input(&mut self, window: AnyWindowHandle, input: &str) {
-        for keystroke in input.split("").map(Keystroke::parse).map(Result::unwrap) {
+        let mut chars = input.chars().peekable();
+        while let Some(character) = chars.next() {
+            if character == '\r' && chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+            let keystroke = keystroke_for_input_char(character);
             self.dispatch_keystroke(window, keystroke);
         }
 
         self.background_executor.run_until_parked()
+    }
+
+    /// Simulates a scroll wheel or trackpad scroll event on the given window.
+    pub fn simulate_scroll(
+        &mut self,
+        window: AnyWindowHandle,
+        position: Point<Pixels>,
+        delta: ScrollDelta,
+        touch_phase: impl Into<Option<TouchPhase>>,
+        modifiers: Modifiers,
+    ) {
+        self.test_window(window).simulate_input(
+            ScrollWheelEvent {
+                position,
+                delta,
+                modifiers,
+                touch_phase: touch_phase.into().unwrap_or(TouchPhase::Moved),
+            }
+            .to_platform_input(),
+        );
+        self.background_executor.run_until_parked();
+    }
+
+    /// Simulates a trackpad magnification (pinch-to-zoom) gesture event on the given window.
+    pub fn simulate_magnify(
+        &mut self,
+        window: AnyWindowHandle,
+        position: Point<Pixels>,
+        magnification: f32,
+        touch_phase: impl Into<Option<TouchPhase>>,
+        modifiers: Modifiers,
+    ) {
+        self.test_window(window).simulate_input(
+            MagnifyEvent {
+                position,
+                magnification,
+                modifiers,
+                touch_phase: touch_phase.into().unwrap_or(TouchPhase::Moved),
+            }
+            .to_platform_input(),
+        );
+        self.background_executor.run_until_parked();
+    }
+
+    /// Simulates dragging and dropping external files onto the given window at `position`.
+    pub fn simulate_file_drop(
+        &mut self,
+        window: AnyWindowHandle,
+        position: Point<Pixels>,
+        paths: impl Into<ExternalPaths>,
+    ) {
+        let mut test_window = self.test_window(window);
+        test_window.simulate_input(
+            FileDropEvent::Entered {
+                position,
+                paths: paths.into(),
+            }
+            .to_platform_input(),
+        );
+        test_window.simulate_input(FileDropEvent::Submit { position }.to_platform_input());
+        self.background_executor.run_until_parked();
     }
 
     /// dispatches a single Keystroke (see also `simulate_keystrokes` and `simulate_input`)
@@ -822,8 +990,54 @@ impl VisualTestContext {
         self.simulate_window_resize(self.window, size)
     }
 
+    /// Simulates a scroll wheel or trackpad scroll event on this window.
+    pub fn simulate_scroll(
+        &mut self,
+        position: Point<Pixels>,
+        delta: ScrollDelta,
+        touch_phase: impl Into<Option<TouchPhase>>,
+        modifiers: Modifiers,
+    ) {
+        self.cx
+            .simulate_scroll(self.window, position, delta, touch_phase, modifiers);
+    }
+
+    /// Simulates a trackpad magnification (pinch-to-zoom) gesture event on this window.
+    pub fn simulate_magnify(
+        &mut self,
+        position: Point<Pixels>,
+        magnification: f32,
+        touch_phase: impl Into<Option<TouchPhase>>,
+        modifiers: Modifiers,
+    ) {
+        self.cx
+            .simulate_magnify(self.window, position, magnification, touch_phase, modifiers);
+    }
+
+    /// Simulates dragging and dropping external files onto this window at `position`.
+    pub fn simulate_file_drop(&mut self, position: Point<Pixels>, paths: impl Into<ExternalPaths>) {
+        self.cx.simulate_file_drop(self.window, position, paths);
+    }
+
+    /// Overrides the display scale factor of this test window and triggers its resize callback.
+    pub fn testing_set_scale_factor_override(&mut self, scale: Option<f32>) {
+        self.cx
+            .testing_set_scale_factor_override(self.window, scale);
+    }
+
+    /// Overrides the [`WindowAppearance`] of this test window and triggers `on_appearance_changed`.
+    pub fn testing_set_appearance_override(&mut self, appearance: Option<WindowAppearance>) {
+        self.cx
+            .testing_set_appearance_override(self.window, appearance);
+    }
+
+    /// Returns the most recent AccessKit [`accesskit::TreeUpdate`] delivered to this test window.
+    pub fn testing_accessibility_tree(&self) -> Option<accesskit::TreeUpdate> {
+        self.cx.testing_accessibility_tree(self.window)
+    }
+
     /// debug_bounds returns the bounds of the element with the given selector.
-    pub fn debug_bounds(&mut self, selector: &'static str) -> Option<Bounds<Pixels>> {
+    pub fn debug_bounds(&mut self, selector: &str) -> Option<Bounds<Pixels>> {
         self.update(|window, _| window.rendered_frame.debug_bounds.get(selector).copied())
     }
 
@@ -898,20 +1112,48 @@ impl VisualTestContext {
         }
     }
 
-    /// Get an &mut VisualTestContext (which is mostly what you need to pass to other methods).
-    /// This method internally retains the VisualTestContext until the end of the test.
+    /// Get an `&'static mut VisualTestContext` by leaking the context for the remainder of the test process.
+    ///
+    /// Prefer [`TestAppContext::add_window_view`] or [`TestAppContext::add_empty_window`], which
+    /// store the context on [`TestAppContext`] and drop it cleanly without leaking.
     pub fn into_mut(self) -> &'static mut Self {
-        let ptr = Box::into_raw(Box::new(self));
-        // safety: on_quit will be called after the test has finished.
-        // the executor will ensure that all tasks related to the test have stopped.
-        // so there is no way for cx to be accessed after on_quit is called.
-        // todo: This is unsound under stacked borrows (also tree borrows probably?)
-        // the mutable reference invalidates `ptr` which is later used in the closure
-        let cx = unsafe { &mut *ptr };
-        cx.on_quit(move || unsafe {
-            drop(Box::from_raw(ptr));
-        });
-        cx
+        Box::leak(Box::new(self))
+    }
+}
+
+fn keystroke_for_input_char(character: char) -> Keystroke {
+    match character {
+        ' ' => Keystroke {
+            modifiers: Modifiers::none(),
+            key: "space".to_string(),
+            key_char: Some(" ".to_string()),
+        },
+        '\t' => Keystroke {
+            modifiers: Modifiers::none(),
+            key: "tab".to_string(),
+            key_char: Some("\t".to_string()),
+        },
+        '\n' | '\r' => Keystroke {
+            modifiers: Modifiers::none(),
+            key: "enter".to_string(),
+            key_char: Some("\n".to_string()),
+        },
+        'A'..='Z' => Keystroke {
+            modifiers: Modifiers {
+                shift: true,
+                ..Modifiers::none()
+            },
+            key: character.to_ascii_lowercase().to_string(),
+            key_char: Some(character.to_string()),
+        },
+        other => {
+            let text = other.to_string();
+            Keystroke {
+                modifiers: Modifiers::none(),
+                key: text.clone(),
+                key_char: Some(text),
+            }
+        }
     }
 }
 

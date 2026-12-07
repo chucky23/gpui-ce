@@ -552,6 +552,18 @@ impl ExternalPaths {
     }
 }
 
+impl From<Vec<PathBuf>> for ExternalPaths {
+    fn from(paths: Vec<PathBuf>) -> Self {
+        Self(SmallVec::from_vec(paths))
+    }
+}
+
+impl From<SmallVec<[PathBuf; 2]>> for ExternalPaths {
+    fn from(paths: SmallVec<[PathBuf; 2]>) -> Self {
+        Self(paths)
+    }
+}
+
 impl Render for ExternalPaths {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         // the platform will render icons for the dragged files

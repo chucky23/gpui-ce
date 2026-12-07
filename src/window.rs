@@ -7330,4 +7330,275 @@ mod tests {
             assert_eq!(reduced_diag.active_animation_count, 0);
         });
     }
+
+    #[gpui::test]
+    fn test_support_l1_utf8_input_overrides_accessibility_and_debug_bounds(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{
+            ElementInputHandler, EntityInputHandler, ExternalPaths, ScrollDelta, TouchPhase,
+            UTF16Selection,
+        };
+
+        struct L1ContractView {
+            focus_handle: FocusHandle,
+            text: String,
+            scroll_events: usize,
+            magnify_events: usize,
+            dropped_paths: Vec<std::path::PathBuf>,
+            appearance_changes: usize,
+            resize_changes: usize,
+            _subscriptions: Vec<Subscription>,
+        }
+
+        impl EntityInputHandler for L1ContractView {
+            fn text_for_range(
+                &mut self,
+                _range: Range<usize>,
+                _adjusted_range: &mut Option<Range<usize>>,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<String> {
+                Some(self.text.clone())
+            }
+
+            fn selected_text_range(
+                &mut self,
+                _ignore_disabled_input: bool,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<UTF16Selection> {
+                let len = self.text.encode_utf16().count();
+                Some(UTF16Selection {
+                    range: len..len,
+                    reversed: false,
+                })
+            }
+
+            fn marked_text_range(
+                &self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<Range<usize>> {
+                None
+            }
+
+            fn unmark_text(&mut self, _window: &mut Window, _cx: &mut Context<Self>) {}
+
+            fn replace_text_in_range(
+                &mut self,
+                _range: Option<Range<usize>>,
+                text: &str,
+                _window: &mut Window,
+                cx: &mut Context<Self>,
+            ) {
+                self.text.push_str(text);
+                cx.notify();
+            }
+
+            fn replace_and_mark_text_in_range(
+                &mut self,
+                _range: Option<Range<usize>>,
+                new_text: &str,
+                _new_selected_range: Option<Range<usize>>,
+                _window: &mut Window,
+                cx: &mut Context<Self>,
+            ) {
+                self.text.push_str(new_text);
+                cx.notify();
+            }
+
+            fn bounds_for_range(
+                &mut self,
+                _range_utf16: Range<usize>,
+                element_bounds: Bounds<Pixels>,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<Bounds<Pixels>> {
+                Some(element_bounds)
+            }
+
+            fn character_index_for_point(
+                &mut self,
+                _point: Point<Pixels>,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> Option<usize> {
+                Some(0)
+            }
+        }
+
+        impl Render for L1ContractView {
+            fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                let mut label_node = accesskit::Node::new(accesskit::Role::TextInput);
+                label_node.set_label("Cyrillic input");
+                label_node.set_value(self.text.as_str());
+
+                let entity = cx.entity();
+                let focus_handle = self.focus_handle.clone();
+
+                div()
+                    .id("l1-root")
+                    .debug_selector(|| "l1.root".to_string())
+                    .track_focus(&self.focus_handle)
+                    .accessibility(label_node)
+                    .size_full()
+                    .child(
+                        crate::canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, cx| {
+                                window.handle_input(
+                                    &focus_handle,
+                                    ElementInputHandler::new(bounds, entity),
+                                    cx,
+                                );
+                            },
+                        )
+                        .size_full(),
+                    )
+                    .on_scroll_wheel(cx.listener(|this, _event, _window, _cx| {
+                        this.scroll_events += 1;
+                    }))
+                    .on_magnify(cx.listener(|this, _event, _window, _cx| {
+                        this.magnify_events += 1;
+                    }))
+                    .on_drop::<ExternalPaths>(cx.listener(
+                        |this, paths: &ExternalPaths, _window, _cx| {
+                            this.dropped_paths = paths.paths().to_vec();
+                        },
+                    ))
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle);
+            let appearance_sub =
+                cx.observe_window_appearance(window, |this: &mut L1ContractView, _window, _cx| {
+                    this.appearance_changes += 1;
+                });
+            let bounds_sub =
+                cx.observe_window_bounds(window, |this: &mut L1ContractView, _window, _cx| {
+                    this.resize_changes += 1;
+                });
+            L1ContractView {
+                focus_handle,
+                text: String::new(),
+                scroll_events: 0,
+                magnify_events: 0,
+                dropped_paths: Vec::new(),
+                appearance_changes: 0,
+                resize_changes: 0,
+                _subscriptions: vec![appearance_sub, bounds_sub],
+            }
+        });
+
+        let dynamic_selector = format!("{}.{}", "l1", "root");
+        let root_bounds = cx
+            .debug_bounds(&dynamic_selector)
+            .expect("debug_bounds must find dynamic &str selector");
+        assert!(!root_bounds.is_empty());
+
+        cx.simulate_input("Привет, мир! - 42");
+        assert_eq!(
+            view.read_with(cx, |this, _| this.text.clone()),
+            "Привет, мир! - 42"
+        );
+
+        let tree = cx
+            .testing_accessibility_tree()
+            .expect("TestWindow must retain latest accesskit::TreeUpdate");
+        assert!(
+            tree.nodes
+                .iter()
+                .any(|(_, node)| node.label() == Some("Cyrillic input")),
+            "accessibility tree must contain Cyrillic input node"
+        );
+
+        let second_window = cx.add_window(|_, _| crate::Empty);
+        cx.testing_set_scale_factor_override(Some(1.0));
+        assert!((cx.update(|window, _| window.scale_factor()) - 1.0).abs() < f32::EPSILON);
+
+        cx.testing_set_appearance_override(Some(WindowAppearance::Dark));
+        assert_eq!(
+            cx.update(|window, _| window.appearance()),
+            WindowAppearance::Dark
+        );
+        assert_eq!(
+            second_window
+                .update(cx, |_, window, _| window.appearance())
+                .expect("second window must remain open"),
+            WindowAppearance::Light,
+            "per-window appearance override must not leak into other windows"
+        );
+        assert!(view.read_with(cx, |this, _| this.appearance_changes) >= 1);
+
+        let resize_before = view.read_with(cx, |this, _| this.resize_changes);
+        cx.update(|window, _| window.resize(size(px(500.), px(350.))));
+        cx.run_until_parked();
+        assert_eq!(
+            cx.update(|window, _| window.viewport_size()),
+            size(px(500.), px(350.))
+        );
+        assert!(view.read_with(cx, |this, _| this.resize_changes) > resize_before);
+
+        cx.update(|window, _| window.activate_window());
+        cx.run_until_parked();
+        assert!(cx.update(|window, _| window.platform_window.is_active()));
+
+        let center = point(px(50.), px(50.));
+        cx.simulate_scroll(
+            center,
+            ScrollDelta::Pixels(point(px(0.), px(-12.))),
+            TouchPhase::Moved,
+            Modifiers::shift(),
+        );
+        assert_eq!(
+            cx.update(|window, _| window.platform_window.mouse_position()),
+            center
+        );
+        assert_eq!(
+            cx.update(|window, _| window.platform_window.modifiers()),
+            Modifiers::shift()
+        );
+        assert_eq!(view.read_with(cx, |this, _| this.scroll_events), 1);
+
+        cx.simulate_magnify(center, 0.25, TouchPhase::Moved, Modifiers::none());
+        assert_eq!(view.read_with(cx, |this, _| this.magnify_events), 1);
+
+        let dropped = vec![std::path::PathBuf::from("/tmp/example-drop.txt")];
+        cx.simulate_file_drop(center, dropped.clone());
+        assert_eq!(
+            view.read_with(cx, |this, _| this.dropped_paths.clone()),
+            dropped
+        );
+    }
+
+    #[test]
+    fn test_app_context_with_platform_text_system_loads_real_metrics_on_macos() {
+        let cx = TestAppContext::with_platform_text_system();
+        let text_system = cx.text_system();
+        #[cfg(all(target_os = "macos", feature = "font-kit"))]
+        {
+            let families = text_system.all_font_names();
+            assert!(
+                !families.is_empty(),
+                "platform text system on macOS must enumerate real system fonts"
+            );
+            let font_id = text_system.resolve_font(&crate::font(".SystemUIFont"));
+            let advance = text_system
+                .advance(font_id, px(14.0), 'W')
+                .expect("must compute glyph advance");
+            assert!(
+                advance.width > px(5.0),
+                "real font metrics should produce positive glyph width, got {:?}",
+                advance
+            );
+        }
+        #[cfg(not(all(target_os = "macos", feature = "font-kit")))]
+        {
+            let _ = text_system;
+        }
+        cx.quit();
+    }
 }
