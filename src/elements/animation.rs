@@ -116,6 +116,8 @@ impl<E: IntoElement + 'static> IntoElement for AnimationElement<E> {
 
 struct AnimationState {
     start: Instant,
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    virtual_start: Option<Duration>,
     animation_ix: usize,
 }
 
@@ -141,27 +143,64 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
         window.with_element_state(global_id.unwrap(), |state, window| {
             let mut state = state.unwrap_or_else(|| AnimationState {
                 start: Instant::now(),
+                #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+                virtual_start: window.testing_animation_clock(),
                 animation_ix: 0,
             });
-            let animation_ix = state.animation_ix;
 
-            let mut delta = state.start.elapsed().as_secs_f32()
-                / self.animations[animation_ix].duration.as_secs_f32();
+            #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+            let reduced_motion = window.testing_reduced_motion();
+            #[cfg(not(any(test, feature = "test-support", feature = "testing-hooks")))]
+            let reduced_motion = false;
 
-            let mut done = false;
-            if delta > 1.0 {
-                if self.animations[animation_ix].oneshot {
-                    if animation_ix >= self.animations.len() - 1 {
-                        done = true;
-                    } else {
-                        state.start = Instant::now();
-                        state.animation_ix += 1;
+            let (animation_ix, delta, done) = if reduced_motion {
+                let last_index = self.animations.len().saturating_sub(1);
+                state.animation_ix = last_index;
+                (last_index, 1.0, true)
+            } else {
+                let animation_ix = state.animation_ix;
+                let elapsed = {
+                    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+                    {
+                        if let Some(virtual_now) = window.testing_animation_clock() {
+                            let virtual_start = state.virtual_start.unwrap_or(Duration::ZERO);
+                            virtual_now.saturating_sub(virtual_start)
+                        } else {
+                            state.start.elapsed()
+                        }
                     }
-                    delta = 1.0;
+                    #[cfg(not(any(test, feature = "test-support", feature = "testing-hooks")))]
+                    {
+                        state.start.elapsed()
+                    }
+                };
+                let duration = self.animations[animation_ix].duration;
+                let mut delta = if duration.is_zero() {
+                    1.0
                 } else {
-                    delta %= 1.0;
+                    elapsed.as_secs_f32() / duration.as_secs_f32()
+                };
+
+                let mut done = false;
+                if delta >= 1.0 {
+                    if self.animations[animation_ix].oneshot {
+                        if animation_ix >= self.animations.len() - 1 {
+                            done = true;
+                        } else {
+                            state.start = Instant::now();
+                            #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+                            {
+                                state.virtual_start = window.testing_animation_clock();
+                            }
+                            state.animation_ix += 1;
+                        }
+                        delta = 1.0;
+                    } else {
+                        delta %= 1.0;
+                    }
                 }
-            }
+                (animation_ix, delta, done)
+            };
             let delta = (self.animations[animation_ix].easing)(delta);
 
             debug_assert!(
@@ -174,6 +213,11 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
 
             if !done {
                 window.request_animation_frame();
+                #[cfg(feature = "testing-hooks")]
+                window.next_frame.testing_active_animations.push((
+                    format!("{:?}", self.id),
+                    !self.animations[animation_ix].oneshot,
+                ));
             }
 
             ((element.request_layout(window, cx), element), state)

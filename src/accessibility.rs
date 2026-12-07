@@ -98,6 +98,10 @@ pub(crate) struct AccessibilityTree {
     ids: FxHashMap<SemanticId, NodeId>,
     handlers: FxHashMap<NodeId, Rc<SemanticElement>>,
     previous: Option<TreeUpdate>,
+    #[cfg(feature = "testing-hooks")]
+    paint_node_ids: FxHashMap<usize, NodeId>,
+    #[cfg(feature = "testing-hooks")]
+    nodes_by_id: FxHashMap<NodeId, Node>,
 }
 
 impl AccessibilityTree {
@@ -117,6 +121,11 @@ impl AccessibilityTree {
         let mut live_ids = FxHashMap::default();
         let mut positions = FxHashMap::default();
         self.handlers.clear();
+        #[cfg(feature = "testing-hooks")]
+        {
+            self.paint_node_ids.clear();
+            self.nodes_by_id.clear();
+        }
         let mut focus = root;
         for event in elements {
             match event {
@@ -157,6 +166,11 @@ impl AccessibilityTree {
                         }
                         nodes[parent].1.push_child(id);
                         parents.push((nodes.len(), blocked));
+                        #[cfg(feature = "testing-hooks")]
+                        {
+                            self.paint_node_ids.insert(Rc::as_ptr(element) as usize, id);
+                            self.nodes_by_id.insert(id, node.clone());
+                        }
                         nodes.push((id, node));
                     }
                 }
@@ -187,6 +201,23 @@ impl AccessibilityTree {
         (element.node.supports_action(request.action)
             || (request.action == Action::Focus && element.focus.is_some()))
         .then(|| element.clone())
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    pub fn node_id_for_element(&self, element: &Rc<SemanticElement>) -> Option<NodeId> {
+        self.paint_node_ids
+            .get(&(Rc::as_ptr(element) as usize))
+            .copied()
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    pub fn node(&self, node_id: NodeId) -> Option<&Node> {
+        self.nodes_by_id.get(&node_id)
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    pub fn last_tree_update(&self) -> Option<&TreeUpdate> {
+        self.previous.as_ref()
     }
 }
 

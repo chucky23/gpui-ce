@@ -550,8 +550,12 @@ struct MacWindowState {
     /// `step` по сигналу готовности.
     #[cfg(not(feature = "macos-blade"))]
     frame_waits_for_drawable: bool,
-    #[cfg(feature = "testing-hooks")]
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     testing_scale_override: Option<f32>,
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    testing_appearance_override: Option<WindowAppearance>,
+    #[cfg(feature = "testing-hooks")]
+    testing_viewport_size_override: Option<Size<Pixels>>,
 }
 
 impl MacWindowState {
@@ -676,7 +680,7 @@ impl MacWindowState {
         window_frame.origin.y =
             screen_frame.size.height - window_frame.origin.y - window_frame.size.height;
 
-        Bounds::new(
+        let bounds = Bounds::new(
             point(
                 px((window_frame.origin.x - screen_frame.origin.x) as f32),
                 px((window_frame.origin.y + screen_frame.origin.y) as f32),
@@ -685,17 +689,26 @@ impl MacWindowState {
                 px(window_frame.size.width as f32),
                 px(window_frame.size.height as f32),
             ),
-        )
+        );
+        #[cfg(feature = "testing-hooks")]
+        if let Some(override_size) = self.testing_viewport_size_override {
+            return Bounds::new(bounds.origin, override_size);
+        }
+        bounds
     }
 
     fn content_size(&self) -> Size<Pixels> {
+        #[cfg(feature = "testing-hooks")]
+        if let Some(override_size) = self.testing_viewport_size_override {
+            return override_size;
+        }
         let NSSize { width, height, .. } =
             unsafe { NSView::frame(self.native_window.contentView()) }.size;
         size(px(width as f32), px(height as f32))
     }
 
     fn scale_factor(&self) -> f32 {
-        #[cfg(feature = "testing-hooks")]
+        #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
         if let Some(override_scale) = self.testing_scale_override {
             return override_scale;
         }
@@ -890,8 +903,12 @@ impl MacWindow {
                 last_requested_trace_display_tick: None,
                 #[cfg(not(feature = "macos-blade"))]
                 frame_waits_for_drawable: false,
-                #[cfg(feature = "testing-hooks")]
+                #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
                 testing_scale_override: None,
+                #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+                testing_appearance_override: None,
+                #[cfg(feature = "testing-hooks")]
+                testing_viewport_size_override: None,
             }));
             let mut window = Self(state, accessibility);
 
@@ -1229,8 +1246,13 @@ impl PlatformWindow for MacWindow {
     }
 
     fn appearance(&self) -> WindowAppearance {
+        let state = self.0.lock();
+        #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+        if let Some(override_appearance) = state.testing_appearance_override {
+            return override_appearance;
+        }
         unsafe {
-            let appearance: id = msg_send![self.0.lock().native_window, effectiveAppearance];
+            let appearance: id = msg_send![state.native_window, effectiveAppearance];
             WindowAppearance::from_native(appearance)
         }
     }
@@ -1701,10 +1723,37 @@ impl PlatformWindow for MacWindow {
             .render_offscreen(scene, logical_size, scale, frame_id, request)
     }
 
-    #[cfg(feature = "testing-hooks")]
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     fn testing_set_scale_factor_override(&self, scale: Option<f32>) {
         self.0.lock().testing_scale_override =
             scale.filter(|value| value.is_finite() && *value > 0.0);
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    fn testing_set_appearance_override(&self, appearance: Option<WindowAppearance>) {
+        self.0.lock().testing_appearance_override = appearance;
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    fn testing_set_viewport_size_override(&self, size: Option<Size<Pixels>>) {
+        self.0.lock().testing_viewport_size_override = size.filter(|value| {
+            value.width.0.is_finite()
+                && value.height.0.is_finite()
+                && value.width.0 > 0.0
+                && value.height.0 > 0.0
+        });
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    fn testing_native_window_id(&self) -> Option<u32> {
+        let native_window = self.0.lock().native_window;
+        if native_window.is_null() {
+            return None;
+        }
+        // SAFETY: `windowNumber` is a standard NSWindow getter returning `NSInteger` (`CGWindowID` when > 0).
+        let window_number: cocoa::foundation::NSInteger =
+            unsafe { msg_send![native_window, windowNumber] };
+        u32::try_from(window_number).ok().filter(|id| *id != 0)
     }
 
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {

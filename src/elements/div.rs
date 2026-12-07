@@ -2016,6 +2016,17 @@ impl Interactivity {
                 }
                 if let Some(focus_handle) = &self.tracked_focus_handle {
                     window.next_frame.tab_stops.insert(focus_handle);
+                    #[cfg(feature = "testing-hooks")]
+                    if let Some(stable_id) = self
+                        .debug_selector
+                        .clone()
+                        .or_else(|| global_id.map(|id| format!("{id:?}")))
+                    {
+                        window
+                            .next_frame
+                            .testing_focus_ids
+                            .insert(focus_handle.id, stable_id);
+                    }
                     if self.suppress_descendant_tab_stops {
                         window
                             .next_frame

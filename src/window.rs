@@ -730,6 +730,10 @@ pub(crate) struct Frame {
     pub(crate) testing_hitbox_ids: FxHashMap<HitboxId, String>,
     #[cfg(feature = "testing-hooks")]
     pub(crate) testing_node_hitboxes: FxHashMap<String, HitboxId>,
+    #[cfg(feature = "testing-hooks")]
+    pub(crate) testing_focus_ids: FxHashMap<FocusId, String>,
+    #[cfg(feature = "testing-hooks")]
+    pub(crate) testing_active_animations: Vec<(String, bool)>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -845,6 +849,10 @@ impl Frame {
             testing_hitbox_ids: FxHashMap::default(),
             #[cfg(feature = "testing-hooks")]
             testing_node_hitboxes: FxHashMap::default(),
+            #[cfg(feature = "testing-hooks")]
+            testing_focus_ids: FxHashMap::default(),
+            #[cfg(feature = "testing-hooks")]
+            testing_active_animations: Vec::new(),
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             next_inspector_instance_ids: FxHashMap::default(),
@@ -878,6 +886,8 @@ impl Frame {
             self.testing_debug_bounds.clear();
             self.testing_hitbox_ids.clear();
             self.testing_node_hitboxes.clear();
+            self.testing_focus_ids.clear();
+            self.testing_active_animations.clear();
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -1021,6 +1031,10 @@ pub struct Window {
     frame_trace_display_tick: Rc<Cell<Option<crate::frame_trace::FrameTraceDisplayTick>>>,
     #[cfg(feature = "testing-hooks")]
     testing_frame_id: u64,
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    testing_animation_clock: Option<Duration>,
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    testing_reduced_motion: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -1343,15 +1357,7 @@ impl Window {
             Box::new(move |request| {
                 handle
                     .update(&mut cx, |_, window, cx| {
-                        if let Some(element) = window.accessibility.target(&request) {
-                            if request.action == accesskit::Action::Focus
-                                && let Some(focus) = &element.focus
-                            {
-                                focus.focus(window);
-                            } else if let Some(handler) = &element.action {
-                                handler(&request, window, cx);
-                            }
-                        }
+                        window.handle_accessibility_action(&request, cx);
                     })
                     .log_err();
             })
@@ -1506,6 +1512,10 @@ impl Window {
             frame_trace_display_tick,
             #[cfg(feature = "testing-hooks")]
             testing_frame_id: 0,
+            #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+            testing_animation_clock: None,
+            #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+            testing_reduced_motion: false,
         })
     }
 
@@ -5292,6 +5302,27 @@ impl Window {
         self.modifiers = modifiers;
     }
 
+    pub(crate) fn handle_accessibility_action(
+        &mut self,
+        request: &accesskit::ActionRequest,
+        cx: &mut App,
+    ) -> bool {
+        let Some(element) = self.accessibility.target(request) else {
+            return false;
+        };
+        if request.action == accesskit::Action::Focus
+            && let Some(focus) = &element.focus
+        {
+            focus.focus(self);
+            return true;
+        }
+        if let Some(handler) = &element.action {
+            handler(request, self, cx);
+            return true;
+        }
+        false
+    }
+
     /// Returns the monotonic identifier of the most recently rendered frame.
     #[cfg(feature = "testing-hooks")]
     pub fn testing_frame_id(&self) -> u64 {
@@ -5305,6 +5336,34 @@ impl Window {
         self.invalidator.is_dirty()
             || !self.dirty_views.is_empty()
             || !self.next_frame_callbacks.borrow().is_empty()
+    }
+
+    /// Returns a detailed breakdown of why the window is currently dirty or unsettled.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_settle_diagnostics(&self) -> crate::testing_hooks::TestingSettleDiagnostics {
+        let mut dirty_views: Vec<EntityId> = self.dirty_views.iter().copied().collect();
+        dirty_views.sort_unstable();
+        let active_animations: Vec<String> = self
+            .rendered_frame
+            .testing_active_animations
+            .iter()
+            .map(|(identifier, _)| identifier.clone())
+            .collect();
+        let has_repeating_animation = self
+            .rendered_frame
+            .testing_active_animations
+            .iter()
+            .any(|(_, is_repeating)| *is_repeating);
+        crate::testing_hooks::TestingSettleDiagnostics {
+            is_dirty: self.testing_is_dirty(),
+            window_invalidated: self.invalidator.is_dirty(),
+            dirty_view_count: dirty_views.len(),
+            dirty_views,
+            next_frame_callback_count: self.next_frame_callbacks.borrow().len(),
+            active_animation_count: active_animations.len(),
+            active_animations,
+            has_repeating_animation,
+        }
     }
 
     /// Synchronously drains pending `on_next_frame` callbacks and executes layout, prepaint,
@@ -5336,6 +5395,70 @@ impl Window {
         }
     }
 
+    /// Dispatches an AccessKit [`accesskit::ActionRequest`] through the real GPUI accessibility
+    /// routing table (`AccessibilityTree::target`), returning `true` if a live handler or focus
+    /// target handled the request.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_dispatch_accessibility_action(
+        &mut self,
+        request: accesskit::ActionRequest,
+        cx: &mut App,
+    ) -> bool {
+        self.handle_accessibility_action(&request, cx)
+    }
+
+    /// Returns the native OS window identifier (on macOS, the `CGWindowID` from `NSWindow.windowNumber`)
+    /// when backed by a real platform window.
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_native_window_id(&self) -> Option<u32> {
+        self.platform_window.testing_native_window_id()
+    }
+
+    /// Returns the most recent AccessKit [`accesskit::TreeUpdate`] emitted for this window.
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    pub fn testing_accessibility_tree(&self) -> Option<accesskit::TreeUpdate> {
+        self.platform_window
+            .testing_accessibility_tree()
+            .or_else(|| self.accessibility.last_tree_update().cloned())
+    }
+
+    /// Advances the window's virtual animation clock by `delta`, switching [`crate::AnimationElement`]
+    /// evaluation from wall-clock `Instant::now()` to deterministic virtual time.
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    pub fn testing_advance_animation_clock(&mut self, delta: Duration) {
+        let current = self.testing_animation_clock.unwrap_or(Duration::ZERO);
+        self.testing_animation_clock = Some(current.saturating_add(delta));
+        self.refresh();
+    }
+
+    /// Resets the window's animation clock back to wall-clock `Instant::now()`.
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    pub fn testing_reset_animation_clock(&mut self) {
+        self.testing_animation_clock = None;
+        self.refresh();
+    }
+
+    /// Returns the current virtual animation clock position, or `None` when wall-clock time is active.
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    pub fn testing_animation_clock(&self) -> Option<Duration> {
+        self.testing_animation_clock
+    }
+
+    /// Enables or disables reduced-motion mode for [`crate::AnimationElement`] instances in this window.
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    pub fn testing_set_reduced_motion(&mut self, reduced: bool) {
+        if self.testing_reduced_motion != reduced {
+            self.testing_reduced_motion = reduced;
+            self.refresh();
+        }
+    }
+
+    /// Returns whether reduced-motion mode is currently enabled for this window.
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    pub fn testing_reduced_motion(&self) -> bool {
+        self.testing_reduced_motion
+    }
+
     /// Directly inserts text through the active `PlatformInputHandler` (`replace_text_in_range`),
     /// distinct from physical `KeyDown`/`KeyUp` events and OS IME composition.
     #[cfg(feature = "testing-hooks")]
@@ -5349,11 +5472,35 @@ impl Window {
     }
 
     /// Overrides the window's effective display scale factor for deterministic offscreen rendering.
-    #[cfg(feature = "testing-hooks")]
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     pub fn testing_set_scale_factor(&mut self, scale: Option<f32>) {
         self.platform_window
             .testing_set_scale_factor_override(scale);
         self.scale_factor = self.platform_window.scale_factor();
+        self.refresh();
+    }
+
+    /// Synchronously overrides the window's logical viewport size and notifies bounds observers
+    /// without waiting for asynchronous platform resize callbacks (such as `NSWindow::setContentSize_`).
+    #[cfg(feature = "testing-hooks")]
+    pub fn testing_set_viewport_size(&mut self, viewport_size: Size<Pixels>, cx: &mut App) {
+        self.platform_window
+            .testing_set_viewport_size_override(Some(viewport_size));
+        self.bounds_changed(cx);
+    }
+
+    /// Synchronously overrides (or clears, with `None`) the window's [`WindowAppearance`] and
+    /// notifies appearance observers without depending on the system `effectiveAppearance`.
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    pub fn testing_set_appearance_override(
+        &mut self,
+        appearance: Option<WindowAppearance>,
+        cx: &mut App,
+    ) {
+        self.platform_window
+            .testing_set_appearance_override(appearance);
+        self.appearance_changed(cx);
+        self.refresh();
     }
 
     /// Renders the current frame offscreen on the platform GPU and reads back RGBA8 pixels.
@@ -5386,9 +5533,35 @@ impl Window {
         use crate::accessibility::SemanticPaint;
         use crate::testing_hooks::{TestingFrameSnapshot, TestingSemanticNode};
 
+        const ALL_ACCESSKIT_ACTIONS: &[accesskit::Action] = &[
+            accesskit::Action::Click,
+            accesskit::Action::Focus,
+            accesskit::Action::Blur,
+            accesskit::Action::Collapse,
+            accesskit::Action::Expand,
+            accesskit::Action::CustomAction,
+            accesskit::Action::Decrement,
+            accesskit::Action::Increment,
+            accesskit::Action::HideTooltip,
+            accesskit::Action::ShowTooltip,
+            accesskit::Action::ReplaceSelectedText,
+            accesskit::Action::ScrollDown,
+            accesskit::Action::ScrollLeft,
+            accesskit::Action::ScrollRight,
+            accesskit::Action::ScrollUp,
+            accesskit::Action::ScrollIntoView,
+            accesskit::Action::ScrollToPoint,
+            accesskit::Action::SetScrollOffset,
+            accesskit::Action::SetTextSelection,
+            accesskit::Action::SetSequentialFocusNavigationStartingPoint,
+            accesskit::Action::SetValue,
+            accesskit::Action::ShowContextMenu,
+        ];
+
         let mut nodes = Vec::new();
         let mut seen_ids = FxHashSet::default();
         let mut parent_stack: Vec<String> = Vec::new();
+        let mut focus_id_to_stable_id = self.rendered_frame.testing_focus_ids.clone();
 
         for event in &self.rendered_frame.semantic_paint {
             match event {
@@ -5398,6 +5571,13 @@ impl Window {
                         .selector
                         .clone()
                         .unwrap_or_else(|| format!("{:?}", element.scope));
+                    if let Some(focus_handle) = &element.focus {
+                        focus_id_to_stable_id.insert(focus_handle.id, stable_id.clone());
+                    }
+                    let accesskit_node_id = self.accessibility.node_id_for_element(element);
+                    let accesskit_node = accesskit_node_id
+                        .and_then(|node_id| self.accessibility.node(node_id))
+                        .unwrap_or(&element.node);
                     let (bounds, raw_bounds, clipped) = if element.testing.raw_bounds.is_empty()
                         && element.testing.bounds.is_empty()
                     {
@@ -5446,24 +5626,50 @@ impl Window {
                         .focus
                         .as_ref()
                         .is_some_and(|handle| self.rendered_frame.focus == Some(handle.id));
-                    let visible = !element.node.is_hidden() && !bounds.is_empty();
+                    let visible = !accesskit_node.is_hidden() && !bounds.is_empty();
+                    let actions: Vec<accesskit::Action> = ALL_ACCESSKIT_ACTIONS
+                        .iter()
+                        .copied()
+                        .filter(|action| accesskit_node.supports_action(*action))
+                        .collect();
+                    let error_message = accesskit_node.error_message().map(|error_node_id| {
+                        self.accessibility
+                            .node(error_node_id)
+                            .and_then(|error_node| {
+                                error_node
+                                    .label()
+                                    .or_else(|| error_node.value())
+                                    .map(str::to_string)
+                            })
+                            .unwrap_or_else(|| format!("node-{}", error_node_id.0))
+                    });
                     let parent_id = parent_stack.last().cloned();
                     parent_stack.push(stable_id.clone());
                     seen_ids.insert(stable_id.clone());
                     nodes.push(TestingSemanticNode {
                         stable_id,
-                        role: format!("{:?}", element.node.role()).to_lowercase(),
-                        label: element.node.label().map(str::to_string),
+                        role: format!("{:?}", accesskit_node.role()).to_lowercase(),
+                        label: accesskit_node.label().map(str::to_string),
                         parent_id,
                         bounds,
                         raw_bounds,
                         visible,
-                        enabled: !element.node.is_disabled(),
+                        enabled: !accesskit_node.is_disabled(),
                         focused,
                         clipped,
                         receives_input: visible && receives_input,
                         covered_by,
                         hitbox_id,
+                        accesskit_node_id,
+                        value: accesskit_node.value().map(str::to_string),
+                        numeric_value: accesskit_node.numeric_value(),
+                        toggled: accesskit_node.toggled(),
+                        expanded: accesskit_node.is_expanded(),
+                        selected: accesskit_node.is_selected(),
+                        level: accesskit_node.level(),
+                        actions,
+                        placeholder: accesskit_node.placeholder().map(str::to_string),
+                        error_message,
                         source_location,
                     });
                 }
@@ -5472,6 +5678,13 @@ impl Window {
                 }
             }
         }
+
+        let focused_stable_id = self.rendered_frame.focus.map(|focus_id| {
+            focus_id_to_stable_id
+                .get(&focus_id)
+                .cloned()
+                .unwrap_or_else(|| format!("focus-{}", slotmap::Key::data(&focus_id).as_ffi()))
+        });
 
         let mut debug_entries: Vec<(&String, &Bounds<Pixels>)> =
             self.rendered_frame.debug_bounds.iter().collect();
@@ -5510,6 +5723,7 @@ impl Window {
                     None
                 }
             };
+            let focused = focused_stable_id.as_deref() == Some(selector.as_str());
             nodes.push(TestingSemanticNode {
                 stable_id: selector.clone(),
                 role: "generic".to_string(),
@@ -5519,20 +5733,53 @@ impl Window {
                 raw_bounds,
                 visible,
                 enabled: true,
-                focused: false,
+                focused,
                 clipped,
                 receives_input: visible && receives_input,
                 covered_by,
                 hitbox_id,
+                accesskit_node_id: None,
+                value: None,
+                numeric_value: None,
+                toggled: None,
+                expanded: None,
+                selected: None,
+                level: None,
+                actions: Vec::new(),
+                placeholder: None,
+                error_message: None,
                 source_location,
             });
         }
+
+        let resolve_focus_id = |focus_id: FocusId| -> String {
+            focus_id_to_stable_id
+                .get(&focus_id)
+                .cloned()
+                .unwrap_or_else(|| format!("focus-{}", slotmap::Key::data(&focus_id).as_ffi()))
+        };
+        let focus_path = self
+            .rendered_frame
+            .focus_path()
+            .into_iter()
+            .map(resolve_focus_id)
+            .collect();
+        let tab_order = self
+            .rendered_frame
+            .tab_stops
+            .ordered_focus_ids(&self.rendered_frame.dispatch_tree)
+            .into_iter()
+            .map(resolve_focus_id)
+            .collect();
 
         TestingFrameSnapshot {
             frame_id: self.testing_frame_id,
             viewport: self.viewport_size,
             scale_factor: self.scale_factor,
             window_active: self.rendered_frame.window_active,
+            focused_node_id: focused_stable_id,
+            focus_path,
+            tab_order,
             nodes,
         }
     }
@@ -6784,6 +7031,303 @@ mod tests {
                 !window.testing_is_dirty(),
                 "window must settle once queued on_next_frame callbacks are drained"
             );
+        });
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    #[gpui::test]
+    fn testing_frame_snapshot_exports_accesskit_attributes_focus_and_tab_order(
+        cx: &mut TestAppContext,
+    ) {
+        struct RichA11yView {
+            parent_focus: FocusHandle,
+            first_focus: FocusHandle,
+            second_focus: FocusHandle,
+            error_node_id: Option<accesskit::NodeId>,
+            clicked_count: Rc<Cell<usize>>,
+        }
+
+        impl Render for RichA11yView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let mut error_node = accesskit::Node::new(accesskit::Role::Alert);
+                error_node.set_label("Invalid value");
+
+                let mut first_node = accesskit::Node::new(accesskit::Role::TextInput);
+                first_node.set_label("Title");
+                first_node.set_value("Draft");
+                first_node.set_placeholder("Enter title");
+                first_node.set_numeric_value(42.5);
+                first_node.set_toggled(accesskit::Toggled::True);
+                first_node.set_expanded(true);
+                first_node.set_selected(false);
+                first_node.set_level(2);
+                first_node.add_action(accesskit::Action::Click);
+                first_node.add_action(accesskit::Action::SetValue);
+                if let Some(error_node_id) = self.error_node_id {
+                    first_node.set_error_message(error_node_id);
+                }
+
+                let mut second_node = accesskit::Node::new(accesskit::Role::Button);
+                second_node.set_label("Submit");
+                second_node.add_action(accesskit::Action::Click);
+
+                let clicked_count = self.clicked_count.clone();
+
+                div()
+                    .id("a11y-root")
+                    .debug_selector(|| "a11y.root".to_string())
+                    .track_focus(&self.parent_focus)
+                    .size_full()
+                    .child(
+                        div()
+                            .id("a11y-error")
+                            .debug_selector(|| "a11y.error".to_string())
+                            .accessibility(error_node)
+                            .w(px(120.))
+                            .h(px(20.)),
+                    )
+                    .child(
+                        div()
+                            .id("a11y-first")
+                            .debug_selector(|| "a11y.first".to_string())
+                            .track_focus(&self.first_focus)
+                            .tab_index(2)
+                            .tab_stop(true)
+                            .accessibility(first_node)
+                            .on_accessibility_action(move |request, _window, _cx| {
+                                if request.action == accesskit::Action::Click {
+                                    clicked_count.set(clicked_count.get() + 1);
+                                }
+                            })
+                            .w(px(160.))
+                            .h(px(28.)),
+                    )
+                    .child(
+                        div()
+                            .id("a11y-second")
+                            .debug_selector(|| "a11y.second".to_string())
+                            .track_focus(&self.second_focus)
+                            .tab_index(1)
+                            .tab_stop(true)
+                            .accessibility(second_node)
+                            .w(px(120.))
+                            .h(px(28.)),
+                    )
+            }
+        }
+
+        let clicked_count = Rc::new(Cell::new(0));
+        let clicked_count_for_view = clicked_count.clone();
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let parent_focus = cx.focus_handle();
+            let first_focus = cx.focus_handle().tab_index(2).tab_stop(true);
+            let second_focus = cx.focus_handle().tab_index(1).tab_stop(true);
+            window.focus(&first_focus);
+            RichA11yView {
+                parent_focus,
+                first_focus,
+                second_focus,
+                error_node_id: None,
+                clicked_count: clicked_count_for_view,
+            }
+        });
+
+        let error_node_id = cx.update(|window, cx| {
+            window.testing_draw_now(cx);
+            let initial_snapshot = window.testing_frame_snapshot();
+            initial_snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "a11y.error")
+                .and_then(|node| node.accesskit_node_id)
+                .expect("a11y.error must have an AccessKit node id")
+        });
+
+        view.update(cx, |this, cx| {
+            this.error_node_id = Some(error_node_id);
+            cx.notify();
+        });
+
+        cx.update(|window, cx| {
+            window.testing_draw_now(cx);
+            let snapshot = window.testing_frame_snapshot();
+
+            assert_eq!(snapshot.focused_node_id.as_deref(), Some("a11y.first"));
+            assert_eq!(
+                snapshot.focus_path,
+                vec!["a11y.root".to_string(), "a11y.first".to_string()]
+            );
+            assert_eq!(
+                snapshot.tab_order,
+                vec!["a11y.second".to_string(), "a11y.first".to_string()]
+            );
+
+            let first = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "a11y.first")
+                .expect("a11y.first must exist");
+            assert_eq!(first.value.as_deref(), Some("Draft"));
+            assert_eq!(first.numeric_value, Some(42.5));
+            assert_eq!(first.toggled, Some(accesskit::Toggled::True));
+            assert_eq!(first.expanded, Some(true));
+            assert_eq!(first.selected, Some(false));
+            assert_eq!(first.level, Some(2));
+            assert_eq!(first.placeholder.as_deref(), Some("Enter title"));
+            assert_eq!(first.error_message.as_deref(), Some("Invalid value"));
+            assert!(first.actions.contains(&accesskit::Action::Click));
+            assert!(first.actions.contains(&accesskit::Action::SetValue));
+            assert!(first.actions.contains(&accesskit::Action::Focus));
+
+            let first_node_id = first
+                .accesskit_node_id
+                .expect("a11y.first must expose accesskit_node_id");
+            let second_node_id = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "a11y.second")
+                .and_then(|node| node.accesskit_node_id)
+                .expect("a11y.second must expose accesskit_node_id");
+
+            // Dispatch Click action through the real GPUI accessibility pipeline.
+            assert!(window.testing_dispatch_accessibility_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Click,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: first_node_id,
+                    data: None,
+                },
+                cx,
+            ));
+            assert_eq!(clicked_count.get(), 1);
+
+            // Dispatch Focus action to move focus to a11y.second.
+            assert!(window.testing_dispatch_accessibility_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Focus,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: second_node_id,
+                    data: None,
+                },
+                cx,
+            ));
+            window.testing_draw_now(cx);
+            let after_focus = window.testing_frame_snapshot();
+            assert_eq!(after_focus.focused_node_id.as_deref(), Some("a11y.second"));
+
+            // Unsupported action must return false.
+            assert!(!window.testing_dispatch_accessibility_action(
+                accesskit::ActionRequest {
+                    action: accesskit::Action::Increment,
+                    target_tree: accesskit::TreeId::ROOT,
+                    target_node: second_node_id,
+                    data: None,
+                },
+                cx,
+            ));
+        });
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    #[gpui::test]
+    fn testing_settle_diagnostics_and_animation_clock_with_reduced_motion(cx: &mut TestAppContext) {
+        use crate::{Animation, AnimationExt as _};
+
+        struct AnimatedView {
+            repeating: bool,
+            observed_delta: Rc<Cell<f32>>,
+        }
+
+        impl Render for AnimatedView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let observed_delta = self.observed_delta.clone();
+                let animation = if self.repeating {
+                    Animation::new(Duration::from_millis(300)).repeat()
+                } else {
+                    Animation::new(Duration::from_millis(300))
+                };
+                div().size_full().child(
+                    div()
+                        .id("animated-box")
+                        .w(px(40.))
+                        .h(px(40.))
+                        .with_animation("fade-box", animation, move |element, delta| {
+                            observed_delta.set(delta);
+                            element.opacity(delta)
+                        }),
+                )
+            }
+        }
+
+        let observed_delta = Rc::new(Cell::new(-1.0_f32));
+        let observed_delta_for_view = observed_delta.clone();
+        let (view, cx) = cx.add_window_view(|_, _| AnimatedView {
+            repeating: false,
+            observed_delta: observed_delta_for_view,
+        });
+
+        cx.update(|window, cx| {
+            // Switch to deterministic virtual clock at t = 0.
+            window.testing_advance_animation_clock(Duration::ZERO);
+            window.testing_draw_now(cx);
+            assert!((observed_delta.get() - 0.0).abs() < 1e-4);
+
+            let diagnostics = window.testing_settle_diagnostics();
+            assert!(diagnostics.is_dirty);
+            assert_eq!(diagnostics.active_animation_count, 1);
+            assert!(!diagnostics.has_repeating_animation);
+            assert!(diagnostics.next_frame_callback_count >= 1);
+
+            // Advance halfway (150ms of 300ms).
+            window.testing_advance_animation_clock(Duration::from_millis(150));
+            window.testing_draw_now(cx);
+            assert!(
+                (observed_delta.get() - 0.5).abs() < 1e-3,
+                "expected midpoint delta 0.5, got {}",
+                observed_delta.get()
+            );
+            assert!(window.testing_is_dirty());
+
+            // Advance to completion (300ms total).
+            window.testing_advance_animation_clock(Duration::from_millis(150));
+            window.testing_draw_now(cx);
+            assert!(
+                (observed_delta.get() - 1.0).abs() < 1e-4,
+                "expected final delta 1.0, got {}",
+                observed_delta.get()
+            );
+            let settled = window.testing_settle_diagnostics();
+            assert!(!settled.is_dirty);
+            assert_eq!(settled.active_animation_count, 0);
+            assert_eq!(settled.next_frame_callback_count, 0);
+        });
+
+        // Repeating animation reports `has_repeating_animation == true` until reduced_motion is enabled.
+        view.update(cx, |this, cx| {
+            this.repeating = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.testing_draw_now(cx);
+            let repeating_diag = window.testing_settle_diagnostics();
+            assert!(repeating_diag.is_dirty);
+            assert!(repeating_diag.has_repeating_animation);
+            assert_eq!(repeating_diag.active_animation_count, 1);
+
+            window.testing_set_reduced_motion(true);
+            window.testing_draw_now(cx);
+            assert!((observed_delta.get() - 1.0).abs() < 1e-4);
+            let reduced_diag = window.testing_settle_diagnostics();
+            assert!(!reduced_diag.is_dirty);
+            assert_eq!(reduced_diag.active_animation_count, 0);
         });
     }
 }

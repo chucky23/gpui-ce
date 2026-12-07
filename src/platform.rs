@@ -536,8 +536,20 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     ) -> anyhow::Result<crate::testing_hooks::OffscreenFrame> {
         anyhow::bail!("offscreen GPU readback is not supported on this platform")
     }
-    #[cfg(feature = "testing-hooks")]
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     fn testing_set_scale_factor_override(&self, _scale: Option<f32>) {}
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    fn testing_set_appearance_override(&self, _appearance: Option<WindowAppearance>) {}
+    #[cfg(feature = "testing-hooks")]
+    fn testing_set_viewport_size_override(&self, _size: Option<Size<Pixels>>) {}
+    #[cfg(feature = "testing-hooks")]
+    fn testing_native_window_id(&self) -> Option<u32> {
+        None
+    }
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    fn testing_accessibility_tree(&self) -> Option<accesskit::TreeUpdate> {
+        None
+    }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
 
     fn raster_tile_lookup(

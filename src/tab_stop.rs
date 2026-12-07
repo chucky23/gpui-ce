@@ -216,6 +216,17 @@ impl TabStopMap {
         self.insertion_history.len()
     }
 
+    #[cfg(feature = "testing-hooks")]
+    pub fn ordered_focus_ids(&self, dispatch_tree: &DispatchTree) -> Vec<FocusId> {
+        self.order
+            .iter()
+            .filter(|node| node.tab_stop)
+            .filter_map(|node| self.focus_handle_for_order(node))
+            .map(|handle| handle.id)
+            .filter(|focus_id| !self.is_suppressed(*focus_id, dispatch_tree))
+            .collect()
+    }
+
     fn focus_handle_for_order(&self, order: &TabStopNode) -> Option<FocusHandle> {
         let handle = self.insertion_history[order.node_insertion_index].focus_handle();
         debug_assert!(
