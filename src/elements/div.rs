@@ -1995,6 +1995,18 @@ impl Interactivity {
                 self.paint_hover_group_handler(window, cx);
 
                 if style.visibility == Visibility::Hidden {
+                    #[cfg(feature = "testing-hooks")]
+                    if let Some(debug_selector) = &self.debug_selector {
+                        window.next_frame.testing_debug_bounds.insert(
+                            debug_selector.clone(),
+                            crate::window::TestingDebugBounds {
+                                bounds: Bounds::default(),
+                                raw_bounds: bounds,
+                                visible: false,
+                                clipped: false,
+                            },
+                        );
+                    }
                     return ((), element_state);
                 }
 
@@ -2068,6 +2080,26 @@ impl Interactivity {
                         }
                     };
                     window.with_element_transform(element_transform, |window| {
+                        #[cfg(feature = "testing-hooks")]
+                        let testing_bounds_info = crate::window::testing_compute_node_bounds(
+                            &window.content_mask(),
+                            bounds,
+                            window.element_transform(),
+                            window.scale_factor(),
+                        );
+                        #[cfg(feature = "testing-hooks")]
+                        if let Some(debug_selector) = &self.debug_selector {
+                            let (visible_bounds, raw_bounds, clipped) = testing_bounds_info;
+                            window.next_frame.testing_debug_bounds.insert(
+                                debug_selector.clone(),
+                                crate::window::TestingDebugBounds {
+                                    bounds: visible_bounds,
+                                    raw_bounds,
+                                    visible: !visible_bounds.is_empty(),
+                                    clipped,
+                                },
+                            );
+                        }
                         style.paint(bounds, window, cx, |window: &mut Window, cx: &mut App| {
                             window.with_text_style(style.text_style().cloned(), |window| {
                                 window.with_content_mask(
@@ -2125,6 +2157,14 @@ impl Interactivity {
                                                     bounds,
                                                     self.tracked_focus_handle.clone(),
                                                     self.semantic_action.take(),
+                                                    #[cfg(feature = "testing-hooks")]
+                                                    crate::accessibility::TestingSemanticMeta {
+                                                        selector: self.debug_selector.clone(),
+                                                        hitbox_id: hitbox.map(|h| h.id),
+                                                        bounds: testing_bounds_info.0,
+                                                        raw_bounds: testing_bounds_info.1,
+                                                        clipped: testing_bounds_info.2,
+                                                    },
                                                 );
                                                 true
                                             } else {

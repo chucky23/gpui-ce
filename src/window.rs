@@ -725,6 +725,8 @@ pub(crate) struct Frame {
     #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
     #[cfg(feature = "testing-hooks")]
+    pub(crate) testing_debug_bounds: FxHashMap<String, TestingDebugBounds>,
+    #[cfg(feature = "testing-hooks")]
     pub(crate) testing_hitbox_ids: FxHashMap<HitboxId, String>,
     #[cfg(feature = "testing-hooks")]
     pub(crate) testing_node_hitboxes: FxHashMap<String, HitboxId>,
@@ -733,6 +735,66 @@ pub(crate) struct Frame {
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub(crate) inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
     pub(crate) tab_stops: TabStopMap,
+}
+
+#[cfg(feature = "testing-hooks")]
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct TestingDebugBounds {
+    pub bounds: Bounds<Pixels>,
+    pub raw_bounds: Bounds<Pixels>,
+    pub visible: bool,
+    pub clipped: bool,
+}
+
+#[cfg(feature = "testing-hooks")]
+pub(crate) fn testing_is_bounds_clipped(visible: Bounds<Pixels>, raw: Bounds<Pixels>) -> bool {
+    const EPSILON: f32 = 1e-3;
+    if raw.is_empty() {
+        return false;
+    }
+    if visible.is_empty() {
+        return true;
+    }
+    (visible.left().0 - raw.left().0).abs() > EPSILON
+        || (visible.top().0 - raw.top().0).abs() > EPSILON
+        || (visible.right().0 - raw.right().0).abs() > EPSILON
+        || (visible.bottom().0 - raw.bottom().0).abs() > EPSILON
+}
+
+#[cfg(feature = "testing-hooks")]
+pub(crate) fn testing_compute_node_bounds(
+    content_mask: &ContentMask<Pixels>,
+    bounds: Bounds<Pixels>,
+    transform: TransformationMatrix,
+    scale_factor: f32,
+) -> (Bounds<Pixels>, Bounds<Pixels>, bool) {
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let visible_scaled = content_mask.visible_bounds(bounds, transform, scale);
+    let to_logical = |scaled: Bounds<ScaledPixels>| -> Bounds<Pixels> {
+        if scaled.is_empty() {
+            Bounds::default()
+        } else {
+            Bounds::new(
+                point(px(scaled.origin.x.0 / scale), px(scaled.origin.y.0 / scale)),
+                size(
+                    px(scaled.size.width.0 / scale),
+                    px(scaled.size.height.0 / scale),
+                ),
+            )
+        }
+    };
+    let raw = if transform == TransformationMatrix::unit() {
+        bounds
+    } else {
+        to_logical(transform.bounding_box(&bounds.scale(scale)))
+    };
+    let visible = to_logical(visible_scaled);
+    let clipped = testing_is_bounds_clipped(visible, raw);
+    (visible, raw, clipped)
 }
 
 #[derive(Clone, Default)]
@@ -778,6 +840,8 @@ impl Frame {
             #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
             debug_bounds: FxHashMap::default(),
             #[cfg(feature = "testing-hooks")]
+            testing_debug_bounds: FxHashMap::default(),
+            #[cfg(feature = "testing-hooks")]
             testing_hitbox_ids: FxHashMap::default(),
             #[cfg(feature = "testing-hooks")]
             testing_node_hitboxes: FxHashMap::default(),
@@ -811,6 +875,7 @@ impl Frame {
         self.debug_bounds.clear();
         #[cfg(feature = "testing-hooks")]
         {
+            self.testing_debug_bounds.clear();
             self.testing_hitbox_ids.clear();
             self.testing_node_hitboxes.clear();
         }
@@ -5233,10 +5298,13 @@ impl Window {
         self.testing_frame_id
     }
 
-    /// Returns `true` when the window has pending layout/paint invalidations.
+    /// Returns `true` when the window has pending layout/paint invalidations
+    /// or scheduled `on_next_frame` callbacks (such as active animations).
     #[cfg(feature = "testing-hooks")]
     pub fn testing_is_dirty(&self) -> bool {
-        self.invalidator.is_dirty() || !self.dirty_views.is_empty()
+        self.invalidator.is_dirty()
+            || !self.dirty_views.is_empty()
+            || !self.next_frame_callbacks.borrow().is_empty()
     }
 
     /// Synchronously drains pending `on_next_frame` callbacks and executes layout, prepaint,
@@ -5301,10 +5369,7 @@ impl Window {
                 self.refresh();
             }
         }
-        if self.testing_frame_id == 0
-            || self.testing_is_dirty()
-            || !self.next_frame_callbacks.borrow().is_empty()
-        {
+        if self.testing_frame_id == 0 || self.testing_is_dirty() {
             self.testing_draw_now(cx);
         }
         self.platform_window.testing_render_offscreen(
@@ -5328,27 +5393,43 @@ impl Window {
         for event in &self.rendered_frame.semantic_paint {
             match event {
                 SemanticPaint::Enter(element) => {
-                    let scope_id = format!("{:?}", element.scope);
-                    let raw_bounds = element
-                        .node
-                        .bounds()
-                        .map(|rect| {
-                            Bounds::new(
-                                point(px(rect.x0 as f32), px(rect.y0 as f32)),
-                                size(
-                                    px((rect.x1 - rect.x0) as f32),
-                                    px((rect.y1 - rect.y0) as f32),
-                                ),
-                            )
-                        })
-                        .unwrap_or_default();
-                    let hitbox_id = self
-                        .rendered_frame
-                        .testing_node_hitboxes
-                        .get(&scope_id)
-                        .copied();
+                    let stable_id = element
+                        .testing
+                        .selector
+                        .clone()
+                        .unwrap_or_else(|| format!("{:?}", element.scope));
+                    let (bounds, raw_bounds, clipped) = if element.testing.raw_bounds.is_empty()
+                        && element.testing.bounds.is_empty()
+                    {
+                        let fallback = element
+                            .node
+                            .bounds()
+                            .map(|rect| {
+                                Bounds::new(
+                                    point(px(rect.x0 as f32), px(rect.y0 as f32)),
+                                    size(
+                                        px((rect.x1 - rect.x0) as f32),
+                                        px((rect.y1 - rect.y0) as f32),
+                                    ),
+                                )
+                            })
+                            .unwrap_or_default();
+                        (fallback, fallback, false)
+                    } else {
+                        (
+                            element.testing.bounds,
+                            element.testing.raw_bounds,
+                            element.testing.clipped,
+                        )
+                    };
+                    let hitbox_id = element.testing.hitbox_id.or_else(|| {
+                        self.rendered_frame
+                            .testing_node_hitboxes
+                            .get(&stable_id)
+                            .copied()
+                    });
                     let (receives_input, covered_by) =
-                        self.testing_evaluate_hit_test(raw_bounds, hitbox_id);
+                        self.testing_evaluate_hit_test(bounds, hitbox_id);
                     let source_location = {
                         #[cfg(any(feature = "inspector", debug_assertions))]
                         {
@@ -5365,21 +5446,21 @@ impl Window {
                         .focus
                         .as_ref()
                         .is_some_and(|handle| self.rendered_frame.focus == Some(handle.id));
-                    let visible = !element.node.is_hidden() && !raw_bounds.is_empty();
+                    let visible = !element.node.is_hidden() && !bounds.is_empty();
                     let parent_id = parent_stack.last().cloned();
-                    parent_stack.push(scope_id.clone());
-                    seen_ids.insert(scope_id.clone());
+                    parent_stack.push(stable_id.clone());
+                    seen_ids.insert(stable_id.clone());
                     nodes.push(TestingSemanticNode {
-                        stable_id: scope_id,
+                        stable_id,
                         role: format!("{:?}", element.node.role()).to_lowercase(),
                         label: element.node.label().map(str::to_string),
                         parent_id,
-                        bounds: raw_bounds,
+                        bounds,
                         raw_bounds,
                         visible,
                         enabled: !element.node.is_disabled(),
                         focused,
-                        clipped: false,
+                        clipped,
                         receives_input: visible && receives_input,
                         covered_by,
                         hitbox_id,
@@ -5396,10 +5477,21 @@ impl Window {
             self.rendered_frame.debug_bounds.iter().collect();
         debug_entries.sort_by_key(|(left, _)| *left);
 
-        for (selector, &bounds) in debug_entries {
+        for (selector, &fallback_bounds) in debug_entries {
             if seen_ids.contains(selector) {
                 continue;
             }
+            let (bounds, raw_bounds, visible, clipped) = self
+                .rendered_frame
+                .testing_debug_bounds
+                .get(selector)
+                .map(|entry| (entry.bounds, entry.raw_bounds, entry.visible, entry.clipped))
+                .unwrap_or((
+                    fallback_bounds,
+                    fallback_bounds,
+                    !fallback_bounds.is_empty(),
+                    false,
+                ));
             let hitbox_id = self
                 .rendered_frame
                 .testing_node_hitboxes
@@ -5418,18 +5510,17 @@ impl Window {
                     None
                 }
             };
-            let visible = !bounds.is_empty();
             nodes.push(TestingSemanticNode {
                 stable_id: selector.clone(),
                 role: "generic".to_string(),
                 label: None,
                 parent_id: None,
                 bounds,
-                raw_bounds: bounds,
+                raw_bounds,
                 visible,
                 enabled: true,
                 focused: false,
-                clipped: false,
+                clipped,
                 receives_input: visible && receives_input,
                 covered_by,
                 hitbox_id,
@@ -6442,6 +6533,257 @@ mod tests {
                 "occluded button must not report receives_input"
             );
             assert_eq!(target.covered_by.as_deref(), Some("modal-overlay"));
+        });
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    #[gpui::test]
+    fn testing_frame_snapshot_merges_debug_selector_and_accessibility_with_hitbox(
+        cx: &mut TestAppContext,
+    ) {
+        struct CombinedView {
+            show_overlay: bool,
+        }
+
+        impl Render for CombinedView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let mut button_node = accesskit::Node::new(accesskit::Role::Button);
+                button_node.set_label("Сохранить");
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("save-btn")
+                            .debug_selector(|| "toolbar.save".to_string())
+                            .accessibility(button_node)
+                            .absolute()
+                            .left(px(40.))
+                            .top(px(40.))
+                            .w(px(120.))
+                            .h(px(32.)),
+                    )
+                    .when(self.show_overlay, |this| {
+                        this.child(
+                            div()
+                                .id("blocking-modal")
+                                .debug_selector(|| "modal.blocker".to_string())
+                                .occlude()
+                                .absolute()
+                                .left(px(0.))
+                                .top(px(0.))
+                                .w(px(400.))
+                                .h(px(300.)),
+                        )
+                    })
+            }
+        }
+
+        let (view, cx) = cx.add_window_view(|_, _| CombinedView {
+            show_overlay: false,
+        });
+
+        cx.update(|window, cx| {
+            window.testing_draw_now(cx);
+            let snapshot = window.testing_frame_snapshot();
+            let matching: Vec<_> = snapshot
+                .nodes
+                .iter()
+                .filter(|node| node.stable_id == "toolbar.save")
+                .collect();
+            assert_eq!(
+                matching.len(),
+                1,
+                "debug_selector + accessibility must emit a single unified node"
+            );
+            assert_eq!(
+                snapshot.nodes.len(),
+                1,
+                "semantic element must not duplicate as separate GlobalElementId node"
+            );
+            let node = matching[0];
+            assert_eq!(node.role, "button");
+            assert_eq!(node.label.as_deref(), Some("Сохранить"));
+            assert!(node.hitbox_id.is_some());
+            assert!(node.visible);
+            assert!(!node.clipped);
+            assert!(node.receives_input);
+            assert_eq!(node.covered_by, None);
+        });
+
+        view.update(cx, |state, cx| {
+            state.show_overlay = true;
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.testing_draw_now(cx);
+            let snapshot = window.testing_frame_snapshot();
+            let node = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "toolbar.save")
+                .expect("toolbar.save must remain in snapshot");
+            assert!(node.hitbox_id.is_some());
+            assert!(!node.receives_input);
+            assert_eq!(node.covered_by.as_deref(), Some("modal.blocker"));
+        });
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    #[gpui::test]
+    fn testing_frame_snapshot_reports_clipped_and_unclipped_bounds(cx: &mut TestAppContext) {
+        struct ClipView;
+
+        impl Render for ClipView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let mut child_node = accesskit::Node::new(accesskit::Role::Button);
+                child_node.set_label("Обрезанная кнопка");
+                let mut container_node = accesskit::Node::new(accesskit::Role::Group);
+                container_node.set_label("Контейнер");
+
+                div()
+                    .size_full()
+                    .child(
+                        div()
+                            .id("clip-container")
+                            .debug_selector(|| "clip.container".to_string())
+                            .accessibility(container_node)
+                            .overflow_hidden()
+                            .border_1()
+                            .border_color(crate::red())
+                            .absolute()
+                            .left(px(20.))
+                            .top(px(20.))
+                            .w(px(100.))
+                            .h(px(60.))
+                            .child(
+                                div()
+                                    .id("clipped-semantic")
+                                    .debug_selector(|| "clip.semantic".to_string())
+                                    .accessibility(child_node)
+                                    .absolute()
+                                    .left(px(0.))
+                                    .top(px(0.))
+                                    .w(px(200.))
+                                    .h(px(30.)),
+                            )
+                            .child(
+                                div()
+                                    .id("clipped-debug")
+                                    .debug_selector(|| "clip.debug".to_string())
+                                    .absolute()
+                                    .left(px(0.))
+                                    .top(px(32.))
+                                    .w(px(200.))
+                                    .h(px(20.)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("unclipped-btn")
+                            .debug_selector(|| "clip.unclipped".to_string())
+                            .absolute()
+                            .left(px(200.))
+                            .top(px(20.))
+                            .w(px(80.))
+                            .h(px(30.)),
+                    )
+            }
+        }
+
+        let (_view, cx) = cx.add_window_view(|_, _| ClipView);
+        cx.update(|window, cx| {
+            window.testing_draw_now(cx);
+            let snapshot = window.testing_frame_snapshot();
+
+            let container = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "clip.container")
+                .expect("clip.container must exist");
+            assert!(
+                !container.clipped,
+                "bordered overflow_hidden container must not be falsely clipped by its own border"
+            );
+
+            let semantic = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "clip.semantic")
+                .expect("clip.semantic must exist");
+            assert!(
+                semantic.clipped,
+                "overflowing semantic child must be clipped"
+            );
+            assert!(semantic.visible);
+            assert!(semantic.bounds.size.width < semantic.raw_bounds.size.width);
+            assert_eq!(semantic.parent_id.as_deref(), Some("clip.container"));
+
+            let debug_only = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "clip.debug")
+                .expect("clip.debug must exist");
+            assert!(
+                debug_only.clipped,
+                "overflowing debug_selector child must be clipped"
+            );
+            assert!(debug_only.bounds.size.width < debug_only.raw_bounds.size.width);
+
+            let unclipped = snapshot
+                .nodes
+                .iter()
+                .find(|node| node.stable_id == "clip.unclipped")
+                .expect("clip.unclipped must exist");
+            assert!(!unclipped.clipped);
+            assert_eq!(unclipped.bounds, unclipped.raw_bounds);
+        });
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    #[gpui::test]
+    fn testing_is_dirty_accounts_for_next_frame_callbacks(cx: &mut TestAppContext) {
+        struct StaticView;
+
+        impl Render for StaticView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size_full()
+            }
+        }
+
+        let (_view, cx) = cx.add_window_view(|_, _| StaticView);
+        cx.update(|window, cx| {
+            window.testing_draw_now(cx);
+            assert!(!window.testing_is_dirty());
+
+            let callback_ran = Rc::new(Cell::new(false));
+            let callback_ran_clone = callback_ran.clone();
+            window.on_next_frame(move |_window, _cx| {
+                callback_ran_clone.set(true);
+            });
+
+            assert!(
+                window.testing_is_dirty(),
+                "window must remain dirty while on_next_frame callbacks are queued"
+            );
+
+            window.testing_draw_now(cx);
+            assert!(callback_ran.get());
+            assert!(
+                !window.testing_is_dirty(),
+                "window must settle once queued on_next_frame callbacks are drained"
+            );
         });
     }
 }

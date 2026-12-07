@@ -17,12 +17,24 @@ pub(crate) enum SemanticPaint {
     Exit,
 }
 
+#[cfg(feature = "testing-hooks")]
+#[derive(Clone, Default)]
+pub(crate) struct TestingSemanticMeta {
+    pub selector: Option<String>,
+    pub hitbox_id: Option<crate::HitboxId>,
+    pub bounds: Bounds<Pixels>,
+    pub raw_bounds: Bounds<Pixels>,
+    pub clipped: bool,
+}
+
 pub(crate) struct SemanticElement {
     pub scope: GlobalElementId,
     pub anonymous: bool,
     pub node: Node,
     pub focus: Option<FocusHandle>,
     pub action: Option<ActionCallback>,
+    #[cfg(feature = "testing-hooks")]
+    pub testing: TestingSemanticMeta,
 }
 
 fn logical_rect(bounds: Bounds<crate::ScaledPixels>, scale: f32) -> Rect {
@@ -45,6 +57,7 @@ impl Window {
         bounds: Bounds<Pixels>,
         focus: Option<FocusHandle>,
         action: Option<ActionCallback>,
+        #[cfg(feature = "testing-hooks")] testing: TestingSemanticMeta,
     ) {
         let scale = self.scale_factor();
         let visible = self
@@ -59,6 +72,8 @@ impl Window {
             node,
             focus,
             action,
+            #[cfg(feature = "testing-hooks")]
+            testing,
         };
         self.next_frame
             .semantic_paint
@@ -188,6 +203,8 @@ mod tests {
             focus: None,
             action: None,
             node,
+            #[cfg(feature = "testing-hooks")]
+            testing: TestingSemanticMeta::default(),
         }))
     }
 
@@ -211,6 +228,8 @@ mod tests {
                 focus: None,
                 action: None,
                 node,
+                #[cfg(feature = "testing-hooks")]
+                testing: TestingSemanticMeta::default(),
             }))
         };
         let pair = |label: &str| {
