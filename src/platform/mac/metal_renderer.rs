@@ -2134,6 +2134,8 @@ impl MetalRenderer {
             }
         }
 
+        let encode_started = Instant::now();
+
         let descriptor = metal::TextureDescriptor::new();
         descriptor.set_width(u64::from(width));
         descriptor.set_height(u64::from(height));
@@ -2200,7 +2202,12 @@ impl MetalRenderer {
         );
         blit.end_encoding();
         command_buffer.commit();
+        let metal_encode_ns = u64::try_from(encode_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+
+        let gpu_wait_started = Instant::now();
         command_buffer.wait_until_completed();
+        let gpu_complete_ns =
+            u64::try_from(gpu_wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
         self.instance_buffer_pool.lock().release(instance_buffer);
 
         let status = command_buffer.status();
@@ -2208,6 +2215,7 @@ impl MetalRenderer {
             anyhow::bail!("offscreen Metal command buffer did not complete (status={status:?})");
         }
 
+        let readback_started = Instant::now();
         // SAFETY: `command_buffer.wait_until_completed()` finished and `readback_buffer`
         // uses `StorageModeShared` with length `total_buffer_bytes`.
         let raw_bytes = unsafe {
@@ -2224,6 +2232,8 @@ impl MetalRenderer {
                 rgba_pixels.extend_from_slice(&[bgra[2], bgra[1], bgra[0], bgra[3]]);
             }
         }
+        let blit_readback_ns =
+            u64::try_from(readback_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         Ok(crate::testing_hooks::OffscreenFrame {
             frame_id,
@@ -2231,6 +2241,12 @@ impl MetalRenderer {
             height,
             scale_factor,
             rgba_pixels,
+            timing: crate::testing_hooks::OffscreenFrameTiming {
+                cpu_draw_ns: 0,
+                metal_encode_ns,
+                gpu_complete_ns,
+                blit_readback_ns,
+            },
         })
     }
 

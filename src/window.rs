@@ -5516,14 +5516,20 @@ impl Window {
                 self.refresh();
             }
         }
-        if self.testing_frame_id == 0 || self.testing_is_dirty() {
+        let cpu_draw_ns = if self.testing_frame_id == 0 || self.testing_is_dirty() {
+            let draw_started = Instant::now();
             self.testing_draw_now(cx);
-        }
-        self.platform_window.testing_render_offscreen(
+            u64::try_from(draw_started.elapsed().as_nanos()).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        let mut frame = self.platform_window.testing_render_offscreen(
             &self.rendered_frame.scene,
             self.testing_frame_id,
             request,
-        )
+        )?;
+        frame.timing.cpu_draw_ns = cpu_draw_ns;
+        Ok(frame)
     }
 
     /// Builds a snapshot of semantic and selector-annotated nodes from the last rendered frame,

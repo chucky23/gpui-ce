@@ -127,6 +127,19 @@ impl Default for OffscreenRenderRequest {
     }
 }
 
+/// Timing breakdown for a synchronous offscreen GPU render and readback.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OffscreenFrameTiming {
+    /// Duration of CPU layout, prepaint, and paint (`testing_draw_now`), in nanoseconds.
+    pub cpu_draw_ns: u64,
+    /// Duration of Metal command encoding (render pass, optional compositor passes, and blit), in nanoseconds.
+    pub metal_encode_ns: u64,
+    /// Duration spent waiting for GPU command buffer completion, in nanoseconds.
+    pub gpu_complete_ns: u64,
+    /// Duration of CPU readback and BGRA-to-RGBA pixel copy, in nanoseconds.
+    pub blit_readback_ns: u64,
+}
+
 /// Result of offscreen GPU rendering read back into tightly packed RGBA8 pixels.
 #[derive(Debug, Clone)]
 pub struct OffscreenFrame {
@@ -140,6 +153,8 @@ pub struct OffscreenFrame {
     pub scale_factor: f32,
     /// Tightly packed `RGBA8` pixel buffer (`width * height * 4` bytes).
     pub rgba_pixels: Vec<u8>,
+    /// Stage-by-stage timing breakdown for the offscreen frame capture.
+    pub timing: OffscreenFrameTiming,
 }
 
 /// Result of dispatching a [`crate::PlatformInput`] event through [`crate::Window::testing_dispatch_input`].

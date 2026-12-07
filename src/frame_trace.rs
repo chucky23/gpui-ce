@@ -1,15 +1,17 @@
 //! Bounded, allocation-free recording for input-to-presentation investigations.
 
+use parking_lot::Mutex;
 use serde::Serialize;
 use std::{
     cell::{Cell, UnsafeCell},
     hint::spin_loop,
     marker::PhantomData,
     mem::MaybeUninit,
+    ptr,
     rc::Rc,
     sync::{
         OnceLock,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicUsize, Ordering},
     },
 };
 
@@ -49,7 +51,13 @@ pub const FLAG_DISPLAY_CURRENT_INVALID: u64 = 1 << 12;
 /// A DisplayLink callback did not provide a valid refresh period.
 pub const FLAG_DISPLAY_REFRESH_INVALID: u64 = 1 << 13;
 
-static TRACE: OnceLock<FrameTraceBuffer> = OnceLock::new();
+// Active session pointer published while `SESSION_WRITER_STATE` does not have `WRITER_STOP_BIT`.
+// Hot-path writers increment `SESSION_WRITER_STATE` before dereferencing `ACTIVE_BUFFER` and
+// decrement it afterwards; `stop_and_snapshot` sets `WRITER_STOP_BIT` and waits for active writers
+// to drain before clearing `ACTIVE_BUFFER` or reading/resetting the buffer under `SESSION_CONTROL`.
+static SESSION_WRITER_STATE: AtomicUsize = AtomicUsize::new(WRITER_STOP_BIT);
+static ACTIVE_BUFFER: AtomicPtr<FrameTraceBuffer> = AtomicPtr::new(ptr::null_mut());
+static SESSION_CONTROL: Mutex<Option<Box<FrameTraceBuffer>>> = Mutex::new(None);
 static ACTIVE_RUN_ID_HASH: AtomicU64 = AtomicU64::new(0);
 static NEXT_INPUT_SEQUENCE_ID: AtomicU64 = AtomicU64::new(0);
 static LATEST_INPUT_SEQUENCE_ID: AtomicU64 = AtomicU64::new(0);
@@ -574,6 +582,47 @@ impl FrameTraceBuffer {
         }
     }
 
+    fn reset(&mut self) {
+        for slot in &mut self.slots {
+            *slot.sequence.get_mut() = 0;
+        }
+        *self.writer_state.get_mut() = 0;
+        *self.snapshot_claimed.get_mut() = false;
+        *self.next_event_sequence_id.get_mut() = 1;
+        *self.published_events.get_mut() = 0;
+        *self.superseded_writes.get_mut() = 0;
+        *self.contended_writes.get_mut() = 0;
+    }
+
+    fn snapshot_stopped(&self) -> FrameTraceSnapshot {
+        let _ = self.write_registered(FrameTraceEvent::now(FrameTraceEventKind::TraceStopped));
+        let published_events = self.published_events.load(Ordering::Acquire);
+        let mut events = Vec::with_capacity(
+            usize::try_from(published_events)
+                .unwrap_or(usize::MAX)
+                .min(self.slots.len()),
+        );
+        for slot in &self.slots {
+            let sequence = slot.sequence.load(Ordering::Acquire) & SEQUENCE_MASK;
+            if sequence == 0 {
+                continue;
+            }
+            // SAFETY: recording is disabled, all writers exited, and a nonzero sequence is
+            // published only after the corresponding event was fully initialized.
+            events.push(unsafe { *(*slot.event.get()).assume_init_ref() });
+        }
+        events.sort_unstable_by_key(|event| event.event_sequence_id);
+        FrameTraceSnapshot {
+            run_id_hash: ACTIVE_RUN_ID_HASH.load(Ordering::Acquire),
+            capacity: self.slots.len(),
+            overwritten_events: published_events.saturating_sub(events.len() as u64),
+            superseded_writes: self.superseded_writes.load(Ordering::Acquire),
+            contended_writes: self.contended_writes.load(Ordering::Acquire),
+            events,
+        }
+    }
+
+    #[cfg(test)]
     fn record(&self, event: FrameTraceEvent) -> bool {
         let previous = self.writer_state.fetch_add(1, Ordering::AcqRel);
         if previous & (WRITER_STOP_BIT | WRITER_OVERFLOW_BIT) != 0
@@ -621,6 +670,7 @@ impl FrameTraceBuffer {
         true
     }
 
+    #[cfg(test)]
     fn stop_and_snapshot(&self) -> Option<FrameTraceSnapshot> {
         if self
             .snapshot_claimed
@@ -634,54 +684,84 @@ impl FrameTraceBuffer {
         while self.writer_state.load(Ordering::Acquire) & WRITER_ACTIVE_MASK != 0 {
             spin_loop();
         }
-        let _ = self.write_registered(FrameTraceEvent::now(FrameTraceEventKind::TraceStopped));
-        let published_events = self.published_events.load(Ordering::Acquire);
-        let mut events = Vec::with_capacity(
-            usize::try_from(published_events)
-                .unwrap_or(usize::MAX)
-                .min(self.slots.len()),
-        );
-        for slot in &self.slots {
-            let sequence = slot.sequence.load(Ordering::Acquire) & SEQUENCE_MASK;
-            if sequence == 0 {
-                continue;
-            }
-            // SAFETY: recording is disabled, all writers exited, and a nonzero sequence is
-            // published only after the corresponding event was fully initialized.
-            events.push(unsafe { *(*slot.event.get()).assume_init_ref() });
-        }
-        events.sort_unstable_by_key(|event| event.event_sequence_id);
-        Some(FrameTraceSnapshot {
-            run_id_hash: ACTIVE_RUN_ID_HASH.load(Ordering::Acquire),
-            capacity: self.slots.len(),
-            overwritten_events: published_events.saturating_sub(events.len() as u64),
-            superseded_writes: self.superseded_writes.load(Ordering::Acquire),
-            contended_writes: self.contended_writes.load(Ordering::Acquire),
-            events,
-        })
+        Some(self.snapshot_stopped())
     }
 }
 
-/// Enables one detailed bounded trace for the lifetime of the current process.
-pub fn start(capacity: usize, run_id_hash: u64) -> bool {
-    start_with_level(capacity, FrameTraceCaptureLevel::Detailed, run_id_hash)
-}
-
-/// Enables one bounded trace at the requested capture level.
-///
-/// Allocation occurs here, before measurement. A zero capacity is rejected.
-pub fn start_with_level(capacity: usize, level: FrameTraceCaptureLevel, run_id_hash: u64) -> bool {
-    if capacity == 0 || TRACE.set(FrameTraceBuffer::new(capacity)).is_err() {
+fn record_in_active_session(event: FrameTraceEvent) -> bool {
+    let previous = SESSION_WRITER_STATE.fetch_add(1, Ordering::AcqRel);
+    if previous & (WRITER_STOP_BIT | WRITER_OVERFLOW_BIT) != 0
+        || previous & WRITER_COUNT_MASK == WRITER_COUNT_MASK
+    {
+        SESSION_WRITER_STATE.fetch_sub(1, Ordering::Release);
         return false;
     }
+
+    let buffer_pointer = ACTIVE_BUFFER.load(Ordering::Acquire);
+    let published = if buffer_pointer.is_null() {
+        false
+    } else {
+        // SAFETY: `SESSION_WRITER_STATE` had `WRITER_STOP_BIT == 0` when we incremented the active
+        // writer count, so `stop_and_snapshot` cannot clear, reset, or drop the buffer until we
+        // decrement `SESSION_WRITER_STATE` below.
+        unsafe { (*buffer_pointer).write_registered(event) }
+    };
+    SESSION_WRITER_STATE.fetch_sub(1, Ordering::Release);
+    published
+}
+
+/// Starts a new bounded trace session at the requested capture level.
+///
+/// Any heap allocation happens here before measurement (reusing the existing ring buffer in-place
+/// when restarted with the same capacity). Returns `false` if `capacity == 0` or a session is
+/// already active.
+pub fn start_session(capacity: usize, level: FrameTraceCaptureLevel, run_id_hash: u64) -> bool {
+    if capacity == 0 {
+        return false;
+    }
+
+    let mut session_guard = SESSION_CONTROL.lock();
+    if SESSION_WRITER_STATE.load(Ordering::Acquire) & WRITER_STOP_BIT == 0 {
+        return false;
+    }
+
+    let buffer = match session_guard.as_mut() {
+        Some(existing) if existing.slots.len() == capacity => {
+            existing.reset();
+            existing
+        }
+        _ => session_guard.insert(Box::new(FrameTraceBuffer::new(capacity))),
+    };
+    let buffer_pointer: *mut FrameTraceBuffer = buffer.as_mut();
+
+    ACTIVE_BUFFER.store(buffer_pointer, Ordering::Release);
     ACTIVE_RUN_ID_HASH.store(run_id_hash, Ordering::Release);
     DETAILED_CAPTURE_ENABLED.store(level == FrameTraceCaptureLevel::Detailed, Ordering::Release);
     REFERENCE_TIMING_ENABLED.store(
         level == FrameTraceCaptureLevel::ReferenceTimed,
         Ordering::Release,
     );
+    // Clear only `WRITER_STOP_BIT` so any rejected writer currently between `fetch_add(1)` and
+    // `fetch_sub(1)` cannot underflow the active writer counter.
+    SESSION_WRITER_STATE.fetch_and(!WRITER_STOP_BIT, Ordering::AcqRel);
+    drop(session_guard);
+
     record(FrameTraceEvent::now(FrameTraceEventKind::TraceStarted));
     true
+}
+
+/// Enables one detailed bounded trace session.
+///
+/// Kept as a backwards-compatible facade over [`start_session`].
+pub fn start(capacity: usize, run_id_hash: u64) -> bool {
+    start_session(capacity, FrameTraceCaptureLevel::Detailed, run_id_hash)
+}
+
+/// Enables one bounded trace session at the requested capture level.
+///
+/// Kept as a backwards-compatible facade over [`start_session`].
+pub fn start_with_level(capacity: usize, level: FrameTraceCaptureLevel, run_id_hash: u64) -> bool {
+    start_session(capacity, level, run_id_hash)
 }
 
 /// Records one preconstructed POD event without locking or allocating.
@@ -689,30 +769,46 @@ pub fn record(event: FrameTraceEvent) {
     if !event.kind.retained_in_reference() && !is_detailed_enabled() {
         return;
     }
-    if let Some(trace) = TRACE.get() {
-        let _ = trace.record(event);
-    }
+    let _ = record_in_active_session(event);
 }
 
-/// Stops recording, waits for in-progress writers, and allocates the serialized snapshot input.
+/// Stops the active trace session, waits for in-progress writers, and returns the snapshot.
+///
+/// After returning, another session can be started via [`start_session`] (or [`start`]/[`start_with_level`]).
 pub fn stop_and_snapshot() -> Option<FrameTraceSnapshot> {
-    let trace = TRACE.get()?;
+    let session_guard = SESSION_CONTROL.lock();
+    let previous = SESSION_WRITER_STATE.fetch_or(WRITER_STOP_BIT, Ordering::AcqRel);
+    if previous & WRITER_STOP_BIT != 0 {
+        return None;
+    }
     DETAILED_CAPTURE_ENABLED.store(false, Ordering::Release);
     REFERENCE_TIMING_ENABLED.store(false, Ordering::Release);
-    let snapshot = trace.stop_and_snapshot();
+    while SESSION_WRITER_STATE.load(Ordering::Acquire) & WRITER_ACTIVE_MASK != 0 {
+        spin_loop();
+    }
+    ACTIVE_BUFFER.store(ptr::null_mut(), Ordering::Release);
+    let snapshot = session_guard
+        .as_deref()
+        .map(FrameTraceBuffer::snapshot_stopped);
     ACTIVE_RUN_ID_HASH.store(0, Ordering::Release);
     snapshot
 }
-/// Returns the hash bound to the active one-shot trace.
+
+/// Returns the hash bound to the active trace session, or zero when inactive.
 pub fn active_run_id_hash() -> u64 {
     ACTIVE_RUN_ID_HASH.load(Ordering::Acquire)
 }
 
-/// Returns whether the one-shot trace is currently accepting events.
+/// Returns whether a trace session is currently active and accepting events.
+pub fn is_active() -> bool {
+    SESSION_WRITER_STATE.load(Ordering::Acquire) & WRITER_STOP_BIT == 0
+}
+
+/// Returns whether the trace session is currently accepting events.
+///
+/// Equivalent to [`is_active`].
 pub fn is_enabled() -> bool {
-    TRACE
-        .get()
-        .is_some_and(|trace| trace.writer_state.load(Ordering::Acquire) & WRITER_STOP_BIT == 0)
+    is_active()
 }
 
 /// Returns whether detailed-only sites should construct and record events.
@@ -748,10 +844,7 @@ pub fn record_input(input: FrameTraceInput) -> u64 {
     event.input_momentum_phase = input.momentum_phase;
     event.native_event_number = input.native_event_number;
     event.flags = input.flags;
-    let Some(trace) = TRACE.get() else {
-        return 0;
-    };
-    if trace.record(event) {
+    if record_in_active_session(event) {
         LATEST_INPUT_SEQUENCE_ID.store(input_sequence_id, Ordering::Release);
         input_sequence_id
     } else {
@@ -921,9 +1014,13 @@ mod tests {
     use super::*;
     use std::sync::{Arc, Barrier};
 
+    static GLOBAL_TRACE_TEST_LOCK: Mutex<()> = Mutex::new(());
+
     #[test]
     fn reference_capture_retains_only_direct_chain_events() {
+        let _guard = GLOBAL_TRACE_TEST_LOCK.lock();
         assert!(start_with_level(16, FrameTraceCaptureLevel::Reference, 7));
+        assert!(is_active());
         assert!(!is_detailed_enabled());
 
         record(FrameTraceEvent::now(
@@ -1090,5 +1187,160 @@ mod tests {
             FrameTraceEventKind::LogicalFrameStarted,
         )));
         assert!(trace.stop_and_snapshot().is_none());
+    }
+
+    #[test]
+    fn restartable_sessions_run_across_multiple_cycles_with_level_and_capacity_changes() {
+        let _guard = GLOBAL_TRACE_TEST_LOCK.lock();
+        assert!(!is_active());
+        assert!(stop_and_snapshot().is_none());
+        assert!(!start_session(0, FrameTraceCaptureLevel::Detailed, 1));
+
+        let cycles = [
+            (16_usize, FrameTraceCaptureLevel::Reference, 101_u64),
+            (16_usize, FrameTraceCaptureLevel::ReferenceTimed, 202_u64),
+            (32_usize, FrameTraceCaptureLevel::Detailed, 303_u64),
+            (8_usize, FrameTraceCaptureLevel::Detailed, 404_u64),
+        ];
+
+        for (cycle_index, (capacity, level, run_id_hash)) in cycles.into_iter().enumerate() {
+            assert!(
+                start_session(capacity, level, run_id_hash),
+                "cycle {cycle_index} must start cleanly"
+            );
+            assert!(is_active());
+            assert!(is_enabled());
+            assert_eq!(active_run_id_hash(), run_id_hash);
+            assert!(
+                !start_session(capacity, level, run_id_hash + 1),
+                "starting while active must be rejected"
+            );
+
+            let input_sequence_id = record_input(FrameTraceInput {
+                received_time_ns: 100 + cycle_index as u64,
+                physical_time_ns: 90 + cycle_index as u64,
+                kind: FrameTraceInputKind::Magnify,
+                phase: FrameTraceInputPhase::Moved,
+                native_event_type: 30,
+                momentum_phase: 0,
+                native_event_number: 0,
+                parent_input_sequence_id: 0,
+                flags: FLAG_PHYSICAL_INPUT,
+            });
+            assert!(input_sequence_id > 0);
+            record(FrameTraceEvent::now(
+                FrameTraceEventKind::LogicalFrameStarted,
+            ));
+
+            let Some(snapshot) = stop_and_snapshot() else {
+                panic!("cycle {cycle_index} must return snapshot");
+            };
+            assert!(!is_active());
+            assert!(!is_enabled());
+            assert_eq!(active_run_id_hash(), 0);
+            assert!(stop_and_snapshot().is_none());
+
+            assert_eq!(snapshot.run_id_hash, run_id_hash);
+            assert_eq!(snapshot.capacity, capacity);
+            assert_eq!(
+                snapshot.events.first().map(|event| event.kind),
+                Some(FrameTraceEventKind::TraceStarted)
+            );
+            assert_eq!(
+                snapshot.events.last().map(|event| event.kind),
+                Some(FrameTraceEventKind::TraceStopped)
+            );
+            let input_event = snapshot
+                .events
+                .iter()
+                .find(|event| event.kind == FrameTraceEventKind::InputReceived)
+                .expect("rotate input event must be present");
+            assert_eq!(input_event.input_kind, FrameTraceInputKind::Magnify as u64);
+            assert_eq!(input_event.native_event_type, 30);
+
+            let has_detailed_event = snapshot
+                .events
+                .iter()
+                .any(|event| event.kind == FrameTraceEventKind::LogicalFrameStarted);
+            assert_eq!(
+                has_detailed_event,
+                level == FrameTraceCaptureLevel::Detailed
+            );
+        }
+    }
+
+    #[test]
+    fn concurrent_writers_survive_repeated_session_restarts_without_underflow() {
+        let _guard = GLOBAL_TRACE_TEST_LOCK.lock();
+        let stop_writers = Arc::new(AtomicBool::new(false));
+        let barrier = Arc::new(Barrier::new(5));
+        let writers = (0..4)
+            .map(|thread_index| {
+                let stop_writers = stop_writers.clone();
+                let barrier = barrier.clone();
+                std::thread::spawn(move || {
+                    barrier.wait();
+                    let mut iteration = 0_u64;
+                    while !stop_writers.load(Ordering::Acquire) {
+                        iteration = iteration.wrapping_add(1);
+                        record(FrameTraceEvent::now(
+                            FrameTraceEventKind::LogicalFrameStarted,
+                        ));
+                        let _ = record_input(FrameTraceInput {
+                            received_time_ns: iteration,
+                            physical_time_ns: iteration,
+                            kind: FrameTraceInputKind::Rotate,
+                            phase: FrameTraceInputPhase::Moved,
+                            native_event_type: 18,
+                            momentum_phase: 0,
+                            native_event_number: thread_index as u64,
+                            parent_input_sequence_id: 0,
+                            flags: FLAG_PHYSICAL_INPUT,
+                        });
+                    }
+                })
+            })
+            .collect::<Vec<_>>();
+
+        barrier.wait();
+        for cycle in 1..=16_u64 {
+            let capacity = if cycle % 2 == 0 { 64 } else { 32 };
+            let level = if cycle % 3 == 0 {
+                FrameTraceCaptureLevel::Reference
+            } else {
+                FrameTraceCaptureLevel::Detailed
+            };
+            assert!(
+                start_session(capacity, level, 5000 + cycle),
+                "cycle {cycle} must start cleanly under concurrent writers"
+            );
+            std::thread::yield_now();
+            let Some(snapshot) = stop_and_snapshot() else {
+                panic!("cycle {cycle} must stop cleanly under concurrent writers");
+            };
+            assert_eq!(snapshot.run_id_hash, 5000 + cycle);
+            assert_eq!(snapshot.capacity, capacity);
+            assert_eq!(
+                snapshot.events.last().map(|event| event.kind),
+                Some(FrameTraceEventKind::TraceStopped)
+            );
+            assert!(
+                snapshot
+                    .events
+                    .windows(2)
+                    .all(|pair| pair[0].event_sequence_id < pair[1].event_sequence_id)
+            );
+        }
+
+        stop_writers.store(true, Ordering::Release);
+        for writer in writers {
+            writer.join().expect("writer thread must exit cleanly");
+        }
+        assert!(!is_active());
+        assert_eq!(
+            SESSION_WRITER_STATE.load(Ordering::Acquire),
+            WRITER_STOP_BIT,
+            "writer counter must return cleanly to stopped zero state with no underflow"
+        );
     }
 }
