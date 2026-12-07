@@ -4,9 +4,9 @@ use crate::{
     Element, Empty, EventEmitter, ExternalPaths, FileDropEvent, ForegroundExecutor, Global,
     InputEvent, Keystroke, MagnifyEvent, Modifiers, ModifiersChangedEvent, MouseButton,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, Platform,
-    PlatformTextSystem, Point, Render, Result, ScrollDelta, ScrollWheelEvent, Size, Task,
-    TestDispatcher, TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem, TouchPhase,
-    VisualContext, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions,
+    PlatformTextSystem, Point, Render, Result, RotateEvent, ScrollDelta, ScrollWheelEvent, Size,
+    Task, TestDispatcher, TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem,
+    TouchPhase, VisualContext, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions,
     app::GpuiMode,
 };
 use anyhow::{anyhow, bail};
@@ -606,6 +606,27 @@ impl TestAppContext {
         self.background_executor.run_until_parked();
     }
 
+    /// Simulates a trackpad rotation gesture event on the given window.
+    pub fn simulate_rotate(
+        &mut self,
+        window: AnyWindowHandle,
+        position: Point<Pixels>,
+        rotation: f32,
+        touch_phase: impl Into<Option<TouchPhase>>,
+        modifiers: Modifiers,
+    ) {
+        self.test_window(window).simulate_input(
+            RotateEvent {
+                position,
+                rotation,
+                modifiers,
+                touch_phase: touch_phase.into().unwrap_or(TouchPhase::Moved),
+            }
+            .to_platform_input(),
+        );
+        self.background_executor.run_until_parked();
+    }
+
     /// Simulates dragging and dropping external files onto the given window at `position`.
     pub fn simulate_file_drop(
         &mut self,
@@ -1012,6 +1033,18 @@ impl VisualTestContext {
     ) {
         self.cx
             .simulate_magnify(self.window, position, magnification, touch_phase, modifiers);
+    }
+
+    /// Simulates a trackpad rotation gesture event on this window.
+    pub fn simulate_rotate(
+        &mut self,
+        position: Point<Pixels>,
+        rotation: f32,
+        touch_phase: impl Into<Option<TouchPhase>>,
+        modifiers: Modifiers,
+    ) {
+        self.cx
+            .simulate_rotate(self.window, position, rotation, touch_phase, modifiers);
     }
 
     /// Simulates dragging and dropping external files onto this window at `position`.

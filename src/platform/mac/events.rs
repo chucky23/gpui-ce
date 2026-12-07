@@ -1,7 +1,7 @@
 use crate::{
     Capslock, KeyDownEvent, KeyUpEvent, Keystroke, MagnifyEvent, Modifiers, ModifiersChangedEvent,
     MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, PlatformInput, ScrollDelta, ScrollWheelEvent, TouchPhase,
+    Pixels, PlatformInput, RotateEvent, ScrollDelta, ScrollWheelEvent, TouchPhase,
     platform::mac::{
         LMGetKbdType, NSStringExt, TISCopyCurrentKeyboardLayoutInputSource,
         TISGetInputSourceProperty, UCKeyTranslate, kTISPropertyUnicodeKeyLayoutData,
@@ -304,6 +304,25 @@ impl PlatformInput {
                             window_height - px(native_event.locationInWindow().y as f32),
                         ),
                         magnification: native_event.magnification() as f32,
+                        modifiers: read_modifiers(native_event),
+                        touch_phase: phase,
+                    })
+                }),
+                NSEventType::NSEventTypeRotate => window_height.map(|window_height| {
+                    let phase = match native_event.phase() {
+                        NSEventPhase::NSEventPhaseMayBegin | NSEventPhase::NSEventPhaseBegan => {
+                            TouchPhase::Started
+                        }
+                        NSEventPhase::NSEventPhaseEnded => TouchPhase::Ended,
+                        _ => TouchPhase::Moved,
+                    };
+                    let rotation: f32 = msg_send![native_event, rotation];
+                    Self::Rotate(RotateEvent {
+                        position: point(
+                            px(native_event.locationInWindow().x as f32),
+                            window_height - px(native_event.locationInWindow().y as f32),
+                        ),
+                        rotation,
                         modifiers: read_modifiers(native_event),
                         touch_phase: phase,
                     })

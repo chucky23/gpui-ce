@@ -4249,6 +4249,11 @@ impl Window {
                 self.modifiers = magnify.modifiers;
                 PlatformInput::Magnify(magnify)
             }
+            PlatformInput::Rotate(rotate) => {
+                self.mouse_position = rotate.position;
+                self.modifiers = rotate.modifiers;
+                PlatformInput::Rotate(rotate)
+            }
             // Translate dragging and dropping of external files from the operating system
             // to internal drag and drop events.
             PlatformInput::FileDrop(file_drop) => match file_drop {
@@ -7337,6 +7342,85 @@ mod tests {
         });
     }
 
+    #[cfg(feature = "testing-hooks")]
+    #[gpui::test]
+    fn testing_viewport_appearance_and_rotate_dispatch_work_synchronously(cx: &mut TestAppContext) {
+        struct InteractiveSurfaceView {
+            observed_rotations: Rc<RefCell<Vec<(f32, crate::TouchPhase)>>>,
+            _subscriptions: Vec<Subscription>,
+        }
+
+        impl Render for InteractiveSurfaceView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let observed_rotations = self.observed_rotations.clone();
+                div()
+                    .id("rotate-target")
+                    .debug_selector(|| "rotate.target".to_string())
+                    .size_full()
+                    .on_rotate(move |event, _window, _cx| {
+                        observed_rotations
+                            .borrow_mut()
+                            .push((event.rotation, event.touch_phase));
+                    })
+            }
+        }
+
+        let observed_rotations = Rc::new(RefCell::new(Vec::new()));
+        let observed_rotations_for_view = observed_rotations.clone();
+        let bounds_notifications = Rc::new(Cell::new(0_usize));
+        let bounds_notifications_clone = bounds_notifications.clone();
+        let appearance_notifications = Rc::new(Cell::new(0_usize));
+        let appearance_notifications_clone = appearance_notifications.clone();
+
+        let (_view, cx) = cx.add_window_view(|window, cx| {
+            let bounds_sub = cx.observe_window_bounds(window, move |_, _window, _cx| {
+                bounds_notifications_clone.set(bounds_notifications_clone.get() + 1);
+            });
+            let appearance_sub = window.observe_window_appearance(move |_window, _cx| {
+                appearance_notifications_clone.set(appearance_notifications_clone.get() + 1);
+            });
+            InteractiveSurfaceView {
+                observed_rotations: observed_rotations_for_view,
+                _subscriptions: vec![bounds_sub, appearance_sub],
+            }
+        });
+
+        cx.update(|window, cx| {
+            let bounds_before = bounds_notifications.get();
+            window.testing_set_viewport_size(size(px(640.), px(480.)), cx);
+            assert_eq!(window.viewport_size(), size(px(640.), px(480.)));
+            assert_eq!(bounds_notifications.get(), bounds_before + 1);
+
+            let appearance_before = appearance_notifications.get();
+            window.testing_set_appearance_override(Some(WindowAppearance::Dark), cx);
+            assert_eq!(window.appearance(), WindowAppearance::Dark);
+            assert_eq!(appearance_notifications.get(), appearance_before + 1);
+
+            window.testing_set_appearance_override(None, cx);
+            assert_eq!(window.appearance(), WindowAppearance::Light);
+            assert_eq!(appearance_notifications.get(), appearance_before + 2);
+
+            window.testing_draw_now(cx);
+            window.testing_dispatch_input(
+                PlatformInput::Rotate(crate::RotateEvent {
+                    position: point(px(100.), px(100.)),
+                    rotation: 15.5,
+                    modifiers: Modifiers::none(),
+                    touch_phase: crate::TouchPhase::Moved,
+                }),
+                cx,
+            );
+            let recorded = observed_rotations.borrow();
+            assert_eq!(recorded.len(), 1);
+            assert!((recorded[0].0 - 15.5).abs() < f32::EPSILON);
+            assert!(matches!(recorded[0].1, crate::TouchPhase::Moved));
+        });
+    }
+
     #[gpui::test]
     fn test_support_l1_utf8_input_overrides_accessibility_and_debug_bounds(
         cx: &mut TestAppContext,
@@ -7351,6 +7435,7 @@ mod tests {
             text: String,
             scroll_events: usize,
             magnify_events: usize,
+            rotate_events: usize,
             dropped_paths: Vec<std::path::PathBuf>,
             appearance_changes: usize,
             resize_changes: usize,
@@ -7468,6 +7553,9 @@ mod tests {
                     .on_magnify(cx.listener(|this, _event, _window, _cx| {
                         this.magnify_events += 1;
                     }))
+                    .on_rotate(cx.listener(|this, _event, _window, _cx| {
+                        this.rotate_events += 1;
+                    }))
                     .on_drop::<ExternalPaths>(cx.listener(
                         |this, paths: &ExternalPaths, _window, _cx| {
                             this.dropped_paths = paths.paths().to_vec();
@@ -7492,6 +7580,7 @@ mod tests {
                 text: String::new(),
                 scroll_events: 0,
                 magnify_events: 0,
+                rotate_events: 0,
                 dropped_paths: Vec::new(),
                 appearance_changes: 0,
                 resize_changes: 0,
@@ -7499,18 +7588,21 @@ mod tests {
             }
         });
 
+        // Owned runtime String works directly with `debug_bounds(&str)` (no Box::leak!).
         let dynamic_selector = format!("{}.{}", "l1", "root");
         let root_bounds = cx
             .debug_bounds(&dynamic_selector)
             .expect("debug_bounds must find dynamic &str selector");
         assert!(!root_bounds.is_empty());
 
+        // UTF-8, Cyrillic, hyphen, space, and punctuation in `simulate_input`.
         cx.simulate_input("Привет, мир! - 42");
         assert_eq!(
             view.read_with(cx, |this, _| this.text.clone()),
             "Привет, мир! - 42"
         );
 
+        // `TestWindow` records the latest AccessKit TreeUpdate.
         let tree = cx
             .testing_accessibility_tree()
             .expect("TestWindow must retain latest accesskit::TreeUpdate");
@@ -7521,6 +7613,8 @@ mod tests {
             "accessibility tree must contain Cyrillic input node"
         );
 
+        // `testing_set_scale_factor_override` and `testing_set_appearance_override` fire callbacks
+        // and keep per-window appearance isolated across multiple windows.
         let second_window = cx.add_window(|_, _| crate::Empty);
         cx.testing_set_scale_factor_override(Some(1.0));
         assert!((cx.update(|window, _| window.scale_factor()) - 1.0).abs() < f32::EPSILON);
@@ -7539,6 +7633,7 @@ mod tests {
         );
         assert!(view.read_with(cx, |this, _| this.appearance_changes) >= 1);
 
+        // `Window::resize` triggers `resize_callback` on `TestWindow`.
         let resize_before = view.read_with(cx, |this, _| this.resize_changes);
         cx.update(|window, _| window.resize(size(px(500.), px(350.))));
         cx.run_until_parked();
@@ -7548,6 +7643,7 @@ mod tests {
         );
         assert!(view.read_with(cx, |this, _| this.resize_changes) > resize_before);
 
+        // `TestWindow` tracks `is_active`, `mouse_position`, and `modifiers`.
         cx.update(|window, _| window.activate_window());
         cx.run_until_parked();
         assert!(cx.update(|window, _| window.platform_window.is_active()));
@@ -7571,6 +7667,9 @@ mod tests {
 
         cx.simulate_magnify(center, 0.25, TouchPhase::Moved, Modifiers::none());
         assert_eq!(view.read_with(cx, |this, _| this.magnify_events), 1);
+
+        cx.simulate_rotate(center, -10.0, TouchPhase::Moved, Modifiers::none());
+        assert_eq!(view.read_with(cx, |this, _| this.rotate_events), 1);
 
         let dropped = vec![std::path::PathBuf::from("/tmp/example-drop.txt")];
         cx.simulate_file_drop(center, dropped.clone());

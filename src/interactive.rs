@@ -438,6 +438,38 @@ impl Deref for MagnifyEvent {
     }
 }
 
+/// A rotation gesture event from the platform (for example, two-finger trackpad rotation).
+#[derive(Clone, Debug, Default)]
+pub struct RotateEvent {
+    /// The position of the gesture center on the window.
+    pub position: Point<Pixels>,
+
+    /// The rotation angle delta in degrees (positive values indicate counter-clockwise rotation on macOS).
+    pub rotation: f32,
+
+    /// The modifiers that were held down during the gesture.
+    pub modifiers: Modifiers,
+
+    /// The phase of the touch gesture.
+    pub touch_phase: TouchPhase,
+}
+
+impl Sealed for RotateEvent {}
+impl InputEvent for RotateEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::Rotate(self)
+    }
+}
+impl MouseEvent for RotateEvent {}
+
+impl Deref for RotateEvent {
+    type Target = Modifiers;
+
+    fn deref(&self) -> &Self::Target {
+        &self.modifiers
+    }
+}
+
 /// The scroll delta for a scroll wheel event.
 #[derive(Clone, Copy, Debug)]
 pub enum ScrollDelta {
@@ -624,6 +656,8 @@ pub enum PlatformInput {
     ScrollWheel(ScrollWheelEvent),
     /// A magnification (pinch-to-zoom) gesture was performed.
     Magnify(MagnifyEvent),
+    /// A rotation gesture was performed.
+    Rotate(RotateEvent),
     /// Files were dragged and dropped onto the window.
     FileDrop(FileDropEvent),
 }
@@ -640,6 +674,7 @@ impl PlatformInput {
             PlatformInput::MouseExited(event) => Some(event),
             PlatformInput::ScrollWheel(event) => Some(event),
             PlatformInput::Magnify(event) => Some(event),
+            PlatformInput::Rotate(event) => Some(event),
             PlatformInput::FileDrop(event) => Some(event),
         }
     }
@@ -655,6 +690,7 @@ impl PlatformInput {
             PlatformInput::MouseExited(_) => None,
             PlatformInput::ScrollWheel(_) => None,
             PlatformInput::Magnify(_) => None,
+            PlatformInput::Rotate(_) => None,
             PlatformInput::FileDrop(_) => None,
         }
     }

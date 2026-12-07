@@ -308,6 +308,8 @@ pub enum FrameTraceInputKind {
     KeyUp = 7,
     /// Modifier-state change.
     ModifiersChanged = 8,
+    /// Trackpad rotation gesture.
+    Rotate = 9,
     /// Other input not used by the Canvas investigation.
     Other = 255,
 }
@@ -1219,9 +1221,9 @@ mod tests {
             let input_sequence_id = record_input(FrameTraceInput {
                 received_time_ns: 100 + cycle_index as u64,
                 physical_time_ns: 90 + cycle_index as u64,
-                kind: FrameTraceInputKind::Magnify,
+                kind: FrameTraceInputKind::Rotate,
                 phase: FrameTraceInputPhase::Moved,
-                native_event_type: 30,
+                native_event_type: 18,
                 momentum_phase: 0,
                 native_event_number: 0,
                 parent_input_sequence_id: 0,
@@ -1255,8 +1257,8 @@ mod tests {
                 .iter()
                 .find(|event| event.kind == FrameTraceEventKind::InputReceived)
                 .expect("rotate input event must be present");
-            assert_eq!(input_event.input_kind, FrameTraceInputKind::Magnify as u64);
-            assert_eq!(input_event.native_event_type, 30);
+            assert_eq!(input_event.input_kind, FrameTraceInputKind::Rotate as u64);
+            assert_eq!(input_event.native_event_type, 18);
 
             let has_detailed_event = snapshot
                 .events

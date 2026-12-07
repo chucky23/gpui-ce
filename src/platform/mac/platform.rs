@@ -176,6 +176,7 @@ extern "C" fn trace_send_event(this: &mut Object, _: Sel, native_event: id) {
         10 => Some(Kind::KeyDown),
         11 => Some(Kind::KeyUp),
         12 => Some(Kind::ModifiersChanged),
+        18 => Some(Kind::Rotate),
         22 => Some(Kind::Scroll),
         30 => Some(Kind::Magnify),
         _ => None,
@@ -183,7 +184,7 @@ extern "C" fn trace_send_event(this: &mut Object, _: Sel, native_event: id) {
 
     let input_sequence_id = input_kind.map_or(0, |kind| {
         let physical_time_seconds: f64 = unsafe { msg_send![native_event, timestamp] };
-        let gesture_event = matches!(event_type, 22 | 30);
+        let gesture_event = matches!(event_type, 18 | 22 | 30);
         let raw_phase: u64 = if gesture_event {
             unsafe { msg_send![native_event, phase] }
         } else {

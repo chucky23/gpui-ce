@@ -187,6 +187,10 @@ impl TestWindow {
                 lock.mouse_position = magnify.position;
                 lock.modifiers = magnify.modifiers;
             }
+            PlatformInput::Rotate(rotate) => {
+                lock.mouse_position = rotate.position;
+                lock.modifiers = rotate.modifiers;
+            }
             PlatformInput::FileDrop(file_drop) => match file_drop {
                 FileDropEvent::Entered { position, .. }
                 | FileDropEvent::Pending { position }

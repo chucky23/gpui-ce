@@ -157,6 +157,21 @@ pub struct OffscreenFrame {
     pub timing: OffscreenFrameTiming,
 }
 
+/// Structured diagnostic error returned when offscreen GPU rendering encounters an
+/// unsupported or invalid `raster_compositor_surfaces` entry instead of silently dropping it.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error(
+    "offscreen Metal readback cannot composite raster_compositor_surfaces[{surface_index}] (compositor_id={compositor_id}): {reason}"
+)]
+pub struct OffscreenUnsupportedSurfaceError {
+    /// Zero-based index of the unsupported compositor surface in `scene.raster_compositor_surfaces`.
+    pub surface_index: usize,
+    /// Identifier of the surface's [`crate::RasterCompositorTransformHandle`].
+    pub compositor_id: u64,
+    /// Human-readable reason explaining why the surface could not be composited offscreen.
+    pub reason: String,
+}
+
 /// Result of dispatching a [`crate::PlatformInput`] event through [`crate::Window::testing_dispatch_input`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct TestingDispatchResult {

@@ -21,9 +21,9 @@ use crate::{
     Hitbox, HitboxBehavior, HitboxId, InspectorElementId, IntoElement, IsZero, KeyContext,
     KeyDownEvent, KeyUpEvent, KeyboardButton, KeyboardClickEvent, LayoutId, MagnifyEvent,
     ModifiersChangedEvent, MouseButton, MouseClickEvent, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, Overflow, ParentElement, Pixels, Point, Render, ScrollWheelEvent, SharedString,
-    Size, Style, StyleRefinement, Styled, Task, TooltipId, Visibility, Window, WindowControlArea,
-    point, px, size,
+    MouseUpEvent, Overflow, ParentElement, Pixels, Point, Render, RotateEvent, ScrollWheelEvent,
+    SharedString, Size, Style, StyleRefinement, Styled, Task, TooltipId, Visibility, Window,
+    WindowControlArea, point, px, size,
 };
 use collections::HashMap;
 use refineable::Refineable;
@@ -330,6 +330,19 @@ impl Interactivity {
         listener: impl Fn(&MagnifyEvent, &mut Window, &mut App) + 'static,
     ) {
         self.magnify_listeners
+            .push(Box::new(move |event, phase, hitbox, window, cx| {
+                if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
+                    (listener)(event, window, cx);
+                }
+            }));
+    }
+
+    /// Bind the given callback to rotation gesture events during the bubble phase.
+    /// The imperative API equivalent to [`InteractiveElement::on_rotate`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    pub fn on_rotate(&mut self, listener: impl Fn(&RotateEvent, &mut Window, &mut App) + 'static) {
+        self.rotate_listeners
             .push(Box::new(move |event, phase, hitbox, window, cx| {
                 if phase == DispatchPhase::Bubble && hitbox.should_handle_scroll(window) {
                     (listener)(event, window, cx);
@@ -863,6 +876,18 @@ pub trait InteractiveElement: Sized {
         self
     }
 
+    /// Bind the given callback to rotation gesture events during the bubble phase.
+    /// The fluent API equivalent to [`Interactivity::on_rotate`].
+    ///
+    /// See [`Context::listener`](crate::Context::listener) to get access to a view's state from this callback.
+    fn on_rotate(
+        mut self,
+        listener: impl Fn(&RotateEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.interactivity().on_rotate(listener);
+        self
+    }
+
     /// Capture the given action, before normal action dispatch can fire.
     /// The fluent API equivalent to [`Interactivity::capture_action`].
     ///
@@ -1272,6 +1297,8 @@ pub(crate) type ScrollWheelListener =
 
 pub(crate) type MagnifyListener =
     Box<dyn Fn(&MagnifyEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
+pub(crate) type RotateListener =
+    Box<dyn Fn(&RotateEvent, DispatchPhase, &Hitbox, &mut Window, &mut App) + 'static>;
 
 pub(crate) type ClickListener = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App) + 'static>;
 
@@ -1672,6 +1699,7 @@ pub struct Interactivity {
     pub(crate) mouse_move_listeners: Vec<MouseMoveListener>,
     pub(crate) scroll_wheel_listeners: Vec<ScrollWheelListener>,
     pub(crate) magnify_listeners: Vec<MagnifyListener>,
+    pub(crate) rotate_listeners: Vec<RotateListener>,
     pub(crate) key_down_listeners: Vec<KeyDownListener>,
     pub(crate) key_up_listeners: Vec<KeyUpListener>,
     pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
@@ -1874,6 +1902,7 @@ impl Interactivity {
             || !self.click_listeners.is_empty()
             || !self.scroll_wheel_listeners.is_empty()
             || !self.magnify_listeners.is_empty()
+            || !self.rotate_listeners.is_empty()
             || self.drag_listener.is_some()
             || !self.drop_listeners.is_empty()
             || self.tooltip_builder.is_some()
@@ -2395,6 +2424,13 @@ impl Interactivity {
         for listener in self.magnify_listeners.drain(..) {
             let hitbox = hitbox.clone();
             window.on_mouse_event(move |event: &MagnifyEvent, phase, window, cx| {
+                listener(event, phase, &hitbox, window, cx);
+            })
+        }
+
+        for listener in self.rotate_listeners.drain(..) {
+            let hitbox = hitbox.clone();
+            window.on_mouse_event(move |event: &RotateEvent, phase, window, cx| {
                 listener(event, phase, &hitbox, window, cx);
             })
         }

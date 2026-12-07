@@ -180,6 +180,10 @@ unsafe fn build_classes() {
                     handle_view_event as extern "C" fn(&Object, Sel, id),
                 );
                 decl.add_method(
+                    sel!(rotateWithEvent:),
+                    handle_view_event as extern "C" fn(&Object, Sel, id),
+                );
+                decl.add_method(
                     sel!(flagsChanged:),
                     handle_view_event as extern "C" fn(&Object, Sel, id),
                 );
@@ -2031,6 +2035,7 @@ fn frame_trace_input_metadata(
         }
         PlatformInput::ScrollWheel(event) => (Kind::Scroll, touch_phase(event.touch_phase)),
         PlatformInput::Magnify(event) => (Kind::Magnify, touch_phase(event.touch_phase)),
+        PlatformInput::Rotate(event) => (Kind::Rotate, touch_phase(event.touch_phase)),
         PlatformInput::FileDrop(_) => (Kind::Other, Phase::None),
     }
 }

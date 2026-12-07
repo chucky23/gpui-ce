@@ -2084,8 +2084,11 @@ impl MetalRenderer {
     }
 
     /// Renders `scene` synchronously into a private offscreen `BGRA8Unorm` Metal texture,
+    /// composites any valid `raster_compositor_surfaces` on top (or returns a structured
+    /// [`crate::testing_hooks::OffscreenUnsupportedSurfaceError`] for invalid/nested surfaces),
     /// blits to a 256-byte aligned `StorageModeShared` buffer, waits for GPU completion,
-    /// verifies `MTLCommandBufferStatus::Completed`, and returns tightly packed `RGBA8` pixels.
+    /// verifies `MTLCommandBufferStatus::Completed`, and returns tightly packed `RGBA8` pixels
+    /// together with [`crate::testing_hooks::OffscreenFrameTiming`].
     #[cfg(feature = "testing-hooks")]
     pub(crate) fn render_offscreen(
         &mut self,
@@ -2095,12 +2098,8 @@ impl MetalRenderer {
         frame_id: u64,
         request: crate::testing_hooks::OffscreenRenderRequest,
     ) -> Result<crate::testing_hooks::OffscreenFrame> {
-        if !scene.raster_compositor_surfaces.is_empty() {
-            anyhow::bail!(
-                "offscreen Metal readback does not support scenes with {} raster_compositor_surfaces",
-                scene.raster_compositor_surfaces.len()
-            );
-        }
+        use crate::testing_hooks::{OffscreenFrameTiming, OffscreenUnsupportedSurfaceError};
+
         if !scale_factor.is_finite() || scale_factor <= 0.0 {
             anyhow::bail!("invalid offscreen scale_factor: {scale_factor}");
         }
@@ -2114,6 +2113,68 @@ impl MetalRenderer {
         let height = height_f as u32;
         if width > 16_384 || height > 16_384 {
             anyhow::bail!("offscreen texture dimensions {width}x{height} exceed Metal limit");
+        }
+
+        // Validate every `raster_compositor_surfaces` entry up front so invalid or nested
+        // compositor surfaces always produce a structured diagnostic error rather than being
+        // silently dropped.
+        for (surface_index, surface) in scene.raster_compositor_surfaces.iter().enumerate() {
+            let compositor_id = surface.handle.id();
+            if !surface.scene.raster_compositor_surfaces.is_empty() {
+                return Err(OffscreenUnsupportedSurfaceError {
+                    surface_index,
+                    compositor_id,
+                    reason: format!(
+                        "nested raster_compositor_surfaces (count={}) are not supported",
+                        surface.scene.raster_compositor_surfaces.len()
+                    ),
+                }
+                .into());
+            }
+            let (_revision, current_transform) = surface.handle.snapshot();
+            if !surface.captured_transform.scale.is_finite()
+                || surface.captured_transform.scale <= 0.0
+                || !current_transform.scale.is_finite()
+                || current_transform.scale <= 0.0
+            {
+                return Err(OffscreenUnsupportedSurfaceError {
+                    surface_index,
+                    compositor_id,
+                    reason: format!(
+                        "non-positive or non-finite transform scale (captured={}, current={})",
+                        surface.captured_transform.scale, current_transform.scale
+                    ),
+                }
+                .into());
+            }
+            let raster_width = surface.raster_bounds.size.width.0;
+            let raster_height = surface.raster_bounds.size.height.0;
+            if !raster_width.is_finite()
+                || !raster_height.is_finite()
+                || raster_width <= 0.0
+                || raster_height <= 0.0
+            {
+                return Err(OffscreenUnsupportedSurfaceError {
+                    surface_index,
+                    compositor_id,
+                    reason: format!(
+                        "invalid raster_bounds dimensions ({raster_width}x{raster_height})"
+                    ),
+                }
+                .into());
+            }
+            let surface_width = raster_width.ceil() as u32;
+            let surface_height = raster_height.ceil() as u32;
+            if surface_width > 16_384 || surface_height > 16_384 {
+                return Err(OffscreenUnsupportedSurfaceError {
+                    surface_index,
+                    compositor_id,
+                    reason: format!(
+                        "raster_bounds texture dimensions {surface_width}x{surface_height} exceed Metal limit"
+                    ),
+                }
+                .into());
+            }
         }
 
         const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -2150,7 +2211,9 @@ impl MetalRenderer {
             origin: point(ScaledPixels(0.), ScaledPixels(0.)),
         };
 
-        let (command_buffer, instance_buffer) = loop {
+        let mut retained_instance_buffers: Vec<InstanceBuffer> = Vec::new();
+
+        let command_buffer = loop {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
             match self.encode_frame_to_texture(
                 scene,
@@ -2162,7 +2225,8 @@ impl MetalRenderer {
                 None,
             ) {
                 Ok((command_buffer, _deferred, _trace_id)) => {
-                    break (command_buffer, instance_buffer);
+                    retained_instance_buffers.push(instance_buffer);
+                    break command_buffer;
                 }
                 Err(error) => {
                     let mut pool = self.instance_buffer_pool.lock();
@@ -2175,6 +2239,167 @@ impl MetalRenderer {
                 }
             }
         };
+
+        // Composite each `raster_compositor_surfaces` entry onto `target_texture` using the
+        // same camera-delta transform and `clip_bounds` mask used by live Core Animation layers.
+        for surface in &scene.raster_compositor_surfaces {
+            if surface.clip_bounds.is_empty() {
+                continue;
+            }
+            let surface_width = surface.raster_bounds.size.width.0.ceil() as u32;
+            let surface_height = surface.raster_bounds.size.height.0.ceil() as u32;
+
+            let surface_required = required_instance_buffer_size(&surface.scene)
+                .saturating_add(mem::size_of::<RasterTileBounds>())
+                .saturating_add(256);
+            if surface_required > MAX_INSTANCE_BUFFER_SIZE {
+                let mut pool = self.instance_buffer_pool.lock();
+                for buffer in retained_instance_buffers.drain(..) {
+                    pool.release(buffer);
+                }
+                anyhow::bail!(
+                    "compositor surface scene requires {surface_required} bytes, above the {MAX_INSTANCE_BUFFER_SIZE} byte limit"
+                );
+            }
+            {
+                let mut pool = self.instance_buffer_pool.lock();
+                if pool.buffer_size < surface_required {
+                    let target = surface_required
+                        .checked_next_power_of_two()
+                        .unwrap_or(MAX_INSTANCE_BUFFER_SIZE)
+                        .min(MAX_INSTANCE_BUFFER_SIZE);
+                    pool.reset(target);
+                }
+            }
+
+            let surface_descriptor = metal::TextureDescriptor::new();
+            surface_descriptor.set_width(u64::from(surface_width));
+            surface_descriptor.set_height(u64::from(surface_height));
+            surface_descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
+            surface_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
+            surface_descriptor.set_usage(
+                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
+            );
+            let surface_texture = self.device.new_texture(&surface_descriptor);
+            let surface_viewport = Viewport {
+                size: size(
+                    DevicePixels(surface_width as i32),
+                    DevicePixels(surface_height as i32),
+                ),
+                origin: surface.raster_bounds.origin,
+            };
+
+            let mut surface_instance_buffer =
+                self.instance_buffer_pool.lock().acquire(&self.device);
+            let mut surface_instance_offset = 0;
+            if let Err(error) = self.encode_scene(
+                &surface.scene,
+                &surface_texture,
+                surface_viewport,
+                &command_buffer,
+                &mut surface_instance_buffer,
+                &mut surface_instance_offset,
+                0.0,
+            ) {
+                let mut pool = self.instance_buffer_pool.lock();
+                pool.release(surface_instance_buffer);
+                for buffer in retained_instance_buffers.drain(..) {
+                    pool.release(buffer);
+                }
+                return Err(error);
+            }
+
+            let (_revision, current_transform) = surface.handle.snapshot();
+            let ratio = current_transform.scale / surface.captured_transform.scale;
+            let destination_origin_x = ratio
+                * (surface.raster_bounds.origin.x.0
+                    - surface.captured_transform.translation.x.0 * scale_factor)
+                + current_transform.translation.x.0 * scale_factor;
+            let destination_origin_y = ratio
+                * (surface.raster_bounds.origin.y.0
+                    - surface.captured_transform.translation.y.0 * scale_factor)
+                + current_transform.translation.y.0 * scale_factor;
+            let destination_bounds = Bounds::new(
+                point(
+                    ScaledPixels(destination_origin_x),
+                    ScaledPixels(destination_origin_y),
+                ),
+                size(
+                    ScaledPixels(surface.raster_bounds.size.width.0 * ratio),
+                    ScaledPixels(surface.raster_bounds.size.height.0 * ratio),
+                ),
+            );
+
+            align_offset(&mut surface_instance_offset);
+            let next_offset = surface_instance_offset + mem::size_of::<RasterTileBounds>();
+            if next_offset > surface_instance_buffer.size {
+                let mut pool = self.instance_buffer_pool.lock();
+                pool.release(surface_instance_buffer);
+                for buffer in retained_instance_buffers.drain(..) {
+                    pool.release(buffer);
+                }
+                anyhow::bail!("instance buffer exhausted while compositing raster surface");
+            }
+
+            // SAFETY: `next_offset <= surface_instance_buffer.size` and `surface_instance_offset`
+            // is aligned via `align_offset`.
+            unsafe {
+                let destination = (surface_instance_buffer.metal_buffer.contents() as *mut u8)
+                    .add(surface_instance_offset)
+                    as *mut RasterTileBounds;
+                ptr::write(
+                    destination,
+                    RasterTileBounds {
+                        bounds: destination_bounds,
+                        content_mask: ContentMask {
+                            bounds: surface.clip_bounds,
+                        },
+                        texture_size: size(
+                            DevicePixels(surface_width as i32),
+                            DevicePixels(surface_height as i32),
+                        ),
+                        source_origin: point(DevicePixels(0), DevicePixels(0)),
+                        source_size: size(
+                            DevicePixels(surface_width as i32),
+                            DevicePixels(surface_height as i32),
+                        ),
+                        gutter: DevicePixels(0),
+                        _padding: DevicePixels(0),
+                    },
+                );
+            }
+
+            let composite_encoder = new_command_encoder(
+                &command_buffer,
+                &target_texture,
+                viewport,
+                |color_attachment| {
+                    color_attachment.set_load_action(metal::MTLLoadAction::Load);
+                },
+            );
+            composite_encoder.set_render_pipeline_state(&self.raster_tiles_pipeline_state);
+            composite_encoder.set_vertex_buffer(
+                RasterTileInputIndex::Vertices as u64,
+                Some(&self.unit_vertices),
+                0,
+            );
+            composite_encoder.set_vertex_bytes(
+                RasterTileInputIndex::ViewportSize as u64,
+                mem::size_of_val(&viewport) as u64,
+                &viewport as *const Viewport as *const _,
+            );
+            composite_encoder.set_vertex_buffer(
+                RasterTileInputIndex::Tiles as u64,
+                Some(&surface_instance_buffer.metal_buffer),
+                surface_instance_offset as u64,
+            );
+            composite_encoder
+                .set_fragment_texture(RasterTileInputIndex::Texture as u64, Some(&surface_texture));
+            composite_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
+            composite_encoder.end_encoding();
+
+            retained_instance_buffers.push(surface_instance_buffer);
+        }
 
         let row_bytes = u64::from(width) * 4;
         let aligned_bytes_per_row = row_bytes.div_ceil(256) * 256;
@@ -2202,13 +2427,20 @@ impl MetalRenderer {
         );
         blit.end_encoding();
         command_buffer.commit();
-        let metal_encode_ns = u64::try_from(encode_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        let metal_encode_ns =
+            u64::try_from(encode_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let gpu_wait_started = Instant::now();
         command_buffer.wait_until_completed();
         let gpu_complete_ns =
             u64::try_from(gpu_wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
-        self.instance_buffer_pool.lock().release(instance_buffer);
+
+        {
+            let mut pool = self.instance_buffer_pool.lock();
+            for buffer in retained_instance_buffers {
+                pool.release(buffer);
+            }
+        }
 
         let status = command_buffer.status();
         if status != metal::MTLCommandBufferStatus::Completed {
@@ -2241,7 +2473,7 @@ impl MetalRenderer {
             height,
             scale_factor,
             rgba_pixels,
-            timing: crate::testing_hooks::OffscreenFrameTiming {
+            timing: OffscreenFrameTiming {
                 cpu_draw_ns: 0,
                 metal_encode_ns,
                 gpu_complete_ns,
@@ -5305,7 +5537,33 @@ mod path_region_tests {
             "unexpected RGBA for #1F8A70: {pixel_b:?}"
         );
 
-        // Непустой `raster_compositor_surfaces` обязан возвращать явную ошибку (никогда не молча пустой слой).
+        // Проверка таймингов offscreen-кадра (R5).
+        assert!(frame_a.timing.metal_encode_ns > 0);
+        assert!(frame_a.timing.blit_readback_ns > 0);
+
+        // Валидный `raster_compositor_surfaces` композитится поверх основного кадра с учётом `clip_bounds` (R6).
+        let mut compositor_scene = Scene::default();
+        compositor_scene.insert_primitive(Quad {
+            order: 0,
+            border_style: Default::default(),
+            bounds: Bounds::new(
+                point(ScaledPixels(0.), ScaledPixels(0.)),
+                size(ScaledPixels(200.), ScaledPixels(120.)),
+            ),
+            content_mask: ContentMask {
+                bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(200.), ScaledPixels(120.)),
+                ),
+            },
+            background: crate::rgba(0xE060_20FF).into(),
+            corner_radii: Default::default(),
+            border_color: crate::Hsla::transparent_black(),
+            border_widths: Default::default(),
+            transformation: Default::default(),
+        });
+        compositor_scene.finish();
+
         let mut scene_with_compositor = build_solid_scene(0x285E_A0FF);
         scene_with_compositor
             .raster_compositor_surfaces
@@ -5317,15 +5575,15 @@ mod path_region_tests {
                 captured_transform: crate::RasterCompositorTransform::default(),
                 clip_bounds: Bounds::new(
                     point(ScaledPixels(0.), ScaledPixels(0.)),
-                    size(ScaledPixels(100.), ScaledPixels(60.)),
+                    size(ScaledPixels(100.), ScaledPixels(120.)),
                 ),
                 raster_bounds: Bounds::new(
                     point(ScaledPixels(0.), ScaledPixels(0.)),
-                    size(ScaledPixels(100.), ScaledPixels(60.)),
+                    size(ScaledPixels(200.), ScaledPixels(120.)),
                 ),
-                scene: Scene::default(),
+                scene: compositor_scene,
             });
-        let err = renderer
+        let frame_c = renderer
             .render_offscreen(
                 &scene_with_compositor,
                 size(px(100.), px(60.)),
@@ -5333,10 +5591,83 @@ mod path_region_tests {
                 3,
                 request,
             )
-            .expect_err("must reject scenes with raster_compositor_surfaces");
+            .expect("must composite valid raster_compositor_surfaces");
+        let inside_clip_offset = ((60 * 200) + 50) * 4;
+        let pixel_inside = &frame_c.rgba_pixels[inside_clip_offset..inside_clip_offset + 4];
         assert!(
-            err.to_string().contains("raster_compositor_surfaces"),
-            "unexpected error: {err}"
+            (pixel_inside[0] as i16 - 0xE0).abs() <= 2
+                && (pixel_inside[1] as i16 - 0x60).abs() <= 2
+                && (pixel_inside[2] as i16 - 0x20).abs() <= 2
+                && pixel_inside[3] == 0xFF,
+            "expected composited #E06020 inside clip_bounds, got {pixel_inside:?}"
+        );
+        let outside_clip_offset = ((60 * 200) + 150) * 4;
+        let pixel_outside = &frame_c.rgba_pixels[outside_clip_offset..outside_clip_offset + 4];
+        assert!(
+            (pixel_outside[0] as i16 - 0x28).abs() <= 2
+                && (pixel_outside[1] as i16 - 0x5E).abs() <= 2
+                && (pixel_outside[2] as i16 - 0xA0).abs() <= 2
+                && pixel_outside[3] == 0xFF,
+            "expected base #285EA0 outside clip_bounds, got {pixel_outside:?}"
+        );
+
+        // Неподдерживаемый (вложенный) `raster_compositor_surfaces` обязан возвращать структурированную
+        // диагностическую ошибку `OffscreenUnsupportedSurfaceError` (никогда молча не отбрасывать).
+        let mut nested_scene = Scene::default();
+        nested_scene
+            .raster_compositor_surfaces
+            .push(crate::RasterCompositorSurface {
+                handle: crate::RasterCompositorTransformHandle::new(
+                    crate::RasterCompositorTransform::default(),
+                )
+                .expect("valid nested transform handle"),
+                captured_transform: crate::RasterCompositorTransform::default(),
+                clip_bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(50.), ScaledPixels(30.)),
+                ),
+                raster_bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(50.), ScaledPixels(30.)),
+                ),
+                scene: Scene::default(),
+            });
+        let mut scene_with_nested_compositor = build_solid_scene(0x285E_A0FF);
+        scene_with_nested_compositor
+            .raster_compositor_surfaces
+            .push(crate::RasterCompositorSurface {
+                handle: crate::RasterCompositorTransformHandle::new(
+                    crate::RasterCompositorTransform::default(),
+                )
+                .expect("valid outer transform handle"),
+                captured_transform: crate::RasterCompositorTransform::default(),
+                clip_bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(100.), ScaledPixels(60.)),
+                ),
+                raster_bounds: Bounds::new(
+                    point(ScaledPixels(0.), ScaledPixels(0.)),
+                    size(ScaledPixels(100.), ScaledPixels(60.)),
+                ),
+                scene: nested_scene,
+            });
+        let err = renderer
+            .render_offscreen(
+                &scene_with_nested_compositor,
+                size(px(100.), px(60.)),
+                2.0,
+                4,
+                request,
+            )
+            .expect_err("must reject nested raster_compositor_surfaces with structured diagnostic");
+        let structured = err
+            .downcast_ref::<crate::testing_hooks::OffscreenUnsupportedSurfaceError>()
+            .expect("error must downcast to OffscreenUnsupportedSurfaceError");
+        assert_eq!(structured.surface_index, 0);
+        assert!(
+            structured.reason.contains("nested"),
+            "unexpected reason: {}",
+            structured.reason
         );
     }
 }

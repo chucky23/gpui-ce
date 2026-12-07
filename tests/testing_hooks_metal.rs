@@ -20,13 +20,15 @@ mod macos_test {
     use gpui::{
         AppContext as _, Application, Bounds, Context, InteractiveElement as _, IntoElement,
         MacActivationPolicy, Modifiers, MouseButton, MouseDownEvent, MouseUpEvent,
-        OffscreenRenderRequest, ParentElement as _, PlatformInput, Render, Styled as _, Window,
-        WindowBounds, WindowOptions, div, point, px, rgba, size, testing_current_activation_policy,
+        OffscreenRenderRequest, ParentElement as _, PlatformInput, Render, RotateEvent,
+        Styled as _, TouchPhase, Window, WindowAppearance, WindowBounds, WindowOptions, div, point,
+        px, rgba, size, testing_current_activation_policy,
     };
 
     struct ColorToggleView {
         toggled: bool,
         modal_open: bool,
+        last_rotation: Option<f32>,
     }
 
     impl Render for ColorToggleView {
@@ -37,25 +39,31 @@ mod macos_test {
                 rgba(0x285E_A0FF)
             };
 
-            let mut root = div().size_full().bg(rgba(0x1C20_27FF)).child(
-                div()
-                    .id("swatch-btn")
-                    .debug_selector(|| "swatch-btn".to_string())
-                    .absolute()
-                    .left(px(20.))
-                    .top(px(20.))
-                    .w(px(160.))
-                    .h(px(100.))
-                    .bg(swatch_color)
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _event, window, cx| {
-                            this.toggled = !this.toggled;
-                            window.refresh();
-                            cx.notify();
-                        }),
-                    ),
-            );
+            let mut root = div()
+                .size_full()
+                .bg(rgba(0x1C20_27FF))
+                .on_rotate(cx.listener(|this, event: &RotateEvent, _window, _cx| {
+                    this.last_rotation = Some(event.rotation);
+                }))
+                .child(
+                    div()
+                        .id("swatch-btn")
+                        .debug_selector(|| "swatch-btn".to_string())
+                        .absolute()
+                        .left(px(20.))
+                        .top(px(20.))
+                        .w(px(160.))
+                        .h(px(100.))
+                        .bg(swatch_color)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _event, window, cx| {
+                                this.toggled = !this.toggled;
+                                window.refresh();
+                                cx.notify();
+                            }),
+                        ),
+                );
 
             if self.modal_open {
                 root = root.child(
@@ -106,6 +114,7 @@ mod macos_test {
                             cx.new(|_| ColorToggleView {
                                 toggled: false,
                                 modal_open: false,
+                                last_rotation: None,
                             })
                         },
                     )
@@ -116,6 +125,14 @@ mod macos_test {
                 cx.update_window(any_window, |_, window, cx| -> Result<(), String> {
                     if window.is_window_active() {
                         return Err("hidden non-activating window must not be active".to_string());
+                    }
+
+                    // R2: безопасный `CGWindowID` на macOS без ручного objc в потребителе.
+                    let native_window_id = window.testing_native_window_id();
+                    if native_window_id.is_none_or(|id| id == 0) {
+                        return Err(format!(
+                            "expected positive native CGWindowID, got {native_window_id:?}"
+                        ));
                     }
 
                     window.testing_set_scale_factor(Some(2.0));
@@ -130,6 +147,15 @@ mod macos_test {
                         .map_err(|err| format!("render frame A: {err}"))?;
                     if frame_a.frame_id < 1 {
                         return Err("frame_a.frame_id must be >= 1".to_string());
+                    }
+                    if frame_a.timing.cpu_draw_ns == 0
+                        || frame_a.timing.metal_encode_ns == 0
+                        || frame_a.timing.blit_readback_ns == 0
+                    {
+                        return Err(format!(
+                            "expected non-zero OffscreenFrameTiming, got {:?}",
+                            frame_a.timing
+                        ));
                     }
                     if (frame_a.width, frame_a.height) != (640, 400) {
                         return Err(format!(
@@ -270,9 +296,105 @@ mod macos_test {
                         ));
                     }
 
+                    // R2: синхронные `testing_set_viewport_size` и `testing_set_appearance_override`.
+                    let appearance_changes = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+                    let appearance_changes_for_cb = appearance_changes.clone();
+                    let _appearance_sub = window.observe_window_appearance(move |_window, _cx| {
+                        appearance_changes_for_cb.set(appearance_changes_for_cb.get() + 1);
+                    });
+                    window.testing_set_appearance_override(Some(WindowAppearance::Dark), cx);
+                    if window.appearance() != WindowAppearance::Dark
+                        || appearance_changes.get() != 1
+                    {
+                        return Err(format!(
+                            "expected Dark appearance override with 1 notification, got {:?} ({})",
+                            window.appearance(),
+                            appearance_changes.get()
+                        ));
+                    }
+                    window.testing_set_appearance_override(Some(WindowAppearance::Light), cx);
+                    if window.appearance() != WindowAppearance::Light
+                        || appearance_changes.get() != 2
+                    {
+                        return Err(format!(
+                            "expected Light appearance override with 2 notifications, got {:?} ({})",
+                            window.appearance(),
+                            appearance_changes.get()
+                        ));
+                    }
+
+                    window.testing_set_viewport_size(size(px(400.), px(240.)), cx);
+                    let resized_frame = window
+                        .testing_render_offscreen(
+                            cx,
+                            OffscreenRenderRequest {
+                                scale_override: Some(2.0),
+                                clear_alpha: 1.0,
+                            },
+                        )
+                        .map_err(|err| format!("render resized frame: {err}"))?;
+                    if (resized_frame.width, resized_frame.height) != (800, 480) {
+                        return Err(format!(
+                            "expected 800x480 after testing_set_viewport_size(400x240) at 2x, got {}x{}",
+                            resized_frame.width, resized_frame.height
+                        ));
+                    }
+
+                    // R6: сквозная маршрутизация `RotateEvent` через `testing_dispatch_input`
+                    // (точка (360, 220) лежит в новом viewport 400x240 вне перекрывающего modal-overlay 320x200).
+                    window.testing_dispatch_input(
+                        PlatformInput::Rotate(RotateEvent {
+                            position: point(px(360.), px(220.)),
+                            rotation: 22.5,
+                            modifiers: Modifiers::none(),
+                            touch_phase: TouchPhase::Moved,
+                        }),
+                        cx,
+                    );
+
                     Ok(())
                 })
                 .map_err(|err| format!("modal snapshot: {err}"))??;
+
+                let observed_rotation = window_handle
+                    .update(cx, |view, _window, _cx| view.last_rotation)
+                    .map_err(|err| format!("read rotation: {err}"))?;
+                if observed_rotation != Some(22.5) {
+                    return Err(format!(
+                        "expected RotateEvent rotation 22.5, got {observed_rotation:?}"
+                    ));
+                }
+
+                // R5: многократный перезапуск `frame_trace` (>= 3 циклов) в одном процессе.
+                #[cfg(feature = "frame-trace")]
+                {
+                    use gpui::frame_trace::{self, FrameTraceCaptureLevel, FrameTraceEventKind};
+                    for cycle in 1..=3_u64 {
+                        if !frame_trace::start_session(
+                            32,
+                            FrameTraceCaptureLevel::Detailed,
+                            1000 + cycle,
+                        ) {
+                            return Err(format!("frame_trace start_session failed on cycle {cycle}"));
+                        }
+                        if !frame_trace::is_active() {
+                            return Err(format!("frame_trace not active on cycle {cycle}"));
+                        }
+                        let Some(snapshot) = frame_trace::stop_and_snapshot() else {
+                            return Err(format!("frame_trace stop_and_snapshot returned None on cycle {cycle}"));
+                        };
+                        if snapshot.run_id_hash != 1000 + cycle
+                            || snapshot.events.first().map(|event| event.kind)
+                                != Some(FrameTraceEventKind::TraceStarted)
+                            || snapshot.events.last().map(|event| event.kind)
+                                != Some(FrameTraceEventKind::TraceStopped)
+                        {
+                            return Err(format!(
+                                "unexpected frame_trace snapshot on cycle {cycle}: {snapshot:?}"
+                            ));
+                        }
+                    }
+                }
 
                 Ok(())
             })();
