@@ -228,6 +228,48 @@ mod macos_test {
                             "expected swatch-btn covered by modal-overlay, got {swatch_occluded:?}"
                         ));
                     }
+
+                    // Проверяем, что `testing_draw_now` дренирует `on_next_frame` на скрытом окне
+                    // без CVDisplayLink, поддерживает реэнтерабельную регистрацию и освобождает
+                    // захваченные ссылки Entity/Rc.
+                    let callback_runs = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+                    let nested_runs = std::rc::Rc::new(std::cell::Cell::new(0_usize));
+                    let retained_guard = std::rc::Rc::new(());
+                    let weak_guard = std::rc::Rc::downgrade(&retained_guard);
+
+                    let callback_runs_for_cb = callback_runs.clone();
+                    let nested_runs_for_cb = nested_runs.clone();
+                    window.on_next_frame(move |window, _cx| {
+                        let _held = retained_guard;
+                        callback_runs_for_cb.set(callback_runs_for_cb.get() + 1);
+                        window.on_next_frame(move |_window, _cx| {
+                            nested_runs_for_cb.set(nested_runs_for_cb.get() + 1);
+                        });
+                    });
+
+                    window.testing_draw_now(cx);
+                    if callback_runs.get() != 1 || nested_runs.get() != 0 {
+                        return Err(format!(
+                            "expected first testing_draw_now to run queued callback once without running nested callback yet (got outer={}, nested={})",
+                            callback_runs.get(),
+                            nested_runs.get()
+                        ));
+                    }
+                    if weak_guard.upgrade().is_some() {
+                        return Err(
+                            "on_next_frame closure remained retained after testing_draw_now"
+                                .to_string(),
+                        );
+                    }
+
+                    window.testing_draw_now(cx);
+                    if nested_runs.get() != 1 {
+                        return Err(format!(
+                            "expected second testing_draw_now to drain nested on_next_frame callback (got nested={})",
+                            nested_runs.get()
+                        ));
+                    }
+
                     Ok(())
                 })
                 .map_err(|err| format!("modal snapshot: {err}"))??;

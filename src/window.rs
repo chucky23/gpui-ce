@@ -5239,10 +5239,15 @@ impl Window {
         self.invalidator.is_dirty() || !self.dirty_views.is_empty()
     }
 
-    /// Synchronously executes layout, prepaint, and paint to produce a fresh `rendered_frame`
-    /// even when the platform `CVDisplayLink` is stopped (hidden window or locked screen).
+    /// Synchronously drains pending `on_next_frame` callbacks and executes layout, prepaint,
+    /// and paint to produce a fresh `rendered_frame` even when the platform `CVDisplayLink`
+    /// is stopped (hidden window or locked screen).
     #[cfg(feature = "testing-hooks")]
     pub fn testing_draw_now(&mut self, cx: &mut App) -> u64 {
+        let next_frame_callbacks = self.next_frame_callbacks.take();
+        for callback in next_frame_callbacks {
+            callback(self, cx);
+        }
         let arena_clear = self.draw(cx);
         arena_clear.clear();
         self.testing_frame_id
@@ -5296,7 +5301,10 @@ impl Window {
                 self.refresh();
             }
         }
-        if self.testing_frame_id == 0 || self.testing_is_dirty() {
+        if self.testing_frame_id == 0
+            || self.testing_is_dirty()
+            || !self.next_frame_callbacks.borrow().is_empty()
+        {
             self.testing_draw_now(cx);
         }
         self.platform_window.testing_render_offscreen(
