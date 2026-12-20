@@ -9,24 +9,36 @@ use crate::{
     Surface, Underline, point, size,
 };
 use anyhow::Result;
-use block::ConcreteBlock;
-#[cfg(feature = "frame-trace")]
-use block::RcBlock;
-
-use core_foundation::base::TCFType;
-use core_video::{
-    metal_texture::CVMetalTextureGetTexture, metal_texture_cache::CVMetalTextureCache,
-    pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+use block2::RcBlock;
+use derive_more::{Deref, DerefMut};
+#[cfg(not(feature = "runtime_shaders"))]
+use dispatch2::DispatchData;
+use objc2::{
+    class, msg_send,
+    rc::{Retained, autoreleasepool},
+    runtime::{Bool, ProtocolObject},
 };
-use foreign_types::{ForeignType, ForeignTypeRef};
-use metal::{
-    CAMetalLayer, CommandQueue, MTLBlitOption, MTLOrigin, MTLPixelFormat, MTLResourceOptions,
-    MTLSize, NSRange, RenderPassColorAttachmentDescriptorRef,
+use objc2_core_foundation::{CFRetained, CGAffineTransform, CGSize};
+use objc2_core_video::{
+    CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBufferGetHeight,
+    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
+    CVPixelBufferGetWidthOfPlane, kCVPixelFormatType_420YpCbCr8BiPlanarFullRange, kCVReturnSuccess,
 };
-use objc2::{class, msg_send, rc::autoreleasepool, runtime::Bool};
-use objc2_core_foundation::CGAffineTransform;
-use objc2_foundation::{NSPoint, NSRect, NSSize};
-use objc2_quartz_core::{CAAutoresizingMask, CACurrentMediaTime};
+use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
+#[cfg(feature = "testing-hooks")]
+use objc2_metal::MTLCommandBufferStatus;
+#[cfg(feature = "runtime_shaders")]
+use objc2_metal::MTLCompileOptions;
+use objc2_metal::{
+    MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer,
+    MTLClearColor, MTLCommandBuffer, MTLCommandEncoder, MTLCommandQueue, MTLCopyAllDevices,
+    MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction,
+    MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
+    MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
+    MTLRenderPipelineState, MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction,
+    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
+};
+use objc2_quartz_core::{CAAutoresizingMask, CACurrentMediaTime, CAMetalDrawable, CAMetalLayer};
 use parking_lot::Mutex;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -34,13 +46,29 @@ use std::{
     cell::Cell,
     collections::{HashMap, HashSet},
     ffi::c_void,
-    mem, ptr,
+    mem,
+    ptr::{self, NonNull},
     sync::Arc,
     time::{Duration, Instant},
 };
 
+#[derive(Deref, DerefMut)]
+struct AssertSend<T>(T);
+
+unsafe impl<T> Send for AssertSend<T> {}
+
+type MtlDevice = ProtocolObject<dyn MTLDevice>;
+type MtlBuffer = ProtocolObject<dyn MTLBuffer>;
+type MtlTexture = ProtocolObject<dyn MTLTexture>;
+type MtlCommandQueue = ProtocolObject<dyn MTLCommandQueue>;
+type MtlCommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
+type MtlRenderCommandEncoder = ProtocolObject<dyn MTLRenderCommandEncoder>;
+type MtlRenderPipelineState = ProtocolObject<dyn MTLRenderPipelineState>;
+type MtlLibrary = ProtocolObject<dyn MTLLibrary>;
+type MetalDrawable = ProtocolObject<dyn CAMetalDrawable>;
+
 #[cfg(feature = "frame-trace")]
-type FrameTraceCommandBufferHandler = RcBlock<(&'static metal::CommandBufferRef,), ()>;
+type FrameTraceCommandBufferHandler = RcBlock<dyn Fn(NonNull<MtlCommandBuffer>)>;
 #[cfg(feature = "frame-trace")]
 const FRAME_TRACE_COMMAND_METADATA_SLOTS: usize = 64;
 #[cfg(feature = "frame-trace")]
@@ -364,9 +392,12 @@ pub struct Viewport {
 }
 
 struct CachedRasterAllocation {
-    texture: metal::Texture,
+    texture: Retained<MtlTexture>,
     bytes: usize,
 }
+
+unsafe impl Send for CachedRasterAllocation {}
+unsafe impl Sync for CachedRasterAllocation {}
 
 struct CachedRasterTexture {
     allocation: Arc<CachedRasterAllocation>,
@@ -394,7 +425,7 @@ struct RasterNamespace {
 
 struct RasterCompositorLayer {
     container: Id,
-    layer: metal::MetalLayer,
+    layer: Retained<CAMetalLayer>,
     handle: crate::RasterCompositorTransformHandle,
     captured_transform: crate::RasterCompositorTransform,
     clip_bounds: Bounds<ScaledPixels>,
@@ -424,23 +455,23 @@ impl Drop for RasterCompositorLayer {
 const SYNC_FRAME_DRAWABLE_WAIT: std::time::Duration = std::time::Duration::from_millis(24);
 
 fn new_raster_compositor_layer(
-    device: &metal::DeviceRef,
-    root_layer: &metal::MetalLayerRef,
+    device: &MtlDevice,
+    root_layer: &CAMetalLayer,
     handle: crate::RasterCompositorTransformHandle,
     captured_transform: crate::RasterCompositorTransform,
     clip_bounds: Bounds<ScaledPixels>,
     raster_bounds: Bounds<ScaledPixels>,
 ) -> RasterCompositorLayer {
-    let layer = metal::MetalLayer::new();
-    layer.set_device(device);
-    layer.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-    layer.set_opaque(false);
-    layer.set_framebuffer_only(true);
-    layer.set_maximum_drawable_count(3);
+    let layer = CAMetalLayer::new();
+    layer.setDevice(Some(device));
+    layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+    layer.setOpaque(false);
+    layer.setFramebufferOnly(true);
+    layer.setMaximumDrawableCount(3);
     let container: Id = unsafe { msg_send![class!(CALayer), new] };
     unsafe {
-        let layer_ptr = layer.as_ptr() as Id;
-        let root_ptr = root_layer.as_ptr() as Id;
+        let layer_ptr = Retained::as_ptr(&layer) as Id;
+        let root_ptr = root_layer as *const CAMetalLayer as Id;
         let _: () = msg_send![container, setMasksToBounds: Bool::YES];
         let _: () = msg_send![container, setGeometryFlipped: Bool::YES];
         let _: () = msg_send![layer_ptr, setGeometryFlipped: Bool::YES];
@@ -464,10 +495,10 @@ fn new_raster_compositor_layer(
 
 fn configure_raster_compositor_geometry(
     compositor: &RasterCompositorLayer,
-    root_layer: &metal::MetalLayerRef,
+    root_layer: &CAMetalLayer,
 ) {
-    let root_ptr = root_layer.as_ptr() as Id;
-    let layer_ptr = compositor.layer.as_ptr() as Id;
+    let root_ptr = root_layer as *const CAMetalLayer as Id;
+    let layer_ptr = Retained::as_ptr(&compositor.layer) as Id;
     let contents_scale: f64 = unsafe { msg_send![root_ptr, contentsScale] };
     let contents_scale = contents_scale.max(1.);
     let root_bounds: NSRect = unsafe { msg_send![root_ptr, bounds] };
@@ -512,7 +543,7 @@ fn observe_raster_compositor_presentation(
     if compositor.last_presented_revision == Some(applied.revision) {
         return;
     }
-    let layer_ptr = compositor.layer.as_ptr() as Id;
+    let layer_ptr = Retained::as_ptr(&compositor.layer) as Id;
     let presentation: Id = unsafe { msg_send![layer_ptr, presentationLayer] };
     if presentation == NIL {
         return;
@@ -583,7 +614,7 @@ fn apply_raster_compositor_transform(
         tx: 0.,
         ty: 0.,
     };
-    let layer_ptr = compositor.layer.as_ptr() as Id;
+    let layer_ptr = Retained::as_ptr(&compositor.layer) as Id;
     unsafe {
         let _: () = msg_send![class!(CATransaction), begin];
         let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
@@ -655,8 +686,10 @@ pub unsafe fn new_renderer(
 
 pub(crate) struct InstanceBufferPool {
     buffer_size: usize,
-    buffers: Vec<metal::Buffer>,
+    buffers: Vec<Retained<MtlBuffer>>,
 }
+
+unsafe impl Send for InstanceBufferPool {}
 
 impl Default for InstanceBufferPool {
     fn default() -> Self {
@@ -668,18 +701,18 @@ impl Default for InstanceBufferPool {
 }
 
 pub(crate) struct InstanceBuffer {
-    metal_buffer: metal::Buffer,
+    metal_buffer: Retained<MtlBuffer>,
     size: usize,
 }
 
 struct DeferredRender {
-    command_buffer: metal::CommandBuffer,
+    command_buffer: Retained<MtlCommandBuffer>,
     instance_buffer: InstanceBuffer,
 }
 
 enum PreparedRasterBatchTexture {
     AlreadyReady,
-    Allocated(metal::Texture),
+    Allocated(Retained<MtlTexture>),
 }
 
 impl InstanceBufferPool {
@@ -688,12 +721,14 @@ impl InstanceBufferPool {
         self.buffers.clear();
     }
 
-    pub(crate) fn acquire(&mut self, device: &metal::Device) -> InstanceBuffer {
+    pub(crate) fn acquire(&mut self, device: &MtlDevice) -> InstanceBuffer {
         let buffer = self.buffers.pop().unwrap_or_else(|| {
-            device.new_buffer(
-                self.buffer_size as u64,
-                MTLResourceOptions::StorageModeManaged,
-            )
+            device
+                .newBufferWithLength_options(
+                    self.buffer_size,
+                    MTLResourceOptions::StorageModeManaged,
+                )
+                .expect("failed to allocate instance buffer")
         });
         InstanceBuffer {
             metal_buffer: buffer,
@@ -715,32 +750,31 @@ enum DrawableMiss {
 }
 
 pub(crate) struct MetalRenderer {
-    device: metal::Device,
-    layer: metal::MetalLayer,
+    device: Retained<MtlDevice>,
+    layer: Retained<CAMetalLayer>,
     presents_with_transaction: bool,
     /// Заранее взятые drawable основного слоя (по умолчанию; `GPUI_ASYNC_DRAWABLE=0` отключает). `None` — прежний
     /// режим: `nextDrawable` блокирует главный поток.
-    drawable_prefetcher: Option<DrawablePrefetcher<metal::MetalDrawable>>,
+    drawable_prefetcher: Option<DrawablePrefetcher<AssertSend<Retained<MetalDrawable>>>>,
     /// Показ отложен, потому что drawable не был готов. Сцена остаётся в окне, показ
     /// повторяет такт DisplayLink или сигнал готовности.
     deferred_presentation: bool,
-    command_queue: CommandQueue,
-    paths_rasterization_pipeline_state: metal::RenderPipelineState,
-    path_sprites_pipeline_state: metal::RenderPipelineState,
-    shadows_pipeline_state: metal::RenderPipelineState,
-    quads_pipeline_state: metal::RenderPipelineState,
-    underlines_pipeline_state: metal::RenderPipelineState,
-    monochrome_sprites_pipeline_state: metal::RenderPipelineState,
-    polychrome_sprites_pipeline_state: metal::RenderPipelineState,
-    surfaces_pipeline_state: metal::RenderPipelineState,
-    raster_tiles_pipeline_state: metal::RenderPipelineState,
-    unit_vertices: metal::Buffer,
-    #[allow(clippy::arc_with_non_send_sync)]
+    command_queue: Retained<MtlCommandQueue>,
+    paths_rasterization_pipeline_state: Retained<MtlRenderPipelineState>,
+    path_sprites_pipeline_state: Retained<MtlRenderPipelineState>,
+    shadows_pipeline_state: Retained<MtlRenderPipelineState>,
+    quads_pipeline_state: Retained<MtlRenderPipelineState>,
+    underlines_pipeline_state: Retained<MtlRenderPipelineState>,
+    monochrome_sprites_pipeline_state: Retained<MtlRenderPipelineState>,
+    polychrome_sprites_pipeline_state: Retained<MtlRenderPipelineState>,
+    surfaces_pipeline_state: Retained<MtlRenderPipelineState>,
+    raster_tiles_pipeline_state: Retained<MtlRenderPipelineState>,
+    unit_vertices: Retained<MtlBuffer>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
-    core_video_texture_cache: core_video::metal_texture_cache::CVMetalTextureCache,
-    path_intermediate_texture: Option<metal::Texture>,
-    path_intermediate_msaa_texture: Option<metal::Texture>,
+    core_video_texture_cache: CFRetained<CVMetalTextureCache>,
+    path_intermediate_texture: Option<Retained<MtlTexture>>,
+    path_intermediate_msaa_texture: Option<Retained<MtlTexture>>,
     path_sample_count: u32,
     /// Тесты сравнивают проходы путей с эталонными: по всему кадру и с прежним копированием.
     #[cfg(test)]
@@ -797,35 +831,35 @@ impl MetalRenderer {
     pub fn new(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Self {
         // Prefer low‐power integrated GPUs on Intel Mac. On Apple
         // Silicon, there is only ever one GPU, so this is equivalent to
-        // `metal::Device::system_default()`.
-        let device = if let Some(d) = metal::Device::all()
+        // `MTLCreateSystemDefaultDevice()`.
+        let device = if let Some(d) = MTLCopyAllDevices()
             .into_iter()
-            .min_by_key(|d| (d.is_removable(), !d.is_low_power()))
+            .min_by_key(|d| (d.isRemovable(), !d.isLowPower()))
         {
             d
         } else {
-            // For some reason `all()` can return an empty list, see https://github.com/zed-industries/zed/issues/37689
+            // For some reason `MTLCopyAllDevices()` can return an empty list, see https://github.com/zed-industries/zed/issues/37689
             // In that case, we fall back to the system default device.
             log::error!(
                 "Unable to enumerate Metal devices; attempting to use system default device"
             );
-            metal::Device::system_default().unwrap_or_else(|| {
+            MTLCreateSystemDefaultDevice().unwrap_or_else(|| {
                 log::error!("unable to access a compatible graphics device");
                 std::process::exit(1);
             })
         };
 
-        let layer = metal::MetalLayer::new();
-        layer.set_device(&device);
-        layer.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-        layer.set_opaque(false);
+        let layer = CAMetalLayer::new();
+        layer.setDevice(Some(&device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        layer.setOpaque(false);
         // Two drawables bound presentation latency to one queued frame. The previous third
         // drawable improved throughput only when GPU work approached the refresh budget, while
         // adding a full frame of latency to interactive surfaces with short GPU workloads.
-        layer.set_maximum_drawable_count(2);
+        layer.setMaximumDrawableCount(2);
+        layer.setAllowsNextDrawableTimeout(false);
         unsafe {
-            let layer_ptr = layer.as_ptr() as Id;
-            let _: () = msg_send![layer_ptr, setAllowsNextDrawableTimeout: Bool::NO];
+            let layer_ptr = Retained::as_ptr(&layer) as Id;
             let _: () = msg_send![layer_ptr, setNeedsDisplayOnBoundsChange: Bool::YES];
             let _: () = msg_send![
                 layer_ptr,
@@ -835,11 +869,14 @@ impl MetalRenderer {
         }
         #[cfg(feature = "runtime_shaders")]
         let library = device
-            .new_library_with_source(&SHADERS_SOURCE_FILE, &metal::CompileOptions::new())
+            .newLibraryWithSource_options_error(
+                &NSString::from_str(SHADERS_SOURCE_FILE),
+                Some(&MTLCompileOptions::new()),
+            )
             .expect("error building metal library");
         #[cfg(not(feature = "runtime_shaders"))]
         let library = device
-            .new_library_with_data(SHADERS_METALLIB)
+            .newLibraryWithData_error(&DispatchData::from_static_bytes(SHADERS_METALLIB))
             .expect("error building metal library");
 
         fn to_float2_bits(point: PointF) -> u64 {
@@ -857,11 +894,14 @@ impl MetalRenderer {
             to_float2_bits(point(1., 0.)),
             to_float2_bits(point(1., 1.)),
         ];
-        let unit_vertices = device.new_buffer_with_data(
-            unit_vertices.as_ptr() as *const c_void,
-            mem::size_of_val(&unit_vertices) as u64,
-            MTLResourceOptions::StorageModeManaged,
-        );
+        let unit_vertices = unsafe {
+            device.newBufferWithBytes_length_options(
+                NonNull::new(unit_vertices.as_ptr() as *mut c_void).unwrap(),
+                mem::size_of_val(&unit_vertices),
+                MTLResourceOptions::StorageModeManaged,
+            )
+        }
+        .expect("failed to create unit vertices buffer");
 
         let paths_rasterization_pipeline_state = build_path_rasterization_pipeline_state(
             &device,
@@ -937,20 +977,32 @@ impl MetalRenderer {
             MTLPixelFormat::BGRA8Unorm,
         );
 
-        let command_queue = device.new_command_queue();
+        let command_queue = device
+            .newCommandQueue()
+            .expect("failed to create Metal command queue");
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone()));
-        let core_video_texture_cache =
-            CVMetalTextureCache::new(None, device.clone(), None).unwrap();
+        let core_video_texture_cache = {
+            let mut cache: *mut CVMetalTextureCache = ptr::null_mut();
+            let status = unsafe {
+                CVMetalTextureCache::create(None, None, &device, None, NonNull::from(&mut cache))
+            };
+            assert_eq!(status, kCVReturnSuccess);
+            unsafe {
+                CFRetained::from_raw(
+                    NonNull::new(cache).expect("CVMetalTextureCache::create returned null cache"),
+                )
+            }
+        };
 
         #[cfg(feature = "frame-trace")]
         let frame_trace_presentation_queue = Arc::new(PresentationQueueTrace::default());
         #[cfg(feature = "frame-trace")]
         let frame_trace_command_metadata = Arc::new(FrameTraceCommandMetadataTable::new());
         #[cfg(feature = "frame-trace")]
-        let frame_trace_scheduled_handler = ConcreteBlock::new({
+        let frame_trace_scheduled_handler = RcBlock::new({
             let presentation_queue = frame_trace_presentation_queue.clone();
             let command_metadata = frame_trace_command_metadata.clone();
-            move |command_buffer: &'static metal::CommandBufferRef| {
+            move |command_buffer: NonNull<MtlCommandBuffer>| {
                 if !crate::frame_trace::is_detailed_enabled() {
                     return;
                 }
@@ -962,22 +1014,21 @@ impl MetalRenderer {
                 event.presentation_queue_depth = presentation_queue.depth();
                 crate::frame_trace::record(event);
             }
-        })
-        .copy();
+        });
         #[cfg(feature = "frame-trace")]
-        let frame_trace_completed_handler = ConcreteBlock::new({
+        let frame_trace_completed_handler = RcBlock::new({
             let presentation_queue = frame_trace_presentation_queue.clone();
             let command_metadata = frame_trace_command_metadata.clone();
-            move |command_buffer: &'static metal::CommandBufferRef| {
+            move |command_buffer: NonNull<MtlCommandBuffer>| {
                 let command_buffer_key = command_buffer.as_ptr() as usize as u64;
                 if !crate::frame_trace::is_detailed_enabled() {
                     command_metadata.remove(command_buffer_key);
                     return;
                 }
                 let callback_observed_ns = crate::frame_trace::monotonic_time_ns();
-                let command_buffer_ptr = command_buffer.as_ptr() as Id;
-                let gpu_start_seconds: f64 = unsafe { msg_send![command_buffer_ptr, GPUStartTime] };
-                let gpu_end_seconds: f64 = unsafe { msg_send![command_buffer_ptr, GPUEndTime] };
+                let command_buffer = unsafe { command_buffer.as_ref() };
+                let gpu_start_seconds = command_buffer.GPUStartTime();
+                let gpu_end_seconds = command_buffer.GPUEndTime();
                 let gpu_start_time_ns = crate::frame_trace::host_seconds_to_ns(gpu_start_seconds);
                 let gpu_end_time_ns = crate::frame_trace::host_seconds_to_ns(gpu_end_seconds);
                 let mut event = crate::frame_trace::FrameTraceEvent::now(
@@ -1003,8 +1054,7 @@ impl MetalRenderer {
                 }
                 crate::frame_trace::record(event);
             }
-        })
-        .copy();
+        });
 
         Self {
             device,
@@ -1173,19 +1223,22 @@ impl MetalRenderer {
         for deferred in deferred_renders {
             let instance_buffer_pool = self.instance_buffer_pool.clone();
             let instance_buffer = Cell::new(Some(deferred.instance_buffer));
-            let release = ConcreteBlock::new(move |_| {
+            let release = RcBlock::new(move |_command_buffer: NonNull<MtlCommandBuffer>| {
                 if let Some(instance_buffer) = instance_buffer.take() {
                     instance_buffer_pool.lock().release(instance_buffer);
                 }
             });
-            let release = release.copy();
-            deferred.command_buffer.add_completed_handler(&release);
+            unsafe {
+                deferred
+                    .command_buffer
+                    .addCompletedHandler(RcBlock::as_ptr(&release));
+            }
             deferred.command_buffer.commit();
         }
     }
 
     pub fn layer_ptr(&self) -> *mut CAMetalLayer {
-        self.layer.as_ptr()
+        Retained::as_ptr(&self.layer) as *mut CAMetalLayer
     }
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
@@ -1212,7 +1265,7 @@ impl MetalRenderer {
         presentation_would_block(
             prefetched_drawable_ready,
             self.root_presentation_queue.in_flight(),
-            self.layer.maximum_drawable_count(),
+            self.layer.maximumDrawableCount() as u64,
         )
     }
 
@@ -1223,10 +1276,10 @@ impl MetalRenderer {
         if !async_drawable_enabled() || self.drawable_prefetcher.is_some() {
             return;
         }
-        let layer = self.layer.clone();
+        let layer = AssertSend(self.layer.clone());
         match DrawablePrefetcher::spawn(
             "gpui-drawable-prefetch",
-            move || autoreleasepool(|_| layer.next_drawable().map(ToOwned::to_owned)),
+            move || autoreleasepool(|_| layer.nextDrawable().map(AssertSend)),
             notify_ready,
         ) {
             Ok(prefetcher) => self.drawable_prefetcher = Some(prefetcher),
@@ -1245,10 +1298,10 @@ impl MetalRenderer {
         if self.presents_with_transaction {
             return true;
         }
-        let viewport_size = self.layer.drawable_size();
-        let width = viewport_size.width.ceil() as u64;
-        let height = viewport_size.height.ceil() as u64;
-        prefetcher.poll_ready(|drawable: &metal::MetalDrawable| {
+        let viewport_size = self.layer.drawableSize();
+        let width = viewport_size.width.ceil() as usize;
+        let height = viewport_size.height.ceil() as usize;
+        prefetcher.poll_ready(|drawable: &AssertSend<Retained<MetalDrawable>>| {
             let texture = drawable.texture();
             texture.width() == width && texture.height() == height
         })
@@ -1262,21 +1315,18 @@ impl MetalRenderer {
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
         self.presents_with_transaction = presents_with_transaction;
         self.layer
-            .set_presents_with_transaction(presents_with_transaction);
+            .setPresentsWithTransaction(presents_with_transaction);
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        let size = NSSize {
+        let drawable_size = CGSize {
             width: size.width.0 as f64,
             height: size.height.0 as f64,
         };
-        unsafe {
-            let layer_ptr = self.layer.as_ptr() as Id;
-            let _: () = msg_send![layer_ptr, setDrawableSize: size];
-        }
+        self.layer.setDrawableSize(drawable_size);
         let device_pixels_size = Size {
-            width: DevicePixels(size.width as i32),
-            height: DevicePixels(size.height as i32),
+            width: DevicePixels(drawable_size.width as i32),
+            height: DevicePixels(drawable_size.height as i32),
         };
         self.update_path_intermediate_textures(device_pixels_size);
     }
@@ -1306,7 +1356,8 @@ impl MetalRenderer {
     }
 
     pub fn update_raster_compositor_transforms(&mut self) {
-        let contents_scale: f64 = unsafe { msg_send![self.layer.as_ptr() as Id, contentsScale] };
+        let contents_scale: f64 =
+            unsafe { msg_send![Retained::as_ptr(&self.layer) as Id, contentsScale] };
         let samples = self.raster_compositor_presentation_samples.clone();
         for compositor in self.raster_compositor_layers.values_mut() {
             apply_raster_compositor_transform(
@@ -1319,7 +1370,8 @@ impl MetalRenderer {
     }
 
     pub fn latch_raster_compositor_transform(&mut self, compositor_id: u64) -> bool {
-        let contents_scale: f64 = unsafe { msg_send![self.layer.as_ptr() as Id, contentsScale] };
+        let contents_scale: f64 =
+            unsafe { msg_send![Retained::as_ptr(&self.layer) as Id, contentsScale] };
         let samples = self.raster_compositor_presentation_samples.clone();
         let Some(compositor) = self.raster_compositor_layers.get_mut(&compositor_id) else {
             return false;
@@ -1379,10 +1431,10 @@ impl MetalRenderer {
     fn draw_scene_to_compositor(
         &mut self,
         scene: &Scene,
-        layer: &metal::MetalLayerRef,
+        layer: &CAMetalLayer,
         raster_bounds: Bounds<ScaledPixels>,
     ) {
-        let Some(drawable) = layer.next_drawable() else {
+        let Some(drawable) = layer.nextDrawable() else {
             return;
         };
         let viewport = Viewport {
@@ -1394,18 +1446,20 @@ impl MetalRenderer {
         };
         loop {
             let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
-            match self.draw_primitives(scene, &mut instance_buffer, drawable, viewport) {
+            match self.draw_primitives(scene, &mut instance_buffer, &drawable, viewport) {
                 Ok((command_buffer, deferred_renders, _)) => {
                     let instance_buffer_pool = self.instance_buffer_pool.clone();
                     let instance_buffer = Cell::new(Some(instance_buffer));
-                    let release = ConcreteBlock::new(move |_| {
-                        if let Some(instance_buffer) = instance_buffer.take() {
-                            instance_buffer_pool.lock().release(instance_buffer);
-                        }
-                    });
-                    let release = release.copy();
-                    command_buffer.add_completed_handler(&release);
-                    command_buffer.present_drawable(drawable);
+                    let release =
+                        RcBlock::new(move |_command_buffer: NonNull<MtlCommandBuffer>| {
+                            if let Some(instance_buffer) = instance_buffer.take() {
+                                instance_buffer_pool.lock().release(instance_buffer);
+                            }
+                        });
+                    unsafe {
+                        command_buffer.addCompletedHandler(RcBlock::as_ptr(&release));
+                    }
+                    command_buffer.presentDrawable(ProtocolObject::from_ref(&*drawable));
                     command_buffer.commit();
                     self.raster_compositor_deferred_renders
                         .extend(deferred_renders);
@@ -1453,7 +1507,7 @@ impl MetalRenderer {
         drop(pool);
         self.synchronize_raster_compositors(scene);
         let layer = self.layer.clone();
-        let viewport_size = layer.drawable_size();
+        let viewport_size = layer.drawableSize();
         let viewport_size: Size<DevicePixels> = size(
             (viewport_size.width.ceil() as i32).into(),
             (viewport_size.height.ceil() as i32).into(),
@@ -1480,15 +1534,15 @@ impl MetalRenderer {
             event.timestamp_ns = next_drawable_started_ns.unwrap_or_default();
             crate::frame_trace::record(event);
         }
-        let drawable_matches_viewport = |drawable: &metal::MetalDrawable| {
+        let drawable_matches_viewport = |drawable: &AssertSend<Retained<MetalDrawable>>| {
             let texture = drawable.texture();
-            texture.width() == viewport_size.width.0 as u64
-                && texture.height() == viewport_size.height.0 as u64
+            texture.width() == viewport_size.width.0 as usize
+                && texture.height() == viewport_size.height.0 as usize
         };
         let acquired_drawable = match &self.drawable_prefetcher {
             None => layer
-                .next_drawable()
-                .map(ToOwned::to_owned)
+                .nextDrawable()
+                .map(AssertSend)
                 .ok_or(DrawableMiss::Unavailable),
             // Синхронный кадр (resize, becomeKey) ждёт drawable ограниченное время: предыдущий
             // освобождается лишь после фиксации транзакции, которую держит этот же поток, и
@@ -1533,14 +1587,14 @@ impl MetalRenderer {
                 return;
             }
         };
-        let drawable: &metal::MetalDrawableRef = &acquired_drawable;
+        let drawable: &MetalDrawable = &acquired_drawable.0;
         #[cfg(feature = "frame-trace")]
         let trace_next_drawable_wait_ns = next_drawable_started_ns
             .map(|next_drawable_started_ns| {
                 let mut event = self.frame_trace_event(
                     crate::frame_trace::FrameTraceEventKind::DrawableAcquired,
                     scene,
-                    crate::frame_trace::encode_drawable_id(drawable.drawable_id() as u64),
+                    crate::frame_trace::encode_drawable_id(drawable.drawableID() as u64),
                     0,
                 );
                 event.next_drawable_wait_ns =
@@ -1562,13 +1616,14 @@ impl MetalRenderer {
                     let trace_command_buffer_id = _trace_command_buffer_id;
                     let instance_buffer_pool = self.instance_buffer_pool.clone();
                     let instance_buffer = Cell::new(Some(instance_buffer));
-                    let block = ConcreteBlock::new(move |_| {
+                    let block = RcBlock::new(move |_command_buffer: NonNull<MtlCommandBuffer>| {
                         if let Some(instance_buffer) = instance_buffer.take() {
                             instance_buffer_pool.lock().release(instance_buffer);
                         }
                     });
-                    let block = block.copy();
-                    command_buffer.add_completed_handler(&block);
+                    unsafe {
+                        command_buffer.addCompletedHandler(RcBlock::as_ptr(&block));
+                    }
 
                     let frame_id = self.frame_index;
                     let submitted_at = Instant::now();
@@ -1578,10 +1633,10 @@ impl MetalRenderer {
                     let consecutive_dropped_frames = self.consecutive_dropped_frames.clone();
                     let root_presentation_queue = self.root_presentation_queue.clone();
                     let root_presentation_sequence = self.root_presentation_queue.submit();
-                    let measured_command_buffer = command_buffer.to_owned();
+                    let measured_command_buffer = command_buffer.clone();
                     #[cfg(feature = "frame-trace")]
                     let trace_drawable_id =
-                        crate::frame_trace::encode_drawable_id(drawable.drawable_id() as u64);
+                        crate::frame_trace::encode_drawable_id(drawable.drawableID() as u64);
                     #[cfg(feature = "frame-trace")]
                     let trace_presented_event = self.frame_trace_event(
                         crate::frame_trace::FrameTraceEventKind::DrawablePresented,
@@ -1591,17 +1646,24 @@ impl MetalRenderer {
                     );
                     #[cfg(feature = "frame-trace")]
                     if frame_trace_detailed {
-                        command_buffer.add_scheduled_handler(&self.frame_trace_scheduled_handler);
-                        command_buffer.add_completed_handler(&self.frame_trace_completed_handler);
+                        unsafe {
+                            command_buffer.addScheduledHandler(RcBlock::as_ptr(
+                                &self.frame_trace_scheduled_handler,
+                            ));
+                            command_buffer.addCompletedHandler(RcBlock::as_ptr(
+                                &self.frame_trace_completed_handler,
+                            ));
+                        }
                     }
                     #[cfg(feature = "frame-trace")]
                     let trace_presentation_queue = self.frame_trace_presentation_queue.clone();
-                    let presented =
-                        ConcreteBlock::new(move |presented_drawable: &metal::DrawableRef| {
+                    let presented = RcBlock::new(
+                        move |presented_drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
+                            let presented_drawable = unsafe { presented_drawable.as_ref() };
                             root_presentation_queue.complete(root_presentation_sequence);
                             // presentedTime == 0: drawable отброшен. Если это последний отправленный
                             // кадр, его содержимое так и не попадёт на экран без повторного показа.
-                            if presented_drawable.presented_time() > 0. {
+                            if presented_drawable.presentedTime() > 0. {
                                 consecutive_dropped_frames.store(0, Ordering::Release);
                             } else if last_submitted_frame.load(Ordering::Acquire) == frame_id
                                 && consecutive_dropped_frames.fetch_add(1, Ordering::AcqRel)
@@ -1612,10 +1674,9 @@ impl MetalRenderer {
                             #[cfg(feature = "frame-trace")]
                             let callback_observed_ns = crate::frame_trace::monotonic_time_ns();
                             #[cfg(feature = "frame-trace")]
-                            let presented_time_seconds = presented_drawable.presented_time();
-                            let measured_ptr = measured_command_buffer.as_ptr() as Id;
-                            let gpu_start: f64 = unsafe { msg_send![measured_ptr, GPUStartTime] };
-                            let gpu_end: f64 = unsafe { msg_send![measured_ptr, GPUEndTime] };
+                            let presented_time_seconds = presented_drawable.presentedTime();
+                            let gpu_start = measured_command_buffer.GPUStartTime();
+                            let gpu_end = measured_command_buffer.GPUEndTime();
                             #[cfg(feature = "frame-trace")]
                             {
                                 let presented_time_ns =
@@ -1626,7 +1687,7 @@ impl MetalRenderer {
                                             trace_presented_event,
                                             presented_time_ns,
                                             callback_observed_ns,
-                                            presented_drawable.drawable_id(),
+                                            presented_drawable.drawableID() as u64,
                                             previous_queue_depth,
                                         );
                                         project_frame_trace_gpu_interval(
@@ -1642,7 +1703,7 @@ impl MetalRenderer {
                             let gpu_duration = (gpu_start > 0. && gpu_end >= gpu_start)
                                 .then(|| Duration::from_secs_f64(gpu_end - gpu_start));
                             #[cfg(not(feature = "frame-trace"))]
-                            let presented_time_seconds = presented_drawable.presented_time();
+                            let presented_time_seconds = presented_drawable.presentedTime();
                             let observed_at = Instant::now();
                             let current_host_time = CACurrentMediaTime();
                             let callback_delay = (current_host_time.is_finite()
@@ -1660,16 +1721,18 @@ impl MetalRenderer {
                                 .max(submitted_at);
                             samples.lock().push(FramePresentationSample {
                                 frame_id,
-                                drawable_id: presented_drawable.drawable_id(),
+                                drawable_id: presented_drawable.drawableID() as u64,
                                 presented_time_seconds,
                                 submitted_at,
                                 presented_at,
                                 observed_at,
                                 gpu_duration,
                             });
-                        });
-                    let presented = presented.copy();
-                    drawable.add_presented_handler(&presented);
+                        },
+                    );
+                    unsafe {
+                        drawable.addPresentedHandler(RcBlock::as_ptr(&presented));
+                    }
                     self.last_submitted_frame.store(frame_id, Ordering::Release);
 
                     #[cfg(feature = "frame-trace")]
@@ -1707,7 +1770,7 @@ impl MetalRenderer {
                         #[cfg(feature = "frame-trace")]
                         if frame_trace_detailed {
                             self.frame_trace_command_metadata.register(
-                                command_buffer.as_ptr() as usize as u64,
+                                Retained::as_ptr(&command_buffer) as usize as u64,
                                 &submitted_event,
                             );
                         }
@@ -1725,16 +1788,16 @@ impl MetalRenderer {
                                 ));
                             }
                         }
-                        command_buffer.wait_until_scheduled();
+                        command_buffer.waitUntilScheduled();
                         drawable.present();
                     } else {
-                        command_buffer.present_drawable(drawable);
+                        command_buffer.presentDrawable(ProtocolObject::from_ref(drawable));
                         #[cfg(feature = "frame-trace")]
                         let (queue_order, submitted_event) = prepare_submission_event();
                         #[cfg(feature = "frame-trace")]
                         if frame_trace_detailed {
                             self.frame_trace_command_metadata.register(
-                                command_buffer.as_ptr() as usize as u64,
+                                Retained::as_ptr(&command_buffer) as usize as u64,
                                 &submitted_event,
                             );
                         }
@@ -1801,18 +1864,19 @@ impl MetalRenderer {
         &mut self,
         scene: &Scene,
         instance_buffer: &mut InstanceBuffer,
-        drawable: &metal::MetalDrawableRef,
+        drawable: &MetalDrawable,
         viewport: Viewport,
-    ) -> Result<(metal::CommandBuffer, Vec<DeferredRender>, u64)> {
-        let alpha = if self.layer.is_opaque() { 1. } else { 0. };
+    ) -> Result<(Retained<MtlCommandBuffer>, Vec<DeferredRender>, u64)> {
+        let alpha = if self.layer.isOpaque() { 1. } else { 0. };
         #[cfg(feature = "frame-trace")]
-        let trace_drawable_id = Some(drawable.drawable_id());
+        let trace_drawable_id = Some(drawable.drawableID() as u64);
         #[cfg(not(feature = "frame-trace"))]
         let trace_drawable_id = None;
+        let target_texture = drawable.texture();
         self.encode_frame_to_texture(
             scene,
             instance_buffer,
-            drawable.texture(),
+            &target_texture,
             viewport,
             alpha,
             false,
@@ -1824,14 +1888,16 @@ impl MetalRenderer {
         &mut self,
         scene: &Scene,
         instance_buffer: &mut InstanceBuffer,
-        target_texture: &metal::TextureRef,
+        target_texture: &MtlTexture,
         viewport: Viewport,
         alpha: f64,
         force_sync_tiles: bool,
         #[allow(unused_variables)] trace_drawable_id: Option<u64>,
-    ) -> Result<(metal::CommandBuffer, Vec<DeferredRender>, u64)> {
+    ) -> Result<(Retained<MtlCommandBuffer>, Vec<DeferredRender>, u64)> {
         let command_queue = self.command_queue.clone();
-        let command_buffer = command_queue.new_command_buffer();
+        let command_buffer = command_queue
+            .commandBuffer()
+            .expect("failed to create Metal command buffer");
         #[cfg(feature = "frame-trace")]
         let trace_command_buffer_id = if crate::frame_trace::is_enabled() {
             crate::frame_trace::next_command_buffer_id()
@@ -1907,7 +1973,7 @@ impl MetalRenderer {
                 &update.scene,
                 &texture,
                 tile_viewport,
-                command_buffer,
+                &command_buffer,
                 instance_buffer,
                 &mut instance_offset,
                 0.,
@@ -1975,7 +2041,9 @@ impl MetalRenderer {
                 ),
             };
             if batch.deferred && !force_sync_tiles {
-                let deferred_command_buffer = command_queue.new_command_buffer();
+                let deferred_command_buffer = command_queue
+                    .commandBuffer()
+                    .expect("failed to create deferred Metal command buffer");
                 let mut deferred_instance_buffer =
                     self.instance_buffer_pool.lock().acquire(&self.device);
                 let mut deferred_instance_offset = 0;
@@ -1983,7 +2051,7 @@ impl MetalRenderer {
                     &batch.scene,
                     &batch_texture,
                     batch_viewport,
-                    deferred_command_buffer,
+                    &deferred_command_buffer,
                     &mut deferred_instance_buffer,
                     &mut deferred_instance_offset,
                     0.,
@@ -2000,7 +2068,7 @@ impl MetalRenderer {
                         &batch_texture,
                         batch_size,
                         batch_viewport,
-                        deferred_command_buffer,
+                        &deferred_command_buffer,
                         &mut deferred_instance_buffer,
                         &mut deferred_instance_offset,
                         comparisons,
@@ -2008,12 +2076,9 @@ impl MetalRenderer {
                 }
                 deferred_instance_buffer
                     .metal_buffer
-                    .did_modify_range(NSRange {
-                        location: 0,
-                        length: deferred_instance_offset as u64,
-                    });
+                    .didModifyRange(NSRange::new(0, deferred_instance_offset));
                 deferred_renders.push(DeferredRender {
-                    command_buffer: deferred_command_buffer.to_owned(),
+                    command_buffer: deferred_command_buffer,
                     instance_buffer: deferred_instance_buffer,
                 });
             } else {
@@ -2021,7 +2086,7 @@ impl MetalRenderer {
                     &batch.scene,
                     &batch_texture,
                     batch_viewport,
-                    command_buffer,
+                    &command_buffer,
                     instance_buffer,
                     &mut instance_offset,
                     0.,
@@ -2071,21 +2136,16 @@ impl MetalRenderer {
             scene,
             target_texture,
             viewport,
-            command_buffer,
+            &command_buffer,
             instance_buffer,
             &mut instance_offset,
             alpha,
         )?;
 
-        instance_buffer.metal_buffer.did_modify_range(NSRange {
-            location: 0,
-            length: instance_offset as u64,
-        });
-        Ok((
-            command_buffer.to_owned(),
-            deferred_renders,
-            trace_command_buffer_id,
-        ))
+        instance_buffer
+            .metal_buffer
+            .didModifyRange(NSRange::new(0, instance_offset));
+        Ok((command_buffer, deferred_renders, trace_command_buffer_id))
     }
 
     /// Renders `scene` synchronously into a private offscreen `BGRA8Unorm` Metal texture,
@@ -2202,14 +2262,18 @@ impl MetalRenderer {
 
         let encode_started = Instant::now();
 
-        let descriptor = metal::TextureDescriptor::new();
-        descriptor.set_width(u64::from(width));
-        descriptor.set_height(u64::from(height));
-        descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-        descriptor
-            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        let target_texture = self.device.new_texture(&descriptor);
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(width as usize);
+            descriptor.setHeight(height as usize);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let target_texture = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .expect("failed to create offscreen Metal texture");
 
         let viewport = Viewport {
             size: size(DevicePixels(width as i32), DevicePixels(height as i32)),
@@ -2277,15 +2341,19 @@ impl MetalRenderer {
                 }
             }
 
-            let surface_descriptor = metal::TextureDescriptor::new();
-            surface_descriptor.set_width(u64::from(surface_width));
-            surface_descriptor.set_height(u64::from(surface_height));
-            surface_descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-            surface_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-            surface_descriptor.set_usage(
-                metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead,
-            );
-            let surface_texture = self.device.new_texture(&surface_descriptor);
+            let surface_descriptor = MTLTextureDescriptor::new();
+            unsafe {
+                surface_descriptor.setWidth(surface_width as usize);
+                surface_descriptor.setHeight(surface_height as usize);
+            }
+            surface_descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            surface_descriptor.setStorageMode(MTLStorageMode::Private);
+            surface_descriptor
+                .setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            let surface_texture = self
+                .device
+                .newTextureWithDescriptor(&surface_descriptor)
+                .expect("failed to create offscreen compositor Metal texture");
             let surface_viewport = Viewport {
                 size: size(
                     DevicePixels(surface_width as i32),
@@ -2349,9 +2417,9 @@ impl MetalRenderer {
             // SAFETY: `next_offset <= surface_instance_buffer.size` and `surface_instance_offset`
             // is aligned via `align_offset`.
             unsafe {
-                let destination = (surface_instance_buffer.metal_buffer.contents() as *mut u8)
-                    .add(surface_instance_offset)
-                    as *mut RasterTileBounds;
+                let destination =
+                    (surface_instance_buffer.metal_buffer.contents().as_ptr() as *mut u8)
+                        .add(surface_instance_offset) as *mut RasterTileBounds;
                 ptr::write(
                     destination,
                     RasterTileBounds {
@@ -2379,29 +2447,37 @@ impl MetalRenderer {
                 &target_texture,
                 viewport,
                 |color_attachment| {
-                    color_attachment.set_load_action(metal::MTLLoadAction::Load);
+                    color_attachment.setLoadAction(MTLLoadAction::Load);
                 },
             );
-            composite_encoder.set_render_pipeline_state(&self.raster_tiles_pipeline_state);
-            composite_encoder.set_vertex_buffer(
-                RasterTileInputIndex::Vertices as u64,
-                Some(&self.unit_vertices),
-                0,
-            );
-            composite_encoder.set_vertex_bytes(
-                RasterTileInputIndex::ViewportSize as u64,
-                mem::size_of_val(&viewport) as u64,
-                &viewport as *const Viewport as *const _,
-            );
-            composite_encoder.set_vertex_buffer(
-                RasterTileInputIndex::Tiles as u64,
-                Some(&surface_instance_buffer.metal_buffer),
-                surface_instance_offset as u64,
-            );
-            composite_encoder
-                .set_fragment_texture(RasterTileInputIndex::Texture as u64, Some(&surface_texture));
-            composite_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
-            composite_encoder.end_encoding();
+            composite_encoder.setRenderPipelineState(&self.raster_tiles_pipeline_state);
+            unsafe {
+                composite_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&self.unit_vertices),
+                    0,
+                    RasterTileInputIndex::Vertices as usize,
+                );
+                composite_encoder.setVertexBytes_length_atIndex(
+                    NonNull::from(&viewport).cast(),
+                    mem::size_of_val(&viewport),
+                    RasterTileInputIndex::ViewportSize as usize,
+                );
+                composite_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&surface_instance_buffer.metal_buffer),
+                    surface_instance_offset,
+                    RasterTileInputIndex::Tiles as usize,
+                );
+                composite_encoder.setFragmentTexture_atIndex(
+                    Some(&surface_texture),
+                    RasterTileInputIndex::Texture as usize,
+                );
+                composite_encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::Triangle,
+                    0,
+                    6,
+                );
+            }
+            composite_encoder.endEncoding();
 
             retained_instance_buffers.push(surface_instance_buffer);
         }
@@ -2411,32 +2487,40 @@ impl MetalRenderer {
         let total_buffer_bytes = aligned_bytes_per_row * u64::from(height);
         let readback_buffer = self
             .device
-            .new_buffer(total_buffer_bytes, MTLResourceOptions::StorageModeShared);
+            .newBufferWithLength_options(
+                total_buffer_bytes as usize,
+                MTLResourceOptions::StorageModeShared,
+            )
+            .expect("failed to allocate offscreen readback buffer");
 
-        let blit = command_buffer.new_blit_command_encoder();
-        blit.copy_from_texture_to_buffer(
-            &target_texture,
-            0,
-            0,
-            metal::MTLOrigin { x: 0, y: 0, z: 0 },
-            metal::MTLSize {
-                width: u64::from(width),
-                height: u64::from(height),
-                depth: 1,
-            },
-            &readback_buffer,
-            0,
-            aligned_bytes_per_row,
-            total_buffer_bytes,
-            metal::MTLBlitOption::empty(),
-        );
-        blit.end_encoding();
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .expect("failed to create blit command encoder");
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                &target_texture,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize {
+                    width: width as usize,
+                    height: height as usize,
+                    depth: 1,
+                },
+                &readback_buffer,
+                0,
+                aligned_bytes_per_row as usize,
+                total_buffer_bytes as usize,
+                MTLBlitOption::None,
+            );
+        }
+        blit.endEncoding();
         command_buffer.commit();
         let metal_encode_ns =
             u64::try_from(encode_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
         let gpu_wait_started = Instant::now();
-        command_buffer.wait_until_completed();
+        command_buffer.waitUntilCompleted();
         let gpu_complete_ns =
             u64::try_from(gpu_wait_started.elapsed().as_nanos()).unwrap_or(u64::MAX);
 
@@ -2448,16 +2532,16 @@ impl MetalRenderer {
         }
 
         let status = command_buffer.status();
-        if status != metal::MTLCommandBufferStatus::Completed {
+        if status != MTLCommandBufferStatus::Completed {
             anyhow::bail!("offscreen Metal command buffer did not complete (status={status:?})");
         }
 
         let readback_started = Instant::now();
-        // SAFETY: `command_buffer.wait_until_completed()` finished and `readback_buffer`
+        // SAFETY: `command_buffer.waitUntilCompleted()` finished and `readback_buffer`
         // uses `StorageModeShared` with length `total_buffer_bytes`.
         let raw_bytes = unsafe {
             std::slice::from_raw_parts(
-                readback_buffer.contents() as *const u8,
+                readback_buffer.contents().as_ptr() as *const u8,
                 total_buffer_bytes as usize,
             )
         };
@@ -2490,9 +2574,9 @@ impl MetalRenderer {
     fn encode_scene(
         &mut self,
         scene: &Scene,
-        target: &metal::TextureRef,
+        target: &MtlTexture,
         viewport: Viewport,
-        command_buffer: &metal::CommandBufferRef,
+        command_buffer: &MtlCommandBuffer,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         clear_alpha: f64,
@@ -2517,8 +2601,8 @@ impl MetalRenderer {
                 instance_offset,
                 viewport,
                 command_buffer,
-                path_intermediate.as_ref(),
-                path_intermediate_msaa.as_ref(),
+                path_intermediate.as_deref(),
+                path_intermediate_msaa.as_deref(),
             ) {
                 anyhow::bail!(
                     "scene too large at paths: offset={} capacity={}; {} paths",
@@ -2532,13 +2616,13 @@ impl MetalRenderer {
 
         let mut command_encoder =
             new_command_encoder(command_buffer, target, viewport, |color_attachment| {
-                color_attachment.set_load_action(metal::MTLLoadAction::Clear);
-                color_attachment.set_clear_color(metal::MTLClearColor::new(
-                    0.,
-                    0.,
-                    0.,
-                    clear_alpha,
-                ));
+                color_attachment.setLoadAction(MTLLoadAction::Clear);
+                color_attachment.setClearColor(MTLClearColor {
+                    red: 0.,
+                    green: 0.,
+                    blue: 0.,
+                    alpha: clear_alpha,
+                });
             });
 
         for (batch_index, batch) in scene.batches().enumerate() {
@@ -2558,14 +2642,14 @@ impl MetalRenderer {
                     instance_buffer,
                     instance_offset,
                     viewport,
-                    command_encoder,
+                    &command_encoder,
                 ),
                 PrimitiveBatch::Quads(quads) => self.draw_quads(
                     quads,
                     instance_buffer,
                     instance_offset,
                     viewport,
-                    command_encoder,
+                    &command_encoder,
                 ),
                 PrimitiveBatch::Paths(_) => {
                     // Пакет вне цели рендера ничего не рисует: основной проход не прерывается.
@@ -2574,15 +2658,15 @@ impl MetalRenderer {
                     };
                     let mut did_draw = true;
                     if planned.pass >= rasterized_path_passes {
-                        command_encoder.end_encoding();
+                        command_encoder.endEncoding();
                         did_draw = self.draw_paths_to_intermediate(
                             &path_plan.passes[planned.pass],
                             instance_buffer,
                             instance_offset,
                             viewport,
                             command_buffer,
-                            path_intermediate.as_ref(),
-                            path_intermediate_msaa.as_ref(),
+                            path_intermediate.as_deref(),
+                            path_intermediate_msaa.as_deref(),
                         );
                         rasterized_path_passes = planned.pass + 1;
                         command_encoder = new_command_encoder(
@@ -2590,7 +2674,7 @@ impl MetalRenderer {
                             target,
                             viewport,
                             |color_attachment| {
-                                color_attachment.set_load_action(metal::MTLLoadAction::Load);
+                                color_attachment.setLoadAction(MTLLoadAction::Load);
                             },
                         );
                     }
@@ -2602,8 +2686,8 @@ impl MetalRenderer {
                             instance_buffer,
                             instance_offset,
                             viewport,
-                            command_encoder,
-                            path_intermediate.as_ref(),
+                            &command_encoder,
+                            path_intermediate.as_deref(),
                         )
                 }
                 PrimitiveBatch::Underlines(underlines) => self.draw_underlines(
@@ -2611,7 +2695,7 @@ impl MetalRenderer {
                     instance_buffer,
                     instance_offset,
                     viewport,
-                    command_encoder,
+                    &command_encoder,
                 ),
                 PrimitiveBatch::MonochromeSprites {
                     texture_id,
@@ -2622,7 +2706,7 @@ impl MetalRenderer {
                     instance_buffer,
                     instance_offset,
                     viewport,
-                    command_encoder,
+                    &command_encoder,
                 ),
                 PrimitiveBatch::PolychromeSprites {
                     texture_id,
@@ -2633,25 +2717,25 @@ impl MetalRenderer {
                     instance_buffer,
                     instance_offset,
                     viewport,
-                    command_encoder,
+                    &command_encoder,
                 ),
                 PrimitiveBatch::Surfaces(surfaces) => self.draw_surfaces(
                     surfaces,
                     instance_buffer,
                     instance_offset,
                     viewport,
-                    command_encoder,
+                    &command_encoder,
                 ),
                 PrimitiveBatch::RasterTiles(tiles) => self.draw_raster_tiles(
                     tiles,
                     instance_buffer,
                     instance_offset,
                     viewport,
-                    command_encoder,
+                    &command_encoder,
                 ),
             };
             if !ok {
-                command_encoder.end_encoding();
+                command_encoder.endEncoding();
                 anyhow::bail!(
                     "scene too large at {batch_name}: offset={} capacity={}; {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
                     *instance_offset,
@@ -2667,7 +2751,7 @@ impl MetalRenderer {
             }
         }
 
-        command_encoder.end_encoding();
+        command_encoder.endEncoding();
         Ok(())
     }
 
@@ -2675,10 +2759,10 @@ impl MetalRenderer {
     fn encode_raster_comparison(
         &mut self,
         batch: &crate::RasterTileUpdateBatch,
-        reference_texture: &metal::TextureRef,
+        reference_texture: &MtlTexture,
         texture_size: Size<DevicePixels>,
         viewport: Viewport,
-        command_buffer: &metal::CommandBufferRef,
+        command_buffer: &MtlCommandBuffer,
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         comparisons: Arc<Mutex<RasterComparisonStats>>,
@@ -2689,14 +2773,18 @@ impl MetalRenderer {
             return Ok(());
         }
 
-        let descriptor = metal::TextureDescriptor::new();
-        descriptor.set_width(width as u64);
-        descriptor.set_height(height as u64);
-        descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-        descriptor
-            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        let candidate_texture = self.device.new_texture(&descriptor);
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let candidate_texture = self
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .expect("failed to create candidate comparison texture");
 
         let mut candidate_scene = Scene::default();
         for target in &batch.targets {
@@ -2727,30 +2815,41 @@ impl MetalRenderer {
         let buffer_len = row_bytes.saturating_mul(height);
         let reference_buffer = self
             .device
-            .new_buffer(buffer_len as u64, MTLResourceOptions::StorageModeShared);
+            .newBufferWithLength_options(buffer_len, MTLResourceOptions::StorageModeShared)
+            .expect("failed to create reference comparison buffer");
         let candidate_buffer = self
             .device
-            .new_buffer(buffer_len as u64, MTLResourceOptions::StorageModeShared);
-        let blit = command_buffer.new_blit_command_encoder();
-        let source_size = MTLSize::new(width as u64, height as u64, 1);
+            .newBufferWithLength_options(buffer_len, MTLResourceOptions::StorageModeShared)
+            .expect("failed to create candidate comparison buffer");
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .expect("failed to create blit command encoder");
+        let source_size = MTLSize {
+            width,
+            height,
+            depth: 1,
+        };
+        let origin = MTLOrigin { x: 0, y: 0, z: 0 };
         for (texture, buffer) in [
-            (reference_texture, reference_buffer.as_ref()),
-            (candidate_texture.as_ref(), candidate_buffer.as_ref()),
+            (reference_texture, &*reference_buffer),
+            (&*candidate_texture, &*candidate_buffer),
         ] {
-            blit.copy_from_texture_to_buffer(
-                texture,
-                0,
-                0,
-                MTLOrigin::default(),
-                source_size,
-                buffer,
-                0,
-                row_bytes as u64,
-                buffer_len as u64,
-                MTLBlitOption::None,
-            );
+            unsafe {
+                blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                    texture,
+                    0,
+                    0,
+                    origin,
+                    source_size,
+                    buffer,
+                    0,
+                    row_bytes,
+                    buffer_len,
+                    MTLBlitOption::None,
+                );
+            }
         }
-        blit.end_encoding();
+        blit.endEncoding();
 
         let comparison_regions = batch
             .targets
@@ -2766,12 +2865,18 @@ impl MetalRenderer {
                 height: target.source_bounds.size.height.0.round().max(0.) as usize,
             })
             .collect::<Vec<_>>();
-        let completed = ConcreteBlock::new(move |_| {
+        let completed = RcBlock::new(move |_command_buffer: NonNull<MtlCommandBuffer>| {
             let reference = unsafe {
-                std::slice::from_raw_parts(reference_buffer.contents() as *const u8, buffer_len)
+                std::slice::from_raw_parts(
+                    reference_buffer.contents().as_ptr() as *const u8,
+                    buffer_len,
+                )
             };
             let candidate = unsafe {
-                std::slice::from_raw_parts(candidate_buffer.contents() as *const u8, buffer_len)
+                std::slice::from_raw_parts(
+                    candidate_buffer.contents().as_ptr() as *const u8,
+                    buffer_len,
+                )
             };
             let sample = compare_bgra_images(
                 reference,
@@ -2793,21 +2898,22 @@ impl MetalRenderer {
             accumulated.max_channel_error =
                 accumulated.max_channel_error.max(sample.max_channel_error);
         });
-        let completed = completed.copy();
-        command_buffer.add_completed_handler(&completed);
+        unsafe {
+            command_buffer.addCompletedHandler(RcBlock::as_ptr(&completed));
+        }
         Ok(())
     }
 
     fn path_textures_for_viewport(
         &self,
         size: Size<DevicePixels>,
-    ) -> (Option<metal::Texture>, Option<metal::Texture>) {
+    ) -> (Option<Retained<MtlTexture>>, Option<Retained<MtlTexture>>) {
         if self
             .path_intermediate_texture
             .as_ref()
             .is_some_and(|texture| {
-                texture.width() == size.width.0.max(0) as u64
-                    && texture.height() == size.height.0.max(0) as u64
+                texture.width() == size.width.0.max(0) as usize
+                    && texture.height() == size.height.0.max(0) as usize
             })
         {
             return (
@@ -2821,36 +2927,44 @@ impl MetalRenderer {
     fn allocate_path_intermediate_textures(
         &self,
         size: Size<DevicePixels>,
-    ) -> (Option<metal::Texture>, Option<metal::Texture>) {
+    ) -> (Option<Retained<MtlTexture>>, Option<Retained<MtlTexture>>) {
         if size.width.0 <= 0 || size.height.0 <= 0 {
             return (None, None);
         }
 
-        let resolve_descriptor = metal::TextureDescriptor::new();
-        resolve_descriptor.set_width(size.width.0 as u64);
-        resolve_descriptor.set_height(size.height.0 as u64);
-        resolve_descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-        resolve_descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-        resolve_descriptor
-            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        let intermediate = self.device.new_texture(&resolve_descriptor);
+        let resolve_descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            resolve_descriptor.setWidth(size.width.0 as usize);
+            resolve_descriptor.setHeight(size.height.0 as usize);
+        }
+        resolve_descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        resolve_descriptor.setStorageMode(MTLStorageMode::Private);
+        resolve_descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let intermediate = self
+            .device
+            .newTextureWithDescriptor(&resolve_descriptor)
+            .expect("failed to allocate path intermediate texture");
 
         let msaa = if self.path_sample_count > 1 {
-            let descriptor = metal::TextureDescriptor::new();
-            descriptor.set_width(size.width.0 as u64);
-            descriptor.set_height(size.height.0 as u64);
-            descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-            descriptor.set_texture_type(metal::MTLTextureType::D2Multisample);
-            descriptor.set_sample_count(self.path_sample_count as u64);
-            descriptor.set_usage(metal::MTLTextureUsage::RenderTarget);
-            descriptor.set_storage_mode(
-                if self.device.supports_family(metal::MTLGPUFamily::Apple1) {
-                    metal::MTLStorageMode::Memoryless
-                } else {
-                    metal::MTLStorageMode::Private
-                },
-            );
-            Some(self.device.new_texture(&descriptor))
+            let descriptor = MTLTextureDescriptor::new();
+            unsafe {
+                descriptor.setWidth(size.width.0 as usize);
+                descriptor.setHeight(size.height.0 as usize);
+                descriptor.setSampleCount(self.path_sample_count as usize);
+            }
+            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            descriptor.setTextureType(MTLTextureType::Type2DMultisample);
+            descriptor.setUsage(MTLTextureUsage::RenderTarget);
+            descriptor.setStorageMode(if self.device.supportsFamily(MTLGPUFamily::Apple1) {
+                MTLStorageMode::Memoryless
+            } else {
+                MTLStorageMode::Private
+            });
+            Some(
+                self.device
+                    .newTextureWithDescriptor(&descriptor)
+                    .expect("failed to allocate path intermediate MSAA texture"),
+            )
         } else {
             None
         };
@@ -2861,7 +2975,7 @@ impl MetalRenderer {
         &mut self,
         update: &crate::RasterTileUpdate,
         protected: &HashSet<(u64, u64, u64)>,
-    ) -> Option<metal::Texture> {
+    ) -> Option<Retained<MtlTexture>> {
         self.prepare_raster_texture_fields(
             &update.cache,
             update.config,
@@ -2882,7 +2996,7 @@ impl MetalRenderer {
         texture_size: Size<DevicePixels>,
         gutter: DevicePixels,
         protected: &HashSet<(u64, u64, u64)>,
-    ) -> Option<metal::Texture> {
+    ) -> Option<Retained<MtlTexture>> {
         let cache_id = cache.id();
         let key = tile_key.value();
         let revision = tile_revision.value();
@@ -2931,14 +3045,15 @@ impl MetalRenderer {
             self.remove_raster_texture(candidate, true);
         }
 
-        let descriptor = metal::TextureDescriptor::new();
-        descriptor.set_width(width as u64);
-        descriptor.set_height(height as u64);
-        descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-        descriptor
-            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        let texture = self.device.new_texture(&descriptor);
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let texture = self.device.newTextureWithDescriptor(&descriptor)?;
         let allocation = Arc::new(CachedRasterAllocation {
             texture: texture.clone(),
             bytes,
@@ -3036,14 +3151,15 @@ impl MetalRenderer {
             self.remove_raster_texture(candidate, true);
         }
 
-        let descriptor = metal::TextureDescriptor::new();
-        descriptor.set_width(width as u64);
-        descriptor.set_height(height as u64);
-        descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-        descriptor
-            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        let texture = self.device.new_texture(&descriptor);
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let texture = self.device.newTextureWithDescriptor(&descriptor)?;
         let allocation = Arc::new(CachedRasterAllocation {
             texture: texture.clone(),
             bytes,
@@ -3183,39 +3299,47 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport: Viewport,
-        command_buffer: &metal::CommandBufferRef,
-        intermediate_texture: Option<&metal::Texture>,
-        intermediate_msaa_texture: Option<&metal::Texture>,
+        command_buffer: &MtlCommandBuffer,
+        intermediate_texture: Option<&MtlTexture>,
+        intermediate_msaa_texture: Option<&MtlTexture>,
     ) -> bool {
         let Some(intermediate_texture) = intermediate_texture else {
             return false;
         };
         let region = pass.area;
 
-        let render_pass_descriptor = metal::RenderPassDescriptor::new();
+        let render_pass_descriptor = MTLRenderPassDescriptor::new();
         // Проход очищает, растеризует и сводит MSAA только в своей области: она лежит в левом
         // верхнем углу промежуточной текстуры, а не на своём месте во всём кадре.
-        render_pass_descriptor.set_render_target_width(region.width as u64);
-        render_pass_descriptor.set_render_target_height(region.height as u64);
-        let color_attachment = render_pass_descriptor
-            .color_attachments()
-            .object_at(0)
-            .unwrap();
-        color_attachment.set_load_action(metal::MTLLoadAction::Clear);
-        color_attachment.set_clear_color(metal::MTLClearColor::new(0., 0., 0., 0.));
+        render_pass_descriptor.setRenderTargetWidth(region.width as usize);
+        render_pass_descriptor.setRenderTargetHeight(region.height as usize);
+        let color_attachment = unsafe {
+            render_pass_descriptor
+                .colorAttachments()
+                .objectAtIndexedSubscript(0)
+        };
+        color_attachment.setLoadAction(MTLLoadAction::Clear);
+        color_attachment.setClearColor(MTLClearColor {
+            red: 0.,
+            green: 0.,
+            blue: 0.,
+            alpha: 0.,
+        });
 
         if let Some(msaa_texture) = intermediate_msaa_texture {
-            color_attachment.set_texture(Some(msaa_texture));
-            color_attachment.set_resolve_texture(Some(intermediate_texture));
-            color_attachment.set_store_action(metal::MTLStoreAction::MultisampleResolve);
+            color_attachment.setTexture(Some(msaa_texture));
+            color_attachment.setResolveTexture(Some(intermediate_texture));
+            color_attachment.setStoreAction(MTLStoreAction::MultisampleResolve);
         } else {
-            color_attachment.set_texture(Some(intermediate_texture));
-            color_attachment.set_store_action(metal::MTLStoreAction::Store);
+            color_attachment.setTexture(Some(intermediate_texture));
+            color_attachment.setStoreAction(MTLStoreAction::Store);
         }
 
-        let command_encoder = command_buffer.new_render_command_encoder(render_pass_descriptor);
-        command_encoder.set_render_pipeline_state(&self.paths_rasterization_pipeline_state);
-        command_encoder.set_viewport(metal::MTLViewport {
+        let command_encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
+            .expect("failed to create path rasterization command encoder");
+        command_encoder.setRenderPipelineState(&self.paths_rasterization_pipeline_state);
+        command_encoder.setViewport(MTLViewport {
             originX: 0.0,
             originY: 0.0,
             width: region.width as f64,
@@ -3248,57 +3372,56 @@ impl MetalRenderer {
             let vertices_bytes_len = mem::size_of_val(vertices.as_slice());
             let next_offset = *instance_offset + vertices_bytes_len;
             if next_offset > instance_buffer.size {
-                command_encoder.end_encoding();
+                command_encoder.endEncoding();
                 return false;
             }
             let style = PathRasterizationStyle {
                 color: path.color,
                 bounds: path.bounds.intersect(&path.content_mask.bounds),
             };
-            command_encoder.set_vertex_buffer(
-                PathRasterizationInputIndex::Vertices as u64,
-                Some(&instance_buffer.metal_buffer),
-                *instance_offset as u64,
-            );
-            command_encoder.set_vertex_bytes(
-                PathRasterizationInputIndex::ViewportSize as u64,
-                mem::size_of_val(&region_viewport) as u64,
-                &region_viewport as *const Viewport as *const _,
-            );
-            command_encoder.set_vertex_bytes(
-                PathRasterizationInputIndex::Style as u64,
-                mem::size_of_val(&style) as u64,
-                &style as *const PathRasterizationStyle as *const _,
-            );
-            command_encoder.set_fragment_bytes(
-                PathRasterizationInputIndex::Style as u64,
-                mem::size_of_val(&style) as u64,
-                &style as *const PathRasterizationStyle as *const _,
-            );
-            command_encoder.set_fragment_bytes(
-                PathRasterizationInputIndex::IntermediateOrigin as u64,
-                mem::size_of_val(&intermediate_origin) as u64,
-                &intermediate_origin as *const [f32; 2] as *const _,
-            );
-            let buffer_contents = unsafe {
-                (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset)
-            };
             unsafe {
+                command_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&instance_buffer.metal_buffer),
+                    *instance_offset,
+                    PathRasterizationInputIndex::Vertices as usize,
+                );
+                command_encoder.setVertexBytes_length_atIndex(
+                    NonNull::from(&region_viewport).cast(),
+                    mem::size_of_val(&region_viewport),
+                    PathRasterizationInputIndex::ViewportSize as usize,
+                );
+                command_encoder.setVertexBytes_length_atIndex(
+                    NonNull::from(&style).cast(),
+                    mem::size_of_val(&style),
+                    PathRasterizationInputIndex::Style as usize,
+                );
+                command_encoder.setFragmentBytes_length_atIndex(
+                    NonNull::from(&style).cast(),
+                    mem::size_of_val(&style),
+                    PathRasterizationInputIndex::Style as usize,
+                );
+                command_encoder.setFragmentBytes_length_atIndex(
+                    NonNull::from(&intermediate_origin).cast(),
+                    mem::size_of_val(&intermediate_origin),
+                    PathRasterizationInputIndex::IntermediateOrigin as usize,
+                );
+                let buffer_contents = (instance_buffer.metal_buffer.contents().as_ptr() as *mut u8)
+                    .add(*instance_offset);
                 ptr::copy_nonoverlapping(
                     vertices.as_ptr() as *const u8,
                     buffer_contents,
                     vertices_bytes_len,
                 );
+                command_encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::Triangle,
+                    0,
+                    vertices.len(),
+                );
             }
-            command_encoder.draw_primitives(
-                metal::MTLPrimitiveType::Triangle,
-                0,
-                vertices.len() as u64,
-            );
             *instance_offset = next_offset;
         }
 
-        command_encoder.end_encoding();
+        command_encoder.endEncoding();
         true
     }
 
@@ -3308,39 +3431,41 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport: Viewport,
-        command_encoder: &metal::RenderCommandEncoderRef,
+        command_encoder: &MtlRenderCommandEncoder,
     ) -> bool {
         if shadows.is_empty() {
             return true;
         }
         align_offset(instance_offset);
 
-        command_encoder.set_render_pipeline_state(&self.shadows_pipeline_state);
-        command_encoder.set_vertex_buffer(
-            ShadowInputIndex::Vertices as u64,
-            Some(&self.unit_vertices),
-            0,
-        );
-        command_encoder.set_vertex_buffer(
-            ShadowInputIndex::Shadows as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-        command_encoder.set_fragment_buffer(
-            ShadowInputIndex::Shadows as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-
-        command_encoder.set_vertex_bytes(
-            ShadowInputIndex::ViewportSize as u64,
-            mem::size_of_val(&viewport) as u64,
-            &viewport as *const Viewport as *const _,
-        );
+        command_encoder.setRenderPipelineState(&self.shadows_pipeline_state);
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&self.unit_vertices),
+                0,
+                ShadowInputIndex::Vertices as usize,
+            );
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                ShadowInputIndex::Shadows as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                ShadowInputIndex::Shadows as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&viewport).cast(),
+                mem::size_of_val(&viewport),
+                ShadowInputIndex::ViewportSize as usize,
+            );
+        }
 
         let shadow_bytes_len = mem::size_of_val(shadows);
-        let buffer_contents =
-            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) };
+        let buffer_contents = unsafe {
+            (instance_buffer.metal_buffer.contents().as_ptr() as *mut u8).add(*instance_offset)
+        };
 
         let next_offset = *instance_offset + shadow_bytes_len;
         if next_offset > instance_buffer.size {
@@ -3353,14 +3478,13 @@ impl MetalRenderer {
                 buffer_contents,
                 shadow_bytes_len,
             );
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::Triangle,
+                0,
+                6,
+                shadows.len(),
+            );
         }
-
-        command_encoder.draw_primitives_instanced(
-            metal::MTLPrimitiveType::Triangle,
-            0,
-            6,
-            shadows.len() as u64,
-        );
         *instance_offset = next_offset;
         true
     }
@@ -3371,39 +3495,41 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport: Viewport,
-        command_encoder: &metal::RenderCommandEncoderRef,
+        command_encoder: &MtlRenderCommandEncoder,
     ) -> bool {
         if quads.is_empty() {
             return true;
         }
         align_offset(instance_offset);
 
-        command_encoder.set_render_pipeline_state(&self.quads_pipeline_state);
-        command_encoder.set_vertex_buffer(
-            QuadInputIndex::Vertices as u64,
-            Some(&self.unit_vertices),
-            0,
-        );
-        command_encoder.set_vertex_buffer(
-            QuadInputIndex::Quads as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-        command_encoder.set_fragment_buffer(
-            QuadInputIndex::Quads as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-
-        command_encoder.set_vertex_bytes(
-            QuadInputIndex::ViewportSize as u64,
-            mem::size_of_val(&viewport) as u64,
-            &viewport as *const Viewport as *const _,
-        );
+        command_encoder.setRenderPipelineState(&self.quads_pipeline_state);
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&self.unit_vertices),
+                0,
+                QuadInputIndex::Vertices as usize,
+            );
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                QuadInputIndex::Quads as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                QuadInputIndex::Quads as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&viewport).cast(),
+                mem::size_of_val(&viewport),
+                QuadInputIndex::ViewportSize as usize,
+            );
+        }
 
         let quad_bytes_len = mem::size_of_val(quads);
-        let buffer_contents =
-            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) };
+        let buffer_contents = unsafe {
+            (instance_buffer.metal_buffer.contents().as_ptr() as *mut u8).add(*instance_offset)
+        };
 
         let next_offset = *instance_offset + quad_bytes_len;
         if next_offset > instance_buffer.size {
@@ -3412,14 +3538,13 @@ impl MetalRenderer {
 
         unsafe {
             ptr::copy_nonoverlapping(quads.as_ptr() as *const u8, buffer_contents, quad_bytes_len);
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::Triangle,
+                0,
+                6,
+                quads.len(),
+            );
         }
-
-        command_encoder.draw_primitives_instanced(
-            metal::MTLPrimitiveType::Triangle,
-            0,
-            6,
-            quads.len() as u64,
-        );
         *instance_offset = next_offset;
         true
     }
@@ -3433,36 +3558,36 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport: Viewport,
-        command_encoder: &metal::RenderCommandEncoderRef,
-        intermediate_texture: Option<&metal::Texture>,
+        command_encoder: &MtlRenderCommandEncoder,
+        intermediate_texture: Option<&MtlTexture>,
     ) -> bool {
         let Some(intermediate_texture) = intermediate_texture else {
             return false;
         };
 
-        command_encoder.set_render_pipeline_state(&self.path_sprites_pipeline_state);
-        command_encoder.set_vertex_buffer(
-            SpriteInputIndex::Vertices as u64,
-            Some(&self.unit_vertices),
-            0,
-        );
-        command_encoder.set_vertex_bytes(
-            SpriteInputIndex::ViewportSize as u64,
-            mem::size_of_val(&viewport) as u64,
-            &viewport as *const Viewport as *const _,
-        );
-
+        command_encoder.setRenderPipelineState(&self.path_sprites_pipeline_state);
         let intermediate_origin = area.origin();
-        command_encoder.set_vertex_bytes(
-            SpriteInputIndex::IntermediateOrigin as u64,
-            mem::size_of_val(&intermediate_origin) as u64,
-            &intermediate_origin as *const [f32; 2] as *const _,
-        );
-
-        command_encoder.set_fragment_texture(
-            SpriteInputIndex::AtlasTexture as u64,
-            Some(intermediate_texture),
-        );
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&self.unit_vertices),
+                0,
+                SpriteInputIndex::Vertices as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&viewport).cast(),
+                mem::size_of_val(&viewport),
+                SpriteInputIndex::ViewportSize as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&intermediate_origin).cast(),
+                mem::size_of_val(&intermediate_origin),
+                SpriteInputIndex::IntermediateOrigin as usize,
+            );
+            command_encoder.setFragmentTexture_atIndex(
+                Some(intermediate_texture),
+                SpriteInputIndex::AtlasTexture as usize,
+            );
+        }
 
         align_offset(instance_offset);
         let sprite_bytes_len = mem::size_of_val(sprites);
@@ -3471,29 +3596,27 @@ impl MetalRenderer {
             return false;
         }
 
-        command_encoder.set_vertex_buffer(
-            SpriteInputIndex::Sprites as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-
-        let buffer_contents =
-            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) };
         unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                SpriteInputIndex::Sprites as usize,
+            );
+            let buffer_contents =
+                (instance_buffer.metal_buffer.contents().as_ptr() as *mut u8).add(*instance_offset);
             ptr::copy_nonoverlapping(
                 sprites.as_ptr() as *const u8,
                 buffer_contents,
                 sprite_bytes_len,
             );
-        }
-
-        if !sprites.is_empty() {
-            command_encoder.draw_primitives_instanced(
-                metal::MTLPrimitiveType::Triangle,
-                0,
-                6,
-                sprites.len() as u64,
-            );
+            if !sprites.is_empty() {
+                command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                    MTLPrimitiveType::Triangle,
+                    0,
+                    6,
+                    sprites.len(),
+                );
+            }
         }
         *instance_offset = next_offset;
 
@@ -3506,39 +3629,41 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport: Viewport,
-        command_encoder: &metal::RenderCommandEncoderRef,
+        command_encoder: &MtlRenderCommandEncoder,
     ) -> bool {
         if underlines.is_empty() {
             return true;
         }
         align_offset(instance_offset);
 
-        command_encoder.set_render_pipeline_state(&self.underlines_pipeline_state);
-        command_encoder.set_vertex_buffer(
-            UnderlineInputIndex::Vertices as u64,
-            Some(&self.unit_vertices),
-            0,
-        );
-        command_encoder.set_vertex_buffer(
-            UnderlineInputIndex::Underlines as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-        command_encoder.set_fragment_buffer(
-            UnderlineInputIndex::Underlines as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-
-        command_encoder.set_vertex_bytes(
-            UnderlineInputIndex::ViewportSize as u64,
-            mem::size_of_val(&viewport) as u64,
-            &viewport as *const Viewport as *const _,
-        );
+        command_encoder.setRenderPipelineState(&self.underlines_pipeline_state);
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&self.unit_vertices),
+                0,
+                UnderlineInputIndex::Vertices as usize,
+            );
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                UnderlineInputIndex::Underlines as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                UnderlineInputIndex::Underlines as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&viewport).cast(),
+                mem::size_of_val(&viewport),
+                UnderlineInputIndex::ViewportSize as usize,
+            );
+        }
 
         let underline_bytes_len = mem::size_of_val(underlines);
-        let buffer_contents =
-            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) };
+        let buffer_contents = unsafe {
+            (instance_buffer.metal_buffer.contents().as_ptr() as *mut u8).add(*instance_offset)
+        };
 
         let next_offset = *instance_offset + underline_bytes_len;
         if next_offset > instance_buffer.size {
@@ -3551,14 +3676,13 @@ impl MetalRenderer {
                 buffer_contents,
                 underline_bytes_len,
             );
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::Triangle,
+                0,
+                6,
+                underlines.len(),
+            );
         }
-
-        command_encoder.draw_primitives_instanced(
-            metal::MTLPrimitiveType::Triangle,
-            0,
-            6,
-            underlines.len() as u64,
-        );
         *instance_offset = next_offset;
         true
     }
@@ -3570,7 +3694,7 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport: Viewport,
-        command_encoder: &metal::RenderCommandEncoderRef,
+        command_encoder: &MtlRenderCommandEncoder,
     ) -> bool {
         if sprites.is_empty() {
             return true;
@@ -3578,8 +3702,9 @@ impl MetalRenderer {
         align_offset(instance_offset);
 
         let sprite_bytes_len = mem::size_of_val(sprites);
-        let buffer_contents =
-            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) };
+        let buffer_contents = unsafe {
+            (instance_buffer.metal_buffer.contents().as_ptr() as *mut u8).add(*instance_offset)
+        };
 
         let next_offset = *instance_offset + sprite_bytes_len;
         if next_offset > instance_buffer.size {
@@ -3591,48 +3716,49 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.set_render_pipeline_state(&self.monochrome_sprites_pipeline_state);
-        command_encoder.set_vertex_buffer(
-            SpriteInputIndex::Vertices as u64,
-            Some(&self.unit_vertices),
-            0,
-        );
-        command_encoder.set_vertex_buffer(
-            SpriteInputIndex::Sprites as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-        command_encoder.set_vertex_bytes(
-            SpriteInputIndex::ViewportSize as u64,
-            mem::size_of_val(&viewport) as u64,
-            &viewport as *const Viewport as *const _,
-        );
-        command_encoder.set_vertex_bytes(
-            SpriteInputIndex::AtlasTextureSize as u64,
-            mem::size_of_val(&texture_size) as u64,
-            &texture_size as *const Size<DevicePixels> as *const _,
-        );
-        command_encoder.set_fragment_buffer(
-            SpriteInputIndex::Sprites as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-        command_encoder.set_fragment_texture(SpriteInputIndex::AtlasTexture as u64, Some(&texture));
-
+        command_encoder.setRenderPipelineState(&self.monochrome_sprites_pipeline_state);
         unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&self.unit_vertices),
+                0,
+                SpriteInputIndex::Vertices as usize,
+            );
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&viewport).cast(),
+                mem::size_of_val(&viewport),
+                SpriteInputIndex::ViewportSize as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&texture_size).cast(),
+                mem::size_of_val(&texture_size),
+                SpriteInputIndex::AtlasTextureSize as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder.setFragmentTexture_atIndex(
+                Some(&texture),
+                SpriteInputIndex::AtlasTexture as usize,
+            );
             ptr::copy_nonoverlapping(
                 sprites.as_ptr() as *const u8,
                 buffer_contents,
                 sprite_bytes_len,
             );
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::Triangle,
+                0,
+                6,
+                sprites.len(),
+            );
         }
-
-        command_encoder.draw_primitives_instanced(
-            metal::MTLPrimitiveType::Triangle,
-            0,
-            6,
-            sprites.len() as u64,
-        );
         *instance_offset = next_offset;
         true
     }
@@ -3644,7 +3770,7 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport: Viewport,
-        command_encoder: &metal::RenderCommandEncoderRef,
+        command_encoder: &MtlRenderCommandEncoder,
     ) -> bool {
         if sprites.is_empty() {
             return true;
@@ -3656,37 +3782,43 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.set_render_pipeline_state(&self.polychrome_sprites_pipeline_state);
-        command_encoder.set_vertex_buffer(
-            SpriteInputIndex::Vertices as u64,
-            Some(&self.unit_vertices),
-            0,
-        );
-        command_encoder.set_vertex_buffer(
-            SpriteInputIndex::Sprites as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-        command_encoder.set_vertex_bytes(
-            SpriteInputIndex::ViewportSize as u64,
-            mem::size_of_val(&viewport) as u64,
-            &viewport as *const Viewport as *const _,
-        );
-        command_encoder.set_vertex_bytes(
-            SpriteInputIndex::AtlasTextureSize as u64,
-            mem::size_of_val(&texture_size) as u64,
-            &texture_size as *const Size<DevicePixels> as *const _,
-        );
-        command_encoder.set_fragment_buffer(
-            SpriteInputIndex::Sprites as u64,
-            Some(&instance_buffer.metal_buffer),
-            *instance_offset as u64,
-        );
-        command_encoder.set_fragment_texture(SpriteInputIndex::AtlasTexture as u64, Some(&texture));
+        command_encoder.setRenderPipelineState(&self.polychrome_sprites_pipeline_state);
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&self.unit_vertices),
+                0,
+                SpriteInputIndex::Vertices as usize,
+            );
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&viewport).cast(),
+                mem::size_of_val(&viewport),
+                SpriteInputIndex::ViewportSize as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&texture_size).cast(),
+                mem::size_of_val(&texture_size),
+                SpriteInputIndex::AtlasTextureSize as usize,
+            );
+            command_encoder.setFragmentBuffer_offset_atIndex(
+                Some(&instance_buffer.metal_buffer),
+                *instance_offset,
+                SpriteInputIndex::Sprites as usize,
+            );
+            command_encoder.setFragmentTexture_atIndex(
+                Some(&texture),
+                SpriteInputIndex::AtlasTexture as usize,
+            );
+        }
 
         let sprite_bytes_len = mem::size_of_val(sprites);
-        let buffer_contents =
-            unsafe { (instance_buffer.metal_buffer.contents() as *mut u8).add(*instance_offset) };
+        let buffer_contents = unsafe {
+            (instance_buffer.metal_buffer.contents().as_ptr() as *mut u8).add(*instance_offset)
+        };
 
         let next_offset = *instance_offset + sprite_bytes_len;
         if next_offset > instance_buffer.size {
@@ -3699,14 +3831,13 @@ impl MetalRenderer {
                 buffer_contents,
                 sprite_bytes_len,
             );
+            command_encoder.drawPrimitives_vertexStart_vertexCount_instanceCount(
+                MTLPrimitiveType::Triangle,
+                0,
+                6,
+                sprites.len(),
+            );
         }
-
-        command_encoder.draw_primitives_instanced(
-            metal::MTLPrimitiveType::Triangle,
-            0,
-            6,
-            sprites.len() as u64,
-        );
         *instance_offset = next_offset;
         true
     }
@@ -3717,53 +3848,65 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport: Viewport,
-        command_encoder: &metal::RenderCommandEncoderRef,
+        command_encoder: &MtlRenderCommandEncoder,
     ) -> bool {
-        command_encoder.set_render_pipeline_state(&self.surfaces_pipeline_state);
-        command_encoder.set_vertex_buffer(
-            SurfaceInputIndex::Vertices as u64,
-            Some(&self.unit_vertices),
-            0,
-        );
-        command_encoder.set_vertex_bytes(
-            SurfaceInputIndex::ViewportSize as u64,
-            mem::size_of_val(&viewport) as u64,
-            &viewport as *const Viewport as *const _,
-        );
+        command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&self.unit_vertices),
+                0,
+                SurfaceInputIndex::Vertices as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&viewport).cast(),
+                mem::size_of_val(&viewport),
+                SurfaceInputIndex::ViewportSize as usize,
+            );
+        }
 
         for surface in surfaces {
             let texture_size = size(
-                DevicePixels::from(surface.image_buffer.get_width() as i32),
-                DevicePixels::from(surface.image_buffer.get_height() as i32),
+                DevicePixels::from(CVPixelBufferGetWidth(&surface.image_buffer) as i32),
+                DevicePixels::from(CVPixelBufferGetHeight(&surface.image_buffer) as i32),
             );
 
             assert_eq!(
-                surface.image_buffer.get_pixel_format(),
+                CVPixelBufferGetPixelFormatType(&surface.image_buffer),
                 kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
             );
 
-            let y_texture = self
-                .core_video_texture_cache
-                .create_texture_from_image(
-                    surface.image_buffer.as_concrete_TypeRef(),
+            let y_cv_texture = unsafe {
+                let mut raw: *mut CVMetalTexture = ptr::null_mut();
+                let status = CVMetalTextureCache::create_texture_from_image(
+                    None,
+                    &self.core_video_texture_cache,
+                    &surface.image_buffer,
                     None,
                     MTLPixelFormat::R8Unorm,
-                    surface.image_buffer.get_width_of_plane(0),
-                    surface.image_buffer.get_height_of_plane(0),
+                    CVPixelBufferGetWidthOfPlane(&surface.image_buffer, 0),
+                    CVPixelBufferGetHeightOfPlane(&surface.image_buffer, 0),
                     0,
-                )
-                .unwrap();
-            let cb_cr_texture = self
-                .core_video_texture_cache
-                .create_texture_from_image(
-                    surface.image_buffer.as_concrete_TypeRef(),
+                    NonNull::from(&mut raw),
+                );
+                assert_eq!(status, kCVReturnSuccess);
+                CFRetained::from_raw(NonNull::new(raw).unwrap())
+            };
+            let cb_cr_cv_texture = unsafe {
+                let mut raw: *mut CVMetalTexture = ptr::null_mut();
+                let status = CVMetalTextureCache::create_texture_from_image(
+                    None,
+                    &self.core_video_texture_cache,
+                    &surface.image_buffer,
                     None,
                     MTLPixelFormat::RG8Unorm,
-                    surface.image_buffer.get_width_of_plane(1),
-                    surface.image_buffer.get_height_of_plane(1),
+                    CVPixelBufferGetWidthOfPlane(&surface.image_buffer, 1),
+                    CVPixelBufferGetHeightOfPlane(&surface.image_buffer, 1),
                     1,
-                )
-                .unwrap();
+                    NonNull::from(&mut raw),
+                );
+                assert_eq!(status, kCVReturnSuccess);
+                CFRetained::from_raw(NonNull::new(raw).unwrap())
+            };
 
             align_offset(instance_offset);
             let next_offset = *instance_offset + mem::size_of::<Surface>();
@@ -3771,28 +3914,29 @@ impl MetalRenderer {
                 return false;
             }
 
-            command_encoder.set_vertex_buffer(
-                SurfaceInputIndex::Surfaces as u64,
-                Some(&instance_buffer.metal_buffer),
-                *instance_offset as u64,
-            );
-            command_encoder.set_vertex_bytes(
-                SurfaceInputIndex::TextureSize as u64,
-                mem::size_of_val(&texture_size) as u64,
-                &texture_size as *const Size<DevicePixels> as *const _,
-            );
-            // let y_texture = y_texture.get_texture().unwrap().
-            command_encoder.set_fragment_texture(SurfaceInputIndex::YTexture as u64, unsafe {
-                let texture = CVMetalTextureGetTexture(y_texture.as_concrete_TypeRef());
-                Some(metal::TextureRef::from_ptr(texture as *mut _))
-            });
-            command_encoder.set_fragment_texture(SurfaceInputIndex::CbCrTexture as u64, unsafe {
-                let texture = CVMetalTextureGetTexture(cb_cr_texture.as_concrete_TypeRef());
-                Some(metal::TextureRef::from_ptr(texture as *mut _))
-            });
-
+            let y_metal_texture = CVMetalTextureGetTexture(&y_cv_texture);
+            let cb_cr_metal_texture = CVMetalTextureGetTexture(&cb_cr_cv_texture);
             unsafe {
-                let buffer_contents = (instance_buffer.metal_buffer.contents() as *mut u8)
+                command_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&instance_buffer.metal_buffer),
+                    *instance_offset,
+                    SurfaceInputIndex::Surfaces as usize,
+                );
+                command_encoder.setVertexBytes_length_atIndex(
+                    NonNull::from(&texture_size).cast(),
+                    mem::size_of_val(&texture_size),
+                    SurfaceInputIndex::TextureSize as usize,
+                );
+                command_encoder.setFragmentTexture_atIndex(
+                    y_metal_texture.as_deref(),
+                    SurfaceInputIndex::YTexture as usize,
+                );
+                command_encoder.setFragmentTexture_atIndex(
+                    cb_cr_metal_texture.as_deref(),
+                    SurfaceInputIndex::CbCrTexture as usize,
+                );
+
+                let buffer_contents = (instance_buffer.metal_buffer.contents().as_ptr() as *mut u8)
                     .add(*instance_offset)
                     as *mut SurfaceBounds;
                 ptr::write(
@@ -3802,9 +3946,13 @@ impl MetalRenderer {
                         content_mask: surface.content_mask.clone(),
                     },
                 );
-            }
 
-            command_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
+                command_encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::Triangle,
+                    0,
+                    6,
+                );
+            }
             *instance_offset = next_offset;
         }
         true
@@ -3816,19 +3964,21 @@ impl MetalRenderer {
         instance_buffer: &mut InstanceBuffer,
         instance_offset: &mut usize,
         viewport: Viewport,
-        command_encoder: &metal::RenderCommandEncoderRef,
+        command_encoder: &MtlRenderCommandEncoder,
     ) -> bool {
-        command_encoder.set_render_pipeline_state(&self.raster_tiles_pipeline_state);
-        command_encoder.set_vertex_buffer(
-            RasterTileInputIndex::Vertices as u64,
-            Some(&self.unit_vertices),
-            0,
-        );
-        command_encoder.set_vertex_bytes(
-            RasterTileInputIndex::ViewportSize as u64,
-            mem::size_of_val(&viewport) as u64,
-            &viewport as *const Viewport as *const _,
-        );
+        command_encoder.setRenderPipelineState(&self.raster_tiles_pipeline_state);
+        unsafe {
+            command_encoder.setVertexBuffer_offset_atIndex(
+                Some(&self.unit_vertices),
+                0,
+                RasterTileInputIndex::Vertices as usize,
+            );
+            command_encoder.setVertexBytes_length_atIndex(
+                NonNull::from(&viewport).cast(),
+                mem::size_of_val(&viewport),
+                RasterTileInputIndex::ViewportSize as usize,
+            );
+        }
 
         for tile in tiles {
             let Some(texture) = self.raster_textures.get(&cached_raster_texture_key(
@@ -3844,7 +3994,7 @@ impl MetalRenderer {
                 return false;
             }
             unsafe {
-                let destination = (instance_buffer.metal_buffer.contents() as *mut u8)
+                let destination = (instance_buffer.metal_buffer.contents().as_ptr() as *mut u8)
                     .add(*instance_offset)
                     as *mut RasterTileBounds;
                 ptr::write(
@@ -3862,40 +4012,47 @@ impl MetalRenderer {
                         _padding: DevicePixels(0),
                     },
                 );
+                command_encoder.setVertexBuffer_offset_atIndex(
+                    Some(&instance_buffer.metal_buffer),
+                    *instance_offset,
+                    RasterTileInputIndex::Tiles as usize,
+                );
+                command_encoder.setFragmentTexture_atIndex(
+                    Some(&texture.allocation.texture),
+                    RasterTileInputIndex::Texture as usize,
+                );
+                command_encoder.drawPrimitives_vertexStart_vertexCount(
+                    MTLPrimitiveType::Triangle,
+                    0,
+                    6,
+                );
             }
-            command_encoder.set_vertex_buffer(
-                RasterTileInputIndex::Tiles as u64,
-                Some(&instance_buffer.metal_buffer),
-                *instance_offset as u64,
-            );
-            command_encoder.set_fragment_texture(
-                RasterTileInputIndex::Texture as u64,
-                Some(&texture.allocation.texture),
-            );
-            command_encoder.draw_primitives(metal::MTLPrimitiveType::Triangle, 0, 6);
             *instance_offset = next_offset;
         }
         true
     }
 }
 
-fn new_command_encoder<'a>(
-    command_buffer: &'a metal::CommandBufferRef,
-    target: &'a metal::TextureRef,
+fn new_command_encoder(
+    command_buffer: &MtlCommandBuffer,
+    target: &MtlTexture,
     viewport: Viewport,
-    configure_color_attachment: impl Fn(&RenderPassColorAttachmentDescriptorRef),
-) -> &'a metal::RenderCommandEncoderRef {
-    let render_pass_descriptor = metal::RenderPassDescriptor::new();
-    let color_attachment = render_pass_descriptor
-        .color_attachments()
-        .object_at(0)
-        .unwrap();
-    color_attachment.set_texture(Some(target));
-    color_attachment.set_store_action(metal::MTLStoreAction::Store);
-    configure_color_attachment(color_attachment);
+    configure_color_attachment: impl Fn(&MTLRenderPassColorAttachmentDescriptor),
+) -> Retained<MtlRenderCommandEncoder> {
+    let render_pass_descriptor = MTLRenderPassDescriptor::new();
+    let color_attachment = unsafe {
+        render_pass_descriptor
+            .colorAttachments()
+            .objectAtIndexedSubscript(0)
+    };
+    color_attachment.setTexture(Some(target));
+    color_attachment.setStoreAction(MTLStoreAction::Store);
+    configure_color_attachment(&color_attachment);
 
-    let command_encoder = command_buffer.new_render_command_encoder(render_pass_descriptor);
-    command_encoder.set_viewport(metal::MTLViewport {
+    let command_encoder = command_buffer
+        .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
+        .expect("failed to create Metal render command encoder");
+    command_encoder.setViewport(MTLViewport {
         originX: 0.0,
         originY: 0.0,
         width: i32::from(viewport.size.width) as f64,
@@ -3907,109 +4064,109 @@ fn new_command_encoder<'a>(
 }
 
 fn build_pipeline_state(
-    device: &metal::DeviceRef,
-    library: &metal::LibraryRef,
+    device: &MtlDevice,
+    library: &MtlLibrary,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
-    pixel_format: metal::MTLPixelFormat,
-) -> metal::RenderPipelineState {
+    pixel_format: MTLPixelFormat,
+) -> Retained<MtlRenderPipelineState> {
     let vertex_fn = library
-        .get_function(vertex_fn_name, None)
+        .newFunctionWithName(&NSString::from_str(vertex_fn_name))
         .expect("error locating vertex function");
     let fragment_fn = library
-        .get_function(fragment_fn_name, None)
+        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
         .expect("error locating fragment function");
 
-    let descriptor = metal::RenderPipelineDescriptor::new();
-    descriptor.set_label(label);
-    descriptor.set_vertex_function(Some(vertex_fn.as_ref()));
-    descriptor.set_fragment_function(Some(fragment_fn.as_ref()));
-    let color_attachment = descriptor.color_attachments().object_at(0).unwrap();
-    color_attachment.set_pixel_format(pixel_format);
-    color_attachment.set_blending_enabled(true);
-    color_attachment.set_rgb_blend_operation(metal::MTLBlendOperation::Add);
-    color_attachment.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
-    color_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::SourceAlpha);
-    color_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
-    color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::One);
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(label)));
+    descriptor.setVertexFunction(Some(&vertex_fn));
+    descriptor.setFragmentFunction(Some(&fragment_fn));
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(pixel_format);
+    color_attachment.setBlendingEnabled(true);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
 
     device
-        .new_render_pipeline_state(&descriptor)
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
         .expect("could not create render pipeline state")
 }
 
 fn build_path_sprite_pipeline_state(
-    device: &metal::DeviceRef,
-    library: &metal::LibraryRef,
+    device: &MtlDevice,
+    library: &MtlLibrary,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
-    pixel_format: metal::MTLPixelFormat,
-) -> metal::RenderPipelineState {
+    pixel_format: MTLPixelFormat,
+) -> Retained<MtlRenderPipelineState> {
     let vertex_fn = library
-        .get_function(vertex_fn_name, None)
+        .newFunctionWithName(&NSString::from_str(vertex_fn_name))
         .expect("error locating vertex function");
     let fragment_fn = library
-        .get_function(fragment_fn_name, None)
+        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
         .expect("error locating fragment function");
 
-    let descriptor = metal::RenderPipelineDescriptor::new();
-    descriptor.set_label(label);
-    descriptor.set_vertex_function(Some(vertex_fn.as_ref()));
-    descriptor.set_fragment_function(Some(fragment_fn.as_ref()));
-    let color_attachment = descriptor.color_attachments().object_at(0).unwrap();
-    color_attachment.set_pixel_format(pixel_format);
-    color_attachment.set_blending_enabled(true);
-    color_attachment.set_rgb_blend_operation(metal::MTLBlendOperation::Add);
-    color_attachment.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
-    color_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::One);
-    color_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
-    color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::One);
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(label)));
+    descriptor.setVertexFunction(Some(&vertex_fn));
+    descriptor.setFragmentFunction(Some(&fragment_fn));
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(pixel_format);
+    color_attachment.setBlendingEnabled(true);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::One);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
 
     device
-        .new_render_pipeline_state(&descriptor)
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
         .expect("could not create render pipeline state")
 }
 
 fn build_path_rasterization_pipeline_state(
-    device: &metal::DeviceRef,
-    library: &metal::LibraryRef,
+    device: &MtlDevice,
+    library: &MtlLibrary,
     label: &str,
     vertex_fn_name: &str,
     fragment_fn_name: &str,
-    pixel_format: metal::MTLPixelFormat,
+    pixel_format: MTLPixelFormat,
     path_sample_count: u32,
-) -> metal::RenderPipelineState {
+) -> Retained<MtlRenderPipelineState> {
     let vertex_fn = library
-        .get_function(vertex_fn_name, None)
+        .newFunctionWithName(&NSString::from_str(vertex_fn_name))
         .expect("error locating vertex function");
     let fragment_fn = library
-        .get_function(fragment_fn_name, None)
+        .newFunctionWithName(&NSString::from_str(fragment_fn_name))
         .expect("error locating fragment function");
 
-    let descriptor = metal::RenderPipelineDescriptor::new();
-    descriptor.set_label(label);
-    descriptor.set_vertex_function(Some(vertex_fn.as_ref()));
-    descriptor.set_fragment_function(Some(fragment_fn.as_ref()));
+    let descriptor = MTLRenderPipelineDescriptor::new();
+    descriptor.setLabel(Some(&NSString::from_str(label)));
+    descriptor.setVertexFunction(Some(&vertex_fn));
+    descriptor.setFragmentFunction(Some(&fragment_fn));
     if path_sample_count > 1 {
-        descriptor.set_raster_sample_count(path_sample_count as _);
-        descriptor.set_alpha_to_coverage_enabled(false);
+        descriptor.setRasterSampleCount(path_sample_count as usize);
+        descriptor.setAlphaToCoverageEnabled(false);
     }
-    let color_attachment = descriptor.color_attachments().object_at(0).unwrap();
-    color_attachment.set_pixel_format(pixel_format);
-    color_attachment.set_blending_enabled(true);
-    color_attachment.set_rgb_blend_operation(metal::MTLBlendOperation::Add);
-    color_attachment.set_alpha_blend_operation(metal::MTLBlendOperation::Add);
-    color_attachment.set_source_rgb_blend_factor(metal::MTLBlendFactor::One);
-    color_attachment.set_source_alpha_blend_factor(metal::MTLBlendFactor::One);
-    color_attachment.set_destination_rgb_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.set_destination_alpha_blend_factor(metal::MTLBlendFactor::OneMinusSourceAlpha);
+    let color_attachment = unsafe { descriptor.colorAttachments().objectAtIndexedSubscript(0) };
+    color_attachment.setPixelFormat(pixel_format);
+    color_attachment.setBlendingEnabled(true);
+    color_attachment.setRgbBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setAlphaBlendOperation(MTLBlendOperation::Add);
+    color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::One);
+    color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
 
     device
-        .new_render_pipeline_state(&descriptor)
+        .newRenderPipelineStateWithDescriptor_error(&descriptor)
         .expect("could not create render pipeline state")
 }
 
@@ -5176,19 +5333,26 @@ mod path_region_tests {
     }
 
     fn render(renderer: &mut MetalRenderer, scene: &Scene) -> Vec<u8> {
-        let descriptor = metal::TextureDescriptor::new();
-        descriptor.set_width(WIDTH as u64);
-        descriptor.set_height(HEIGHT as u64);
-        descriptor.set_pixel_format(MTLPixelFormat::BGRA8Unorm);
-        descriptor.set_storage_mode(metal::MTLStorageMode::Private);
-        descriptor
-            .set_usage(metal::MTLTextureUsage::RenderTarget | metal::MTLTextureUsage::ShaderRead);
-        let texture = renderer.device.new_texture(&descriptor);
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(WIDTH as usize);
+            descriptor.setHeight(HEIGHT as usize);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let texture = renderer
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .expect("failed to allocate test texture");
         let mut instance_buffer = renderer
             .instance_buffer_pool
             .lock()
             .acquire(&renderer.device);
-        let command_buffer = renderer.command_queue.new_command_buffer().to_owned();
+        let command_buffer = renderer
+            .command_queue
+            .commandBuffer()
+            .expect("failed to create test command buffer");
         let mut offset = 0;
         renderer
             .encode_scene(
@@ -5201,36 +5365,41 @@ mod path_region_tests {
                 1.,
             )
             .expect("scene fits the instance buffer");
-        let bytes_per_row = WIDTH as u64 * 4;
-        let length = bytes_per_row * HEIGHT as u64;
+        let bytes_per_row = WIDTH as usize * 4;
+        let length = bytes_per_row * HEIGHT as usize;
         let readback = renderer
             .device
-            .new_buffer(length, metal::MTLResourceOptions::StorageModeShared);
-        let blit = command_buffer.new_blit_command_encoder();
-        blit.copy_from_texture_to_buffer(
-            &texture,
-            0,
-            0,
-            metal::MTLOrigin { x: 0, y: 0, z: 0 },
-            metal::MTLSize {
-                width: WIDTH as u64,
-                height: HEIGHT as u64,
-                depth: 1,
-            },
-            &readback,
-            0,
-            bytes_per_row,
-            length,
-            metal::MTLBlitOption::empty(),
-        );
-        blit.end_encoding();
+            .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+            .expect("failed to allocate test readback buffer");
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .expect("failed to create test blit command encoder");
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                &texture,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize {
+                    width: WIDTH as usize,
+                    height: HEIGHT as usize,
+                    depth: 1,
+                },
+                &readback,
+                0,
+                bytes_per_row,
+                length,
+                MTLBlitOption::None,
+            );
+        }
+        blit.endEncoding();
         command_buffer.commit();
-        command_buffer.wait_until_completed();
+        command_buffer.waitUntilCompleted();
         renderer
             .instance_buffer_pool
             .lock()
             .release(instance_buffer);
-        unsafe { std::slice::from_raw_parts(readback.contents() as *const u8, length as usize) }
+        unsafe { std::slice::from_raw_parts(readback.contents().as_ptr() as *const u8, length) }
             .to_vec()
     }
 
@@ -5420,7 +5589,7 @@ mod path_region_tests {
 
     #[test]
     fn path_passes_render_like_full_frame_pass_per_batch() {
-        if metal::Device::system_default().is_none() {
+        if MTLCreateSystemDefaultDevice().is_none() {
             return;
         }
         let pool = Arc::new(Mutex::new(InstanceBufferPool {
@@ -5468,7 +5637,7 @@ mod path_region_tests {
     #[cfg(feature = "testing-hooks")]
     #[test]
     fn render_offscreen_reads_exact_rgba_transitions_and_rejects_compositor_surfaces() {
-        if metal::Device::system_default().is_none() {
+        if MTLCreateSystemDefaultDevice().is_none() {
             return;
         }
         let pool = Arc::new(Mutex::new(InstanceBufferPool {

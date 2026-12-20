@@ -16,9 +16,10 @@ mod metal_atlas;
 #[cfg(not(feature = "macos-blade"))]
 pub mod metal_renderer;
 
-use core_video::image_buffer::CVImageBuffer;
 #[cfg(not(feature = "macos-blade"))]
 use metal_renderer as renderer;
+use objc2_core_foundation::CFRetained;
+use objc2_core_video::CVImageBuffer;
 
 #[cfg(feature = "macos-blade")]
 use crate::platform::blade as renderer;
@@ -60,7 +61,7 @@ pub(crate) use window::*;
 pub(crate) use text_system::*;
 
 /// A frame of video captured from a screen.
-pub(crate) type PlatformScreenCaptureFrame = CVImageBuffer;
+pub(crate) type PlatformScreenCaptureFrame = CFRetained<CVImageBuffer>;
 
 pub(super) type Id = *mut AnyObject;
 pub(super) const NIL: Id = ptr::null_mut();

@@ -7,19 +7,18 @@ use crate::{
 use anyhow::{Result, anyhow};
 use block2::RcBlock;
 use collections::HashMap;
-use core_foundation::base::TCFType;
 use core_graphics::display::{
     CGDirectDisplayID, CGDisplayCopyDisplayMode, CGDisplayModeGetPixelHeight,
     CGDisplayModeGetPixelWidth, CGDisplayModeRelease,
 };
 use ctor::ctor;
 use futures::channel::oneshot;
-use media::core_media::{CMSampleBuffer, CMSampleBufferRef};
 use objc2::{
     class, msg_send,
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
+use objc2_core_media::CMSampleBuffer;
 use objc2_foundation::{NSInteger, NSString, NSUInteger};
 use std::{
     cell::RefCell,
@@ -338,8 +337,9 @@ extern "C" fn stream_did_output_sample_buffer_of_type(
     }
 
     unsafe {
-        let sample_buffer = sample_buffer as CMSampleBufferRef;
-        let sample_buffer = CMSampleBuffer::wrap_under_get_rule(sample_buffer);
+        let Some(sample_buffer) = (sample_buffer as *const CMSampleBuffer).as_ref() else {
+            return;
+        };
         if let Some(buffer) = sample_buffer.image_buffer() {
             let callback: Box<Box<dyn Fn(ScreenCaptureFrame)>> =
                 Box::from_raw(*get_ivar::<*mut c_void>(this, FRAME_CALLBACK_IVAR) as *mut _);

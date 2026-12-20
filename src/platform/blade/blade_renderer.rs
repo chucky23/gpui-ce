@@ -11,7 +11,9 @@ use blade_graphics as gpu;
 use blade_util::{BufferBelt, BufferBeltDescriptor};
 use bytemuck::{Pod, Zeroable};
 #[cfg(target_os = "macos")]
-use media::core_video::CVMetalTextureCache;
+use objc2_core_foundation::CFRetained;
+#[cfg(target_os = "macos")]
+use objc2_core_video::CVMetalTextureCache;
 use std::sync::Arc;
 
 const MAX_FRAME_TIME_MS: u32 = 10000;
@@ -336,7 +338,7 @@ pub struct BladeRenderer {
     atlas: Arc<BladeAtlas>,
     atlas_sampler: gpu::Sampler,
     #[cfg(target_os = "macos")]
-    core_video_texture_cache: CVMetalTextureCache,
+    core_video_texture_cache: CFRetained<CVMetalTextureCache>,
     path_intermediate_texture: gpu::Texture,
     path_intermediate_texture_view: gpu::TextureView,
     path_intermediate_msaa_texture: Option<gpu::Texture>,
@@ -404,11 +406,25 @@ impl BladeRenderer {
             .unzip();
 
         #[cfg(target_os = "macos")]
-        let core_video_texture_cache = unsafe {
-            CVMetalTextureCache::new(
-                objc2::rc::Retained::as_ptr(&context.gpu.metal_device()) as *mut _
-            )
-            .unwrap()
+        let core_video_texture_cache = {
+            let mut cache: *mut CVMetalTextureCache = std::ptr::null_mut();
+            let metal_device = context.gpu.metal_device();
+            let status = unsafe {
+                CVMetalTextureCache::create(
+                    None,
+                    None,
+                    &metal_device,
+                    None,
+                    std::ptr::NonNull::from(&mut cache),
+                )
+            };
+            assert_eq!(status, objc2_core_video::kCVReturnSuccess);
+            unsafe {
+                CFRetained::from_raw(
+                    std::ptr::NonNull::new(cache)
+                        .expect("CVMetalTextureCache::create returned null cache"),
+                )
+            }
         };
 
         Ok(Self {
@@ -822,59 +838,63 @@ impl BladeRenderer {
                         #[cfg(target_os = "macos")]
                         {
                             let (t_y, t_cb_cr) = unsafe {
-                                use core_foundation::base::TCFType as _;
-                                use std::ptr;
+                                use objc2_core_video::{
+                                    CVMetalTexture, CVMetalTextureGetTexture,
+                                    CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType,
+                                    CVPixelBufferGetWidthOfPlane,
+                                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
+                                    kCVReturnSuccess,
+                                };
+                                use std::ptr::{self, NonNull};
 
                                 assert_eq!(
-                                        surface.image_buffer.get_pixel_format(),
-                                        core_video::pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                                    );
+                                    CVPixelBufferGetPixelFormatType(&surface.image_buffer),
+                                    kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                                );
 
-                                let y_texture = self
-                                    .core_video_texture_cache
-                                    .create_texture_from_image(
-                                        surface.image_buffer.as_concrete_TypeRef(),
-                                        ptr::null(),
-                                        metal::MTLPixelFormat::R8Unorm,
-                                        surface.image_buffer.get_width_of_plane(0),
-                                        surface.image_buffer.get_height_of_plane(0),
-                                        0,
-                                    )
-                                    .unwrap();
-                                let cb_cr_texture = self
-                                    .core_video_texture_cache
-                                    .create_texture_from_image(
-                                        surface.image_buffer.as_concrete_TypeRef(),
-                                        ptr::null(),
-                                        metal::MTLPixelFormat::RG8Unorm,
-                                        surface.image_buffer.get_width_of_plane(1),
-                                        surface.image_buffer.get_height_of_plane(1),
-                                        1,
-                                    )
-                                    .unwrap();
+                                let mut y_texture_raw: *mut CVMetalTexture = ptr::null_mut();
+                                let y_status = CVMetalTextureCache::create_texture_from_image(
+                                    None,
+                                    &self.core_video_texture_cache,
+                                    &surface.image_buffer,
+                                    None,
+                                    objc2_metal::MTLPixelFormat::R8Unorm,
+                                    CVPixelBufferGetWidthOfPlane(&surface.image_buffer, 0),
+                                    CVPixelBufferGetHeightOfPlane(&surface.image_buffer, 0),
+                                    0,
+                                    NonNull::from(&mut y_texture_raw),
+                                );
+                                assert_eq!(y_status, kCVReturnSuccess);
+                                let y_cv_texture =
+                                    CFRetained::from_raw(NonNull::new(y_texture_raw).unwrap());
+
+                                let mut cb_cr_texture_raw: *mut CVMetalTexture = ptr::null_mut();
+                                let cb_cr_status = CVMetalTextureCache::create_texture_from_image(
+                                    None,
+                                    &self.core_video_texture_cache,
+                                    &surface.image_buffer,
+                                    None,
+                                    objc2_metal::MTLPixelFormat::RG8Unorm,
+                                    CVPixelBufferGetWidthOfPlane(&surface.image_buffer, 1),
+                                    CVPixelBufferGetHeightOfPlane(&surface.image_buffer, 1),
+                                    1,
+                                    NonNull::from(&mut cb_cr_texture_raw),
+                                );
+                                assert_eq!(cb_cr_status, kCVReturnSuccess);
+                                let cb_cr_cv_texture =
+                                    CFRetained::from_raw(NonNull::new(cb_cr_texture_raw).unwrap());
+
+                                let y_metal_texture =
+                                    CVMetalTextureGetTexture(&y_cv_texture).unwrap();
+                                let cb_cr_metal_texture =
+                                    CVMetalTextureGetTexture(&cb_cr_cv_texture).unwrap();
                                 (
                                     gpu::TextureView::from_metal_texture(
-                                        &objc2::rc::Retained::retain(
-                                            foreign_types::ForeignTypeRef::as_ptr(
-                                                y_texture.as_texture_ref(),
-                                            )
-                                                as *mut objc2::runtime::ProtocolObject<
-                                                    dyn objc2_metal::MTLTexture,
-                                                >,
-                                        )
-                                        .unwrap(),
+                                        &y_metal_texture,
                                         gpu::TexelAspects::COLOR,
                                     ),
                                     gpu::TextureView::from_metal_texture(
-                                        &objc2::rc::Retained::retain(
-                                            foreign_types::ForeignTypeRef::as_ptr(
-                                                cb_cr_texture.as_texture_ref(),
-                                            )
-                                                as *mut objc2::runtime::ProtocolObject<
-                                                    dyn objc2_metal::MTLTexture,
-                                                >,
-                                        )
-                                        .unwrap(),
+                                        &cb_cr_metal_texture,
                                         gpu::TexelAspects::COLOR,
                                     ),
                                 )
