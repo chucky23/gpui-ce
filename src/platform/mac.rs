@@ -37,15 +37,16 @@ mod window;
 mod window_appearance;
 
 use crate::{DevicePixels, Pixels, Size, px, size};
-use cocoa::{
-    base::{id, nil},
-    foundation::{NSAutoreleasePool, NSNotFound, NSRect, NSSize, NSString, NSUInteger},
+use objc2::{
+    Encode, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, Bool},
 };
-
-use objc::runtime::{BOOL, NO, YES};
+use objc2_foundation::{NSNotFound, NSRange, NSRect, NSSize, NSString, NSUInteger};
 use std::{
     ffi::{CStr, c_char},
     ops::Range,
+    ptr,
 };
 
 pub(crate) use dispatcher::*;
@@ -61,41 +62,44 @@ pub(crate) use text_system::*;
 /// A frame of video captured from a screen.
 pub(crate) type PlatformScreenCaptureFrame = CVImageBuffer;
 
-trait BoolExt {
-    fn to_objc(self) -> BOOL;
+pub(super) type Id = *mut AnyObject;
+pub(super) const NIL: Id = ptr::null_mut();
+
+pub(super) trait BoolExt {
+    fn to_objc(self) -> Bool;
 }
 
 impl BoolExt for bool {
-    fn to_objc(self) -> BOOL {
-        if self { YES } else { NO }
+    fn to_objc(self) -> Bool {
+        Bool::new(self)
     }
 }
 
-trait NSStringExt {
+pub(super) trait NSStringExt {
     unsafe fn to_str(&self) -> &str;
 }
 
-impl NSStringExt for id {
+impl NSStringExt for Id {
     unsafe fn to_str(&self) -> &str {
         unsafe {
-            let cstr = self.UTF8String();
+            let cstr: *const c_char = msg_send![*self, UTF8String];
             if cstr.is_null() {
                 ""
             } else {
-                CStr::from_ptr(cstr as *mut c_char).to_str().unwrap()
+                CStr::from_ptr(cstr).to_str().unwrap()
             }
         }
     }
 }
 
-#[repr(C)]
-#[derive(Copy, Clone, Debug)]
-struct NSRange {
-    pub location: NSUInteger,
-    pub length: NSUInteger,
+pub(super) trait NSRangeExt {
+    fn invalid() -> Self;
+    fn is_valid(&self) -> bool;
+    fn to_range(self) -> Option<Range<usize>>;
+    fn from_range(range: Range<usize>) -> Self;
 }
 
-impl NSRange {
+impl NSRangeExt for NSRange {
     fn invalid() -> Self {
         Self {
             location: NSNotFound as NSUInteger,
@@ -109,37 +113,39 @@ impl NSRange {
 
     fn to_range(self) -> Option<Range<usize>> {
         if self.is_valid() {
-            let start = self.location as usize;
-            let end = start + self.length as usize;
+            let start = self.location;
+            let end = start + self.length;
             Some(start..end)
         } else {
             None
         }
     }
-}
 
-impl From<Range<usize>> for NSRange {
-    fn from(range: Range<usize>) -> Self {
-        NSRange {
-            location: range.start as NSUInteger,
-            length: range.len() as NSUInteger,
+    fn from_range(range: Range<usize>) -> Self {
+        Self {
+            location: range.start,
+            length: range.len(),
         }
     }
 }
 
-unsafe impl objc::Encode for NSRange {
-    fn encode() -> objc::Encoding {
-        let encoding = format!(
-            "{{NSRange={}{}}}",
-            NSUInteger::encode().as_str(),
-            NSUInteger::encode().as_str()
-        );
-        unsafe { objc::Encoding::from_str(&encoding) }
-    }
+pub(super) unsafe fn get_ivar<'a, T: Encode>(obj: &'a AnyObject, name: &CStr) -> &'a T {
+    let ivar = obj.class().instance_variable(name).expect("ivar exists");
+    unsafe { ivar.load(obj) }
 }
 
-unsafe fn ns_string(string: &str) -> id {
-    unsafe { NSString::alloc(nil).init_str(string).autorelease() }
+pub(super) unsafe fn get_ivar_mut<'a, T: Encode>(obj: &'a mut AnyObject, name: &CStr) -> &'a mut T {
+    let ivar = obj.class().instance_variable(name).expect("ivar exists");
+    unsafe { ivar.load_mut(obj) }
+}
+
+pub(super) unsafe fn set_ivar<T: Encode>(obj: &AnyObject, name: &CStr, value: T) {
+    let ivar = obj.class().instance_variable(name).expect("ivar exists");
+    unsafe { ivar.load_ptr::<T>(obj).write(value) };
+}
+
+pub(super) fn ns_string(string: &str) -> Retained<NSString> {
+    NSString::from_str(string)
 }
 
 impl From<NSSize> for Size<Pixels> {

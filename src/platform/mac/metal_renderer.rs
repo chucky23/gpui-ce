@@ -1,5 +1,6 @@
 use super::drawable_prefetch::{DrawablePrefetcher, DrawableTake, async_drawable_enabled};
 use super::metal_atlas::MetalAtlas;
+use super::{Id, NIL};
 use crate::{
     AtlasTextureId, Background, Bounds, ContentMask, DevicePixels, FramePresentationSample,
     MonochromeSprite, PaintSurface, Path, Point, PolychromeSprite, PrimitiveBatch, Quad,
@@ -11,14 +12,8 @@ use anyhow::Result;
 use block::ConcreteBlock;
 #[cfg(feature = "frame-trace")]
 use block::RcBlock;
-use cocoa::{
-    base::{NO, YES, id, nil},
-    foundation::{NSPoint, NSRect, NSSize, NSUInteger},
-    quartzcore::{AutoresizingMask, current_media_time},
-};
 
 use core_foundation::base::TCFType;
-use core_graphics::geometry::CGAffineTransform;
 use core_video::{
     metal_texture::CVMetalTextureGetTexture, metal_texture_cache::CVMetalTextureCache,
     pixel_buffer::kCVPixelFormatType_420YpCbCr8BiPlanarFullRange,
@@ -28,7 +23,10 @@ use metal::{
     CAMetalLayer, CommandQueue, MTLBlitOption, MTLOrigin, MTLPixelFormat, MTLResourceOptions,
     MTLSize, NSRange, RenderPassColorAttachmentDescriptorRef,
 };
-use objc::{self, class, msg_send, sel, sel_impl};
+use objc2::{class, msg_send, rc::autoreleasepool, runtime::Bool};
+use objc2_core_foundation::CGAffineTransform;
+use objc2_foundation::{NSPoint, NSRect, NSSize};
+use objc2_quartz_core::{CAAutoresizingMask, CACurrentMediaTime};
 use parking_lot::Mutex;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -395,7 +393,7 @@ struct RasterNamespace {
 }
 
 struct RasterCompositorLayer {
-    container: id,
+    container: Id,
     layer: metal::MetalLayer,
     handle: crate::RasterCompositorTransformHandle,
     captured_transform: crate::RasterCompositorTransform,
@@ -439,14 +437,16 @@ fn new_raster_compositor_layer(
     layer.set_opaque(false);
     layer.set_framebuffer_only(true);
     layer.set_maximum_drawable_count(3);
-    let container: id = unsafe { msg_send![class!(CALayer), new] };
+    let container: Id = unsafe { msg_send![class!(CALayer), new] };
     unsafe {
-        let _: () = msg_send![container, setMasksToBounds: YES];
-        let _: () = msg_send![container, setGeometryFlipped: YES];
-        let _: () = msg_send![layer.as_ref(), setGeometryFlipped: YES];
-        let _: () = msg_send![layer.as_ref(), setAnchorPoint: NSPoint { x: 0., y: 0. }];
-        let _: () = msg_send![container, addSublayer: layer.as_ref()];
-        let _: () = msg_send![root_layer, addSublayer: container];
+        let layer_ptr = layer.as_ptr() as Id;
+        let root_ptr = root_layer.as_ptr() as Id;
+        let _: () = msg_send![container, setMasksToBounds: Bool::YES];
+        let _: () = msg_send![container, setGeometryFlipped: Bool::YES];
+        let _: () = msg_send![layer_ptr, setGeometryFlipped: Bool::YES];
+        let _: () = msg_send![layer_ptr, setAnchorPoint: NSPoint { x: 0., y: 0. }];
+        let _: () = msg_send![container, addSublayer: layer_ptr];
+        let _: () = msg_send![root_ptr, addSublayer: container];
     }
     let compositor = RasterCompositorLayer {
         container,
@@ -466,15 +466,17 @@ fn configure_raster_compositor_geometry(
     compositor: &RasterCompositorLayer,
     root_layer: &metal::MetalLayerRef,
 ) {
-    let contents_scale: f64 = unsafe { msg_send![root_layer, contentsScale] };
+    let root_ptr = root_layer.as_ptr() as Id;
+    let layer_ptr = compositor.layer.as_ptr() as Id;
+    let contents_scale: f64 = unsafe { msg_send![root_ptr, contentsScale] };
     let contents_scale = contents_scale.max(1.);
-    let root_bounds: NSRect = unsafe { msg_send![root_layer, bounds] };
-    let root_flipped: cocoa::base::BOOL = unsafe { msg_send![root_layer, isGeometryFlipped] };
+    let root_bounds: NSRect = unsafe { msg_send![root_ptr, bounds] };
+    let root_flipped: bool = unsafe { msg_send![root_ptr, isGeometryFlipped] };
     let clip_x = compositor.clip_bounds.origin.x.0 as f64 / contents_scale;
     let clip_y_top = compositor.clip_bounds.origin.y.0 as f64 / contents_scale;
     let clip_width = compositor.clip_bounds.size.width.0 as f64 / contents_scale;
     let clip_height = compositor.clip_bounds.size.height.0 as f64 / contents_scale;
-    let clip_y = if root_flipped == YES {
+    let clip_y = if root_flipped {
         clip_y_top
     } else {
         root_bounds.size.height - clip_y_top - clip_height
@@ -486,14 +488,14 @@ fn configure_raster_compositor_geometry(
             origin: NSPoint { x: clip_x, y: clip_y },
             size: NSSize { width: clip_width, height: clip_height },
         }];
-        let _: () = msg_send![compositor.layer.as_ref(), setBounds: NSRect {
+        let _: () = msg_send![layer_ptr, setBounds: NSRect {
             origin: NSPoint { x: 0., y: 0. },
             size: NSSize { width: raster_width, height: raster_height },
         }];
-        let _: () = msg_send![compositor.layer.as_ref(), setContentsScale: contents_scale];
+        let _: () = msg_send![layer_ptr, setContentsScale: contents_scale];
     }
     unsafe {
-        let _: () = msg_send![compositor.layer.as_ref(), setDrawableSize: NSSize {
+        let _: () = msg_send![layer_ptr, setDrawableSize: NSSize {
             width: compositor.raster_bounds.size.width.0.ceil() as f64,
             height: compositor.raster_bounds.size.height.0.ceil() as f64,
         }];
@@ -510,8 +512,9 @@ fn observe_raster_compositor_presentation(
     if compositor.last_presented_revision == Some(applied.revision) {
         return;
     }
-    let presentation: id = unsafe { msg_send![compositor.layer.as_ref(), presentationLayer] };
-    if presentation == nil {
+    let layer_ptr = compositor.layer.as_ptr() as Id;
+    let presentation: Id = unsafe { msg_send![layer_ptr, presentationLayer] };
+    if presentation == NIL {
         return;
     }
     let position: NSPoint = unsafe { msg_send![presentation, position] };
@@ -572,12 +575,20 @@ fn apply_raster_compositor_transform(
         // Applying an out-of-coverage transform would expose transparent pixels at the edge.
         return;
     }
-    let transform = CGAffineTransform::new(ratio as f64, 0., 0., ratio as f64, 0., 0.);
+    let transform = CGAffineTransform {
+        a: ratio as f64,
+        b: 0.,
+        c: 0.,
+        d: ratio as f64,
+        tx: 0.,
+        ty: 0.,
+    };
+    let layer_ptr = compositor.layer.as_ptr() as Id;
     unsafe {
         let _: () = msg_send![class!(CATransaction), begin];
-        let _: () = msg_send![class!(CATransaction), setDisableActions: YES];
-        let _: () = msg_send![compositor.layer.as_ref(), setAffineTransform: transform];
-        let _: () = msg_send![compositor.layer.as_ref(), setPosition: position];
+        let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
+        let _: () = msg_send![layer_ptr, setAffineTransform: transform];
+        let _: () = msg_send![layer_ptr, setPosition: position];
         let _: () = msg_send![class!(CATransaction), commit];
         if flush_transaction {
             // Input-triggered camera transforms must reach the render server before the next
@@ -813,12 +824,13 @@ impl MetalRenderer {
         // adding a full frame of latency to interactive surfaces with short GPU workloads.
         layer.set_maximum_drawable_count(2);
         unsafe {
-            let _: () = msg_send![&*layer, setAllowsNextDrawableTimeout: NO];
-            let _: () = msg_send![&*layer, setNeedsDisplayOnBoundsChange: YES];
+            let layer_ptr = layer.as_ptr() as Id;
+            let _: () = msg_send![layer_ptr, setAllowsNextDrawableTimeout: Bool::NO];
+            let _: () = msg_send![layer_ptr, setNeedsDisplayOnBoundsChange: Bool::YES];
             let _: () = msg_send![
-                &*layer,
-                setAutoresizingMask: AutoresizingMask::WIDTH_SIZABLE
-                    | AutoresizingMask::HEIGHT_SIZABLE
+                layer_ptr,
+                setAutoresizingMask: CAAutoresizingMask::LayerWidthSizable
+                    | CAAutoresizingMask::LayerHeightSizable
             ];
         }
         #[cfg(feature = "runtime_shaders")]
@@ -963,8 +975,9 @@ impl MetalRenderer {
                     return;
                 }
                 let callback_observed_ns = crate::frame_trace::monotonic_time_ns();
-                let gpu_start_seconds: f64 = unsafe { msg_send![command_buffer, GPUStartTime] };
-                let gpu_end_seconds: f64 = unsafe { msg_send![command_buffer, GPUEndTime] };
+                let command_buffer_ptr = command_buffer.as_ptr() as Id;
+                let gpu_start_seconds: f64 = unsafe { msg_send![command_buffer_ptr, GPUStartTime] };
+                let gpu_end_seconds: f64 = unsafe { msg_send![command_buffer_ptr, GPUEndTime] };
                 let gpu_start_time_ns = crate::frame_trace::host_seconds_to_ns(gpu_start_seconds);
                 let gpu_end_time_ns = crate::frame_trace::host_seconds_to_ns(gpu_end_seconds);
                 let mut event = crate::frame_trace::FrameTraceEvent::now(
@@ -1171,10 +1184,6 @@ impl MetalRenderer {
         }
     }
 
-    pub fn layer(&self) -> &metal::MetalLayerRef {
-        &self.layer
-    }
-
     pub fn layer_ptr(&self) -> *mut CAMetalLayer {
         self.layer.as_ptr()
     }
@@ -1217,7 +1226,7 @@ impl MetalRenderer {
         let layer = self.layer.clone();
         match DrawablePrefetcher::spawn(
             "gpui-drawable-prefetch",
-            move || objc::rc::autoreleasepool(|| layer.next_drawable().map(ToOwned::to_owned)),
+            move || autoreleasepool(|_| layer.next_drawable().map(ToOwned::to_owned)),
             notify_ready,
         ) {
             Ok(prefetcher) => self.drawable_prefetcher = Some(prefetcher),
@@ -1262,10 +1271,8 @@ impl MetalRenderer {
             height: size.height.0 as f64,
         };
         unsafe {
-            let _: () = msg_send![
-                self.layer(),
-                setDrawableSize: size
-            ];
+            let layer_ptr = self.layer.as_ptr() as Id;
+            let _: () = msg_send![layer_ptr, setDrawableSize: size];
         }
         let device_pixels_size = Size {
             width: DevicePixels(size.width as i32),
@@ -1299,7 +1306,7 @@ impl MetalRenderer {
     }
 
     pub fn update_raster_compositor_transforms(&mut self) {
-        let contents_scale: f64 = unsafe { msg_send![self.layer.as_ref(), contentsScale] };
+        let contents_scale: f64 = unsafe { msg_send![self.layer.as_ptr() as Id, contentsScale] };
         let samples = self.raster_compositor_presentation_samples.clone();
         for compositor in self.raster_compositor_layers.values_mut() {
             apply_raster_compositor_transform(
@@ -1312,7 +1319,7 @@ impl MetalRenderer {
     }
 
     pub fn latch_raster_compositor_transform(&mut self, compositor_id: u64) -> bool {
-        let contents_scale: f64 = unsafe { msg_send![self.layer.as_ref(), contentsScale] };
+        let contents_scale: f64 = unsafe { msg_send![self.layer.as_ptr() as Id, contentsScale] };
         let samples = self.raster_compositor_presentation_samples.clone();
         let Some(compositor) = self.raster_compositor_layers.get_mut(&compositor_id) else {
             return false;
@@ -1606,11 +1613,9 @@ impl MetalRenderer {
                             let callback_observed_ns = crate::frame_trace::monotonic_time_ns();
                             #[cfg(feature = "frame-trace")]
                             let presented_time_seconds = presented_drawable.presented_time();
-                            let gpu_start: f64 = unsafe {
-                                msg_send![measured_command_buffer.as_ref(), GPUStartTime]
-                            };
-                            let gpu_end: f64 =
-                                unsafe { msg_send![measured_command_buffer.as_ref(), GPUEndTime] };
+                            let measured_ptr = measured_command_buffer.as_ptr() as Id;
+                            let gpu_start: f64 = unsafe { msg_send![measured_ptr, GPUStartTime] };
+                            let gpu_end: f64 = unsafe { msg_send![measured_ptr, GPUEndTime] };
                             #[cfg(feature = "frame-trace")]
                             {
                                 let presented_time_ns =
@@ -1639,7 +1644,7 @@ impl MetalRenderer {
                             #[cfg(not(feature = "frame-trace"))]
                             let presented_time_seconds = presented_drawable.presented_time();
                             let observed_at = Instant::now();
-                            let current_host_time = current_media_time();
+                            let current_host_time = CACurrentMediaTime();
                             let callback_delay = (current_host_time.is_finite()
                                 && presented_time_seconds.is_finite()
                                 && current_host_time >= presented_time_seconds)
@@ -2005,7 +2010,7 @@ impl MetalRenderer {
                     .metal_buffer
                     .did_modify_range(NSRange {
                         location: 0,
-                        length: deferred_instance_offset as NSUInteger,
+                        length: deferred_instance_offset as u64,
                     });
                 deferred_renders.push(DeferredRender {
                     command_buffer: deferred_command_buffer.to_owned(),
@@ -2074,7 +2079,7 @@ impl MetalRenderer {
 
         instance_buffer.metal_buffer.did_modify_range(NSRange {
             location: 0,
-            length: instance_offset as NSUInteger,
+            length: instance_offset as u64,
         });
         Ok((
             command_buffer.to_owned(),
@@ -2727,7 +2732,7 @@ impl MetalRenderer {
             .device
             .new_buffer(buffer_len as u64, MTLResourceOptions::StorageModeShared);
         let blit = command_buffer.new_blit_command_encoder();
-        let source_size = MTLSize::new(width as NSUInteger, height as NSUInteger, 1);
+        let source_size = MTLSize::new(width as u64, height as u64, 1);
         for (texture, buffer) in [
             (reference_texture, reference_buffer.as_ref()),
             (candidate_texture.as_ref(), candidate_buffer.as_ref()),
@@ -2740,8 +2745,8 @@ impl MetalRenderer {
                 source_size,
                 buffer,
                 0,
-                row_bytes as NSUInteger,
-                buffer_len as NSUInteger,
+                row_bytes as u64,
+                buffer_len as u64,
                 MTLBlitOption::None,
             );
         }

@@ -33,8 +33,6 @@ macos-blade = [
     "blade-macros",
     "blade-util",
     "bytemuck",
-    "objc2",
-    "objc2-metal",
 ]
 wayland = [
     "bitflags",
@@ -149,8 +147,7 @@ waker-fn = "1.2.0"
 [target.'cfg(target_os = "macos")'.dependencies]
 accesskit_macos = "0.26.3"
 block = "0.1"
-cocoa = "=0.26.0"
-cocoa-foundation = "=0.2.0"
+block2 = "0.6"
 core-foundation = "=0.10.0"
 core-foundation-sys = "0.8.6"
 core-graphics = "0.24"
@@ -163,8 +160,129 @@ mach2 = "0.5"
 media = { package = "gpui_media", version = "0.2.2" }
 metal = "0.29"
 objc = "0.2"
-objc2 = { version = "0.6", optional = true }
-objc2-metal = { version = "0.3", optional = true }
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-quartz-core",
+    "NSAlert",
+    "NSAppearance",
+    "NSApplication",
+    "NSAttributedString",
+    "NSButton",
+    "NSCell",
+    "NSColor",
+    "NSControl",
+    "NSCursor",
+    "NSDocumentController",
+    "NSDragging",
+    "NSEvent",
+    "NSGraphics",
+    "NSImage",
+    "NSMenu",
+    "NSMenuItem",
+    "NSOpenPanel",
+    "NSPanel",
+    "NSPasteboard",
+    "NSResponder",
+    "NSRunningApplication",
+    "NSSavePanel",
+    "NSScreen",
+    "NSScroller",
+    "NSTextAttachment",
+    "NSTextInputClient",
+    "NSTextInputContext",
+    "NSTrackingArea",
+    "NSView",
+    "NSVisualEffectView",
+    "NSWindow",
+    "NSWindowTabGroup",
+    "NSWorkspace",
+] }
+objc2-core-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "CFCGTypes",
+] }
+objc2-core-graphics = { version = "=0.3.2", default-features = false, features = [
+    "CGColorSpace",
+] }
+objc2-core-media = { version = "=0.3.2", default-features = false, features = [
+    "CMSampleBuffer",
+    "objc2-core-video",
+] }
+objc2-core-video = { version = "=0.3.2", default-features = false, features = [
+    "CVBase",
+    "CVBuffer",
+    "CVImageBuffer",
+    "CVMetalTexture",
+    "CVMetalTextureCache",
+    "CVPixelBuffer",
+    "CVReturn",
+    "objc2",
+    "objc2-metal",
+] }
+objc2-foundation = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "NSArray",
+    "NSAttributedString",
+    "NSAutoreleasePool",
+    "NSBundle",
+    "NSData",
+    "NSDictionary",
+    "NSError",
+    "NSGeometry",
+    "NSHashTable",
+    "NSIndexSet",
+    "NSNotification",
+    "NSObjCRuntime",
+    "NSObject",
+    "NSProcessInfo",
+    "NSRange",
+    "NSRunLoop",
+    "NSString",
+    "NSThread",
+    "NSURL",
+    "NSUserDefaults",
+    "NSValue",
+] }
+objc2-metal = { version = "0.3.2", default-features = false, features = [
+    "std",
+    "block2",
+    "objc2-core-foundation",
+    "MTLAllocation",
+    "MTLBlitCommandEncoder",
+    "MTLBuffer",
+    "MTLCommandBuffer",
+    "MTLCommandEncoder",
+    "MTLCommandQueue",
+    "MTLDepthStencil",
+    "MTLDevice",
+    "MTLDrawable",
+    "MTLLibrary",
+    "MTLPixelFormat",
+    "MTLRenderCommandEncoder",
+    "MTLRenderPass",
+    "MTLRenderPipeline",
+    "MTLResource",
+    "MTLTexture",
+    "MTLTypes",
+] }
+objc2-quartz-core = { version = "=0.3.2", default-features = false, features = [
+    "std",
+    "CABase",
+    "CADisplayLink",
+    "CAFrameRateRange",
+    "CALayer",
+    "CAMetalLayer",
+    "CATransaction",
+    "objc2-core-foundation",
+    "objc2-core-graphics",
+    "objc2-metal",
+] }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd", target_os = "macos"))'.dependencies]
 pathfinder_geometry = "0.5"

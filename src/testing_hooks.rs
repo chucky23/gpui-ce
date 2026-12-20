@@ -184,19 +184,16 @@ pub struct TestingDispatchResult {
 /// Queries the current macOS `NSApplication` activation policy.
 #[cfg(target_os = "macos")]
 pub fn testing_current_activation_policy() -> MacActivationPolicy {
-    use cocoa::appkit::NSApplicationActivationPolicy;
-    use cocoa::base::id;
-    use objc::{class, msg_send, sel, sel_impl};
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSApplication, NSApplicationActivationPolicy};
 
     // SAFETY: `sharedApplication` and `activationPolicy` are standard AppKit queries on the main thread.
-    let policy: NSApplicationActivationPolicy = unsafe {
-        let app: id = msg_send![class!(NSApplication), sharedApplication];
-        msg_send![app, activationPolicy]
+    let policy = unsafe {
+        let mtm = MainThreadMarker::new_unchecked();
+        NSApplication::sharedApplication(mtm).activationPolicy()
     };
     match policy {
-        NSApplicationActivationPolicy::NSApplicationActivationPolicyProhibited => {
-            MacActivationPolicy::Prohibited
-        }
+        NSApplicationActivationPolicy::Prohibited => MacActivationPolicy::Prohibited,
         _ => MacActivationPolicy::Regular,
     }
 }

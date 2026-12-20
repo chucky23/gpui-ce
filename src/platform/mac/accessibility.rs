@@ -1,21 +1,17 @@
+use super::{Id, NIL, get_ivar, get_ivar_mut, set_ivar};
 use crate::ForegroundExecutor;
 use accesskit::{ActionHandler, ActionRequest, ActivationHandler, Role, TreeUpdate};
 use accesskit_macos::Adapter;
-use cocoa::{
-    base::{id, nil},
-    foundation::NSPoint,
+use objc2::{
+    class, msg_send,
+    rc::Retained,
+    runtime::{AnyObject, Bool, ClassBuilder, Sel},
+    sel,
 };
-use objc::{
-    class,
-    declare::ClassDecl,
-    msg_send,
-    rc::StrongPtr,
-    runtime::{BOOL, NO, Object, Sel},
-    sel, sel_impl,
-};
+use objc2_foundation::NSPoint;
 use std::{
     cell::RefCell,
-    ffi::c_void,
+    ffi::{CStr, c_void},
     rc::{Rc, Weak},
 };
 
@@ -56,7 +52,7 @@ pub(super) struct MacAccessibility {
     tree: RefCell<Option<TreeUpdate>>,
     // Clients sometimes read, append to and write back accessibilityChildren. Keep only weak
     // identities so a write cannot pin an AccessKit node as a native child after it is unmounted.
-    issued_children: StrongPtr,
+    issued_children: Retained<AnyObject>,
     callback: Rc<RefCell<Option<ActionCallback>>>,
 }
 
@@ -70,8 +66,10 @@ impl MacAccessibility {
             executor,
         };
         let adapter = unsafe { Adapter::new(view, false, actions) };
-        let issued_children =
-            unsafe { StrongPtr::retain(msg_send![class!(NSHashTable), weakObjectsHashTable]) };
+        let issued_children = unsafe {
+            let raw: Id = msg_send![class!(NSHashTable), weakObjectsHashTable];
+            Retained::retain(raw).expect("weakObjectsHashTable returned nil")
+        };
         Rc::new(Self {
             adapter: RefCell::new(adapter),
             issued_children,
@@ -114,68 +112,78 @@ impl MacAccessibility {
     }
 }
 
-const ACCESSIBILITY_IVAR: &str = "gpuiAccessibility";
+const ACCESSIBILITY_IVAR: &CStr = c"gpuiAccessibility";
 
-pub(super) unsafe fn register(decl: &mut ClassDecl) {
+pub(super) unsafe fn register(decl: &mut ClassBuilder) {
     unsafe {
         decl.add_ivar::<*const c_void>(ACCESSIBILITY_IVAR);
         decl.add_method(
             sel!(accessibilityChildren),
-            children as extern "C" fn(&Object, Sel) -> id,
+            children as extern "C" fn(&'static AnyObject, Sel) -> Id,
         );
         decl.add_method(
             sel!(setAccessibilityChildren:),
-            set_children as extern "C" fn(&Object, Sel, id),
+            set_children as extern "C" fn(&'static AnyObject, Sel, Id),
         );
         decl.add_method(
             sel!(accessibilityFocusedUIElement),
-            focus as extern "C" fn(&Object, Sel) -> id,
+            focus as extern "C" fn(&'static AnyObject, Sel) -> Id,
         );
         decl.add_method(
             sel!(accessibilityHitTest:),
-            hit_test as extern "C" fn(&Object, Sel, NSPoint) -> id,
+            hit_test as extern "C" fn(&'static AnyObject, Sel, NSPoint) -> Id,
         );
     }
 }
 
-pub(super) unsafe fn attach(view: id, bridge: Rc<MacAccessibility>) {
-    unsafe { (*view).set_ivar(ACCESSIBILITY_IVAR, Rc::into_raw(bridge).cast::<c_void>()) }
+pub(super) unsafe fn attach(view: Id, bridge: Rc<MacAccessibility>) {
+    unsafe {
+        set_ivar(
+            &*view,
+            ACCESSIBILITY_IVAR,
+            Rc::into_raw(bridge).cast::<c_void>(),
+        )
+    }
 }
 
-pub(super) unsafe fn detach(view: &mut Object) {
+pub(super) unsafe fn detach(view: &mut AnyObject) {
     // NSView may ask for its children again during teardown.
-    let pointer: *const c_void =
-        unsafe { std::mem::replace(view.get_mut_ivar(ACCESSIBILITY_IVAR), std::ptr::null()) };
+    let pointer: *const c_void = unsafe {
+        std::mem::replace(
+            get_ivar_mut(view, ACCESSIBILITY_IVAR),
+            std::ptr::null::<c_void>(),
+        )
+    };
     if !pointer.is_null() {
         unsafe { drop(Rc::from_raw(pointer.cast::<MacAccessibility>())) }
     }
 }
 
-fn bridge(view: &Object) -> Option<&MacAccessibility> {
+fn bridge(view: &AnyObject) -> Option<&MacAccessibility> {
     // The view retains this reference until dealloc. AppKit invokes these methods and GPUI
     // destroys the view on the main thread. During NSView initialization the ivar is null.
     unsafe {
-        (*view.get_ivar::<*const c_void>(ACCESSIBILITY_IVAR))
+        (*get_ivar::<*const c_void>(view, ACCESSIBILITY_IVAR))
             .cast::<MacAccessibility>()
             .as_ref()
     }
 }
 
-extern "C" fn children(view: &Object, _: Sel) -> id {
+extern "C" fn children(view: &AnyObject, _: Sel) -> Id {
     unsafe {
-        let native: id = msg_send![super(view, class!(NSView)), accessibilityChildren];
+        let native: Id = msg_send![super(view, class!(NSView)), accessibilityChildren];
         let Some(bridge) = bridge(view) else {
             return native;
         };
-        let semantic: id = bridge
+        let semantic: Id = bridge
             .adapter
             .borrow_mut()
             .view_children(&mut InitialTree(&bridge.tree))
             .cast();
         let count: usize = msg_send![semantic, count];
         for index in 0..count {
-            let item: id = msg_send![semantic, objectAtIndex: index];
-            let _: () = msg_send![*bridge.issued_children, addObject: item];
+            let item: Id = msg_send![semantic, objectAtIndex: index];
+            let _: () = msg_send![&*bridge.issued_children, addObject: item];
         }
         if native.is_null() {
             semantic
@@ -187,22 +195,22 @@ extern "C" fn children(view: &Object, _: Sel) -> id {
     }
 }
 
-extern "C" fn set_children(view: &Object, _: Sel, children: id) {
+extern "C" fn set_children(view: &AnyObject, _: Sel, children: Id) {
     unsafe {
         let Some(bridge) = bridge(view) else {
             let _: () = msg_send![super(view, class!(NSView)), setAccessibilityChildren: children];
             return;
         };
         if children.is_null() {
-            let _: () = msg_send![super(view, class!(NSView)), setAccessibilityChildren: nil];
+            let _: () = msg_send![super(view, class!(NSView)), setAccessibilityChildren: NIL];
             return;
         }
-        let native: id = msg_send![class!(NSMutableArray), array];
+        let native: Id = msg_send![class!(NSMutableArray), array];
         let count: usize = msg_send![children, count];
         for index in 0..count {
-            let item: id = msg_send![children, objectAtIndex: index];
-            let owned: BOOL = msg_send![*bridge.issued_children, containsObject: item];
-            if owned == NO {
+            let item: Id = msg_send![children, objectAtIndex: index];
+            let owned: Bool = msg_send![&*bridge.issued_children, containsObject: item];
+            if !owned.as_bool() {
                 let _: () = msg_send![native, addObject: item];
             }
         }
@@ -210,10 +218,10 @@ extern "C" fn set_children(view: &Object, _: Sel, children: id) {
     }
 }
 
-extern "C" fn focus(view: &Object, _: Sel) -> id {
+extern "C" fn focus(view: &AnyObject, _: Sel) -> Id {
     unsafe {
         if let Some(bridge) = bridge(view) {
-            let focused: id = bridge
+            let focused: Id = bridge
                 .adapter
                 .borrow_mut()
                 .focus(&mut InitialTree(&bridge.tree))
@@ -226,9 +234,9 @@ extern "C" fn focus(view: &Object, _: Sel) -> id {
     }
 }
 
-extern "C" fn hit_test(view: &Object, _: Sel, point: NSPoint) -> id {
+extern "C" fn hit_test(view: &AnyObject, _: Sel, point: NSPoint) -> Id {
     unsafe {
-        let native: id = msg_send![super(view, class!(NSView)), accessibilityHitTest: point];
+        let native: Id = msg_send![super(view, class!(NSView)), accessibilityHitTest: point];
         if !native.is_null() && !std::ptr::eq(native, view) {
             return native;
         }

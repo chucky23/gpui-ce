@@ -5,7 +5,6 @@ use crate::{
     point, px, size, swap_rgba_pa_to_bgra,
 };
 use anyhow::anyhow;
-use cocoa::appkit::CGFloat;
 use collections::HashMap;
 use core_foundation::{
     attributed_string::CFMutableAttributedString,
@@ -36,6 +35,7 @@ use font_kit::{
     source::SystemSource,
     sources::mem::MemSource,
 };
+use objc2_core_foundation::CGFloat;
 use parking_lot::{RwLock, RwLockUpgradableReadGuard};
 use pathfinder_geometry::{
     rect::{RectF, RectI},

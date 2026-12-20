@@ -19,11 +19,7 @@ use mach2::{
         thread_precedence_policy_data_t, thread_time_constraint_policy_data_t,
     },
 };
-use objc::{
-    class, msg_send,
-    runtime::{BOOL, YES},
-    sel, sel_impl,
-};
+use objc2_foundation::NSThread;
 use std::{
     ffi::c_void,
     mem::MaybeUninit,
@@ -65,8 +61,7 @@ impl PlatformDispatcher for MacDispatcher {
     }
 
     fn is_main_thread(&self) -> bool {
-        let is_main_thread: BOOL = unsafe { msg_send![class!(NSThread), isMainThread] };
-        is_main_thread == YES
+        NSThread::isMainThread_class()
     }
 
     fn dispatch(&self, runnable: RunnableVariant, _: Option<TaskLabel>, priority: Priority) {

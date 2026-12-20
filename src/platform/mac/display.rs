@@ -1,13 +1,10 @@
+use super::{Id, NIL};
 use crate::{Bounds, DisplayId, Pixels, PlatformDisplay, point, px, size};
 use anyhow::Result;
-use cocoa::{
-    appkit::NSScreen,
-    base::{id, nil},
-    foundation::{NSArray, NSDictionary, NSString},
-};
 use core_foundation::uuid::{CFUUIDGetUUIDBytes, CFUUIDRef};
 use core_graphics::display::{CGDirectDisplayID, CGDisplayBounds, CGGetActiveDisplayList};
-use objc::{msg_send, sel, sel_impl};
+use objc2::{class, msg_send};
+use objc2_foundation::{NSRect, NSString, NSUInteger};
 use uuid::Uuid;
 
 #[derive(Debug)]
@@ -32,13 +29,14 @@ impl MacDisplay {
         //
         // https://chromium.googlesource.com/chromium/src/+/66.0.3359.158/ui/display/mac/screen_mac.mm#56
         unsafe {
-            let screens = NSScreen::screens(nil);
-            let screen = cocoa::foundation::NSArray::objectAtIndex(screens, 0);
-            let device_description = NSScreen::deviceDescription(screen);
-            let screen_number_key: id = NSString::alloc(nil).init_str("NSScreenNumber");
-            let screen_number = device_description.objectForKey_(screen_number_key);
-            let screen_number: CGDirectDisplayID = msg_send![screen_number, unsignedIntegerValue];
-            Self(screen_number)
+            let screens: Id = msg_send![class!(NSScreen), screens];
+            let screen: Id = msg_send![screens, objectAtIndex: 0usize];
+            let device_description: Id = msg_send![screen, deviceDescription];
+            let screen_number_key = NSString::from_str("NSScreenNumber");
+            let screen_number: Id =
+                msg_send![device_description, objectForKey: &*screen_number_key];
+            let screen_number: NSUInteger = msg_send![screen_number, unsignedIntegerValue];
+            Self(screen_number as CGDirectDisplayID)
         }
     }
 
@@ -119,12 +117,12 @@ impl PlatformDisplay for MacDisplay {
         unsafe {
             let dominated_screen = self.get_nsscreen();
 
-            if dominated_screen == nil {
+            if dominated_screen == NIL {
                 return self.bounds();
             }
 
-            let screen_frame = NSScreen::frame(dominated_screen);
-            let visible_frame = NSScreen::visibleFrame(dominated_screen);
+            let screen_frame: NSRect = msg_send![dominated_screen, frame];
+            let visible_frame: NSRect = msg_send![dominated_screen, visibleFrame];
 
             // Convert from bottom-left origin (AppKit) to top-left origin
             let origin_y =
@@ -147,20 +145,23 @@ impl PlatformDisplay for MacDisplay {
 
 impl MacDisplay {
     /// Find the NSScreen corresponding to this display
-    unsafe fn get_nsscreen(&self) -> id {
-        let screens = unsafe { NSScreen::screens(nil) };
-        let count = unsafe { NSArray::count(screens) };
-        let screen_number_key: id = unsafe { NSString::alloc(nil).init_str("NSScreenNumber") };
+    unsafe fn get_nsscreen(&self) -> Id {
+        unsafe {
+            let screens: Id = msg_send![class!(NSScreen), screens];
+            let count: NSUInteger = msg_send![screens, count];
+            let screen_number_key = NSString::from_str("NSScreenNumber");
 
-        for i in 0..count {
-            let screen = unsafe { NSArray::objectAtIndex(screens, i) };
-            let device_description = unsafe { NSScreen::deviceDescription(screen) };
-            let screen_number = unsafe { device_description.objectForKey_(screen_number_key) };
-            let screen_id: CGDirectDisplayID = msg_send![screen_number, unsignedIntegerValue];
-            if screen_id == self.0 {
-                return screen;
+            for i in 0..count {
+                let screen: Id = msg_send![screens, objectAtIndex: i];
+                let device_description: Id = msg_send![screen, deviceDescription];
+                let screen_number: Id =
+                    msg_send![device_description, objectForKey: &*screen_number_key];
+                let screen_id: NSUInteger = msg_send![screen_number, unsignedIntegerValue];
+                if screen_id as CGDirectDisplayID == self.0 {
+                    return screen;
+                }
             }
+            NIL
         }
-        nil
     }
 }
