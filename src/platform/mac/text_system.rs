@@ -21,7 +21,8 @@ use core_graphics::{
 use core_text::{
     font::CTFont,
     font_descriptor::{
-        kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait, kCTFontWidthTrait,
+        kCTFontDefaultOrientation, kCTFontSlantTrait, kCTFontSymbolicTrait, kCTFontWeightTrait,
+        kCTFontWidthTrait,
     },
     line::CTLine,
     string_attributes::kCTFontAttributeName,
@@ -29,7 +30,6 @@ use core_text::{
 use font_kit::{
     font::Font as FontKitFont,
     handle::Handle,
-    hinting::HintingOptions,
     metrics::Metrics,
     properties::{Style as FontkitStyle, Weight as FontkitWeight},
     source::SystemSource,
@@ -326,16 +326,33 @@ impl MacTextSystemState {
 
     fn raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
         let font = &self.fonts[params.font_id.0];
+        // Запрашиваем границы глифа у CTFont целевого кегля, а не у 16 pt экземпляра font-kit:
+        // для оптических шрифтов вроде .SystemUIFont (SF Pro Text/Display) при кегле >= 20 pt
+        // апроши и контуры меняются, и линейное масштабирование 16 pt обрезает края глифов.
+        let scaled_font = font
+            .native_font()
+            .clone_with_font_size(f32::from(params.font_size) as CGFloat);
+        let rect = scaled_font.get_bounding_rects_for_glyphs(
+            kCTFontDefaultOrientation,
+            &[params.glyph_id.0 as CGGlyph],
+        );
+        if rect.size.width == 0.0 || rect.size.height == 0.0 {
+            return Ok(Bounds::default());
+        }
+        let origin = Vector2F::new(
+            rect.origin.x as f32,
+            -(rect.origin.y as f32) - rect.size.height as f32,
+        );
+        let size = Vector2F::new(rect.size.width as f32, rect.size.height as f32);
         let scale = Transform2F::from_scale(params.scale_factor);
-        Ok(font
-            .raster_bounds(
-                params.glyph_id.0,
-                params.font_size.into(),
-                scale,
-                HintingOptions::None,
-                font_kit::canvas::RasterizationOptions::GrayscaleAa,
-            )?
-            .into())
+        // CoreText возвращает точный контур глифа без запаса под сглаживание и font smoothing
+        // CoreGraphics, поэтому расширяем растровые границы на 1 физический пиксель с каждой стороны.
+        let rounded = (scale * RectF::new(origin, size)).round_out().to_i32();
+        let padded = RectI::new(
+            rounded.origin() - Vector2I::new(1, 1),
+            rounded.size() + Vector2I::new(2, 2),
+        );
+        Ok(padded.into())
     }
 
     fn rasterize_glyph(
@@ -676,7 +693,10 @@ mod lenient_font_attributes {
 
 #[cfg(test)]
 mod tests {
-    use crate::{FontRun, GlyphId, MacTextSystem, PlatformTextSystem, font, px};
+    use crate::{
+        Bounds, DevicePixels, FontRun, FontStyle, FontWeight, GlyphId, IsZero, MacTextSystem,
+        PlatformTextSystem, Point, RenderGlyphParams, SUBPIXEL_VARIANTS_X, font, point, px,
+    };
 
     #[test]
     fn test_layout_line_bom_char() {
@@ -809,5 +829,131 @@ mod tests {
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
+    }
+
+    #[test]
+    fn test_raster_bounds_do_not_clip_display_optical_size_glyphs() {
+        let fonts = MacTextSystem::new();
+        let text = "Согласование визуального контракта H1–H4 (32/36) 0123456789";
+        let pad = 4i32;
+        let mut failures = Vec::new();
+
+        for (weight, style) in [
+            (FontWeight::NORMAL, FontStyle::Normal),
+            (FontWeight::NORMAL, FontStyle::Italic),
+            (FontWeight::SEMIBOLD, FontStyle::Normal),
+            (FontWeight::BOLD, FontStyle::Normal),
+        ] {
+            let mut system_font = font(".SystemUIFont");
+            system_font.weight = weight;
+            system_font.style = style;
+            let font_id = fonts.font_id(&system_font).unwrap();
+
+            // Пробел должен сохранять нулевые растровые границы без фиктивного запаса.
+            if let Some(space_glyph) = fonts.glyph_for_char(font_id, ' ') {
+                let space_bounds = fonts
+                    .glyph_raster_bounds(&RenderGlyphParams {
+                        font_id,
+                        glyph_id: space_glyph,
+                        font_size: px(32.0),
+                        subpixel_variant: Point::default(),
+                        scale_factor: 2.0,
+                        is_emoji: false,
+                    })
+                    .unwrap();
+                assert!(space_bounds.is_zero(), "space glyph must stay empty");
+            }
+
+            for size_px in [11.0f32, 13.0, 14.0, 16.0, 20.0, 24.0, 32.0, 40.0] {
+                let font_size = px(size_px);
+                let layout = fonts.layout_line(
+                    text,
+                    font_size,
+                    &[FontRun {
+                        font_id,
+                        len: text.len(),
+                    }],
+                );
+
+                for scale_factor in [1.0f32, 2.0f32] {
+                    for run in &layout.runs {
+                        for glyph in &run.glyphs {
+                            for subpixel_x in 0..SUBPIXEL_VARIANTS_X {
+                                let params = RenderGlyphParams {
+                                    font_id: run.font_id,
+                                    glyph_id: glyph.id,
+                                    font_size,
+                                    subpixel_variant: Point::new(subpixel_x, 0),
+                                    scale_factor,
+                                    is_emoji: false,
+                                };
+                                let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+                                if bounds.is_zero() {
+                                    continue;
+                                }
+                                let (size, _bytes) =
+                                    fonts.rasterize_glyph(&params, bounds).unwrap();
+                                let padded_bounds = Bounds {
+                                    origin: point(
+                                        DevicePixels(bounds.origin.x.0 - pad),
+                                        DevicePixels(bounds.origin.y.0 - pad),
+                                    ),
+                                    size: crate::size(
+                                        DevicePixels(bounds.size.width.0 + pad * 2),
+                                        DevicePixels(bounds.size.height.0 + pad * 2),
+                                    ),
+                                };
+                                let (padded_size, padded_bytes) =
+                                    fonts.rasterize_glyph(&params, padded_bounds).unwrap();
+                                let pw = padded_size.width.0 as usize;
+                                let ph = padded_size.height.0 as usize;
+                                let pad_u = pad as usize;
+                                let w = size.width.0 as usize;
+                                let h = size.height.0 as usize;
+
+                                let mut clipped_left = 0u8;
+                                let mut clipped_right = 0u8;
+                                let mut clipped_top = 0u8;
+                                let mut clipped_bottom = 0u8;
+                                for y in 0..ph {
+                                    for x in 0..pw {
+                                        let alpha = padded_bytes[y * pw + x];
+                                        if alpha == 0 {
+                                            continue;
+                                        }
+                                        if x < pad_u {
+                                            clipped_left = clipped_left.max(alpha);
+                                        } else if x >= pad_u + w {
+                                            clipped_right = clipped_right.max(alpha);
+                                        }
+                                        if y < pad_u {
+                                            clipped_top = clipped_top.max(alpha);
+                                        } else if y >= pad_u + h {
+                                            clipped_bottom = clipped_bottom.max(alpha);
+                                        }
+                                    }
+                                }
+                                if clipped_left > 0
+                                    || clipped_right > 0
+                                    || clipped_top > 0
+                                    || clipped_bottom > 0
+                                {
+                                    failures.push(format!(
+                                        "weight={weight:?} size={size_px} scale={scale_factor} glyph={:?} sx={subpixel_x} bounds={bounds:?}: L={clipped_left}, R={clipped_right}, T={clipped_top}, B={clipped_bottom}",
+                                        glyph.id,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "clipped glyphs ({}):\n{}",
+            failures.len(),
+            failures.join("\n")
+        );
     }
 }
