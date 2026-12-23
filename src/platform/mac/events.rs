@@ -1,8 +1,9 @@
 use super::Id;
 use crate::{
     Capslock, KeyDownEvent, KeyUpEvent, Keystroke, MagnifyEvent, Modifiers, ModifiersChangedEvent,
-    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MouseUpEvent, NavigationDirection,
-    Pixels, PlatformInput, RotateEvent, ScrollDelta, ScrollWheelEvent, TouchPhase,
+    MouseButton, MouseDownEvent, MouseExitEvent, MouseMoveEvent, MousePressureEvent, MouseUpEvent,
+    NavigationDirection, Pixels, PlatformInput, PressureStage, RotateEvent, ScrollDelta,
+    ScrollWheelEvent, TouchPhase,
     platform::mac::{
         LMGetKbdType, TISCopyCurrentKeyboardLayoutInputSource, TISGetInputSourceProperty,
         UCKeyTranslate, kTISPropertyUnicodeKeyLayoutData,
@@ -270,6 +271,26 @@ impl PlatformInput {
                     modifiers: read_modifiers(native_event),
                 })
             }),
+            NSEventType::Pressure => {
+                let stage = native_event.stage();
+                let pressure = native_event.pressure();
+                window_height.map(|window_height| {
+                    let location = native_event.locationInWindow();
+                    Self::MousePressure(MousePressureEvent {
+                        stage: match stage {
+                            1 => PressureStage::Normal,
+                            2 => PressureStage::Force,
+                            _ => PressureStage::Zero,
+                        },
+                        pressure,
+                        position: point(
+                            px(location.x as f32),
+                            window_height - px(location.y as f32),
+                        ),
+                        modifiers: read_modifiers(native_event),
+                    })
+                })
+            }
             NSEventType::Magnify => window_height.map(|window_height| {
                 let phase = match native_event.phase() {
                     NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,

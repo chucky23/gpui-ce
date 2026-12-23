@@ -177,6 +177,10 @@ impl TestWindow {
                 lock.mouse_position = mouse_up.position;
                 lock.modifiers = mouse_up.modifiers;
             }
+            PlatformInput::MousePressure(pressure) => {
+                lock.mouse_position = pressure.position;
+                lock.modifiers = pressure.modifiers;
+            }
             PlatformInput::MouseMove(mouse_move) => {
                 lock.mouse_position = mouse_move.position;
                 lock.modifiers = mouse_move.modifiers;

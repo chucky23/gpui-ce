@@ -164,6 +164,39 @@ impl MouseUpEvent {
     }
 }
 
+/// The discrete pressure stage of a Force Touch trackpad or pressure-sensitive stylus event.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash)]
+pub enum PressureStage {
+    /// No pressure stage active.
+    #[default]
+    Zero,
+    /// Normal click pressure stage.
+    Normal,
+    /// Deep / Force Touch click pressure stage.
+    Force,
+}
+
+/// A mouse/trackpad pressure change event (for example macOS Force Touch).
+#[derive(Clone, Debug, Default)]
+pub struct MousePressureEvent {
+    /// Normalized pressure value in the range `0.0..=1.0`.
+    pub pressure: f32,
+    /// Discrete pressure stage reported by the platform.
+    pub stage: PressureStage,
+    /// The mouse position relative to the window.
+    pub position: Point<Pixels>,
+    /// The modifiers held during this pressure event.
+    pub modifiers: Modifiers,
+}
+
+impl Sealed for MousePressureEvent {}
+impl InputEvent for MousePressureEvent {
+    fn to_platform_input(self) -> PlatformInput {
+        PlatformInput::MousePressure(self)
+    }
+}
+impl MouseEvent for MousePressureEvent {}
+
 /// A click event, generated when a mouse button is pressed and released.
 #[derive(Clone, Debug, Default)]
 pub struct MouseClickEvent {
@@ -648,6 +681,8 @@ pub enum PlatformInput {
     MouseDown(MouseDownEvent),
     /// The mouse was released.
     MouseUp(MouseUpEvent),
+    /// The mouse or trackpad pressure changed.
+    MousePressure(MousePressureEvent),
     /// The mouse was moved.
     MouseMove(MouseMoveEvent),
     /// The mouse exited the window.
@@ -670,6 +705,7 @@ impl PlatformInput {
             PlatformInput::ModifiersChanged { .. } => None,
             PlatformInput::MouseDown(event) => Some(event),
             PlatformInput::MouseUp(event) => Some(event),
+            PlatformInput::MousePressure(event) => Some(event),
             PlatformInput::MouseMove(event) => Some(event),
             PlatformInput::MouseExited(event) => Some(event),
             PlatformInput::ScrollWheel(event) => Some(event),
@@ -686,6 +722,7 @@ impl PlatformInput {
             PlatformInput::ModifiersChanged(event) => Some(event),
             PlatformInput::MouseDown(_) => None,
             PlatformInput::MouseUp(_) => None,
+            PlatformInput::MousePressure(_) => None,
             PlatformInput::MouseMove(_) => None,
             PlatformInput::MouseExited(_) => None,
             PlatformInput::ScrollWheel(_) => None,

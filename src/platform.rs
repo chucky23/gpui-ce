@@ -304,6 +304,10 @@ pub(crate) trait Platform: 'static {
     fn path_for_auxiliary_executable(&self, name: &str) -> Result<PathBuf>;
 
     fn set_cursor_style(&self, style: CursorStyle);
+    fn hide_cursor_until_mouse_moves(&self) {}
+    fn is_cursor_visible(&self) -> bool {
+        true
+    }
     fn should_auto_hide_scrollbars(&self) -> bool;
 
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]

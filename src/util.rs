@@ -193,6 +193,13 @@ pub(crate) type TypeIdHashMap<V> =
     std::collections::HashMap<std::any::TypeId, V, TypeIdHashBuilder>;
 pub(crate) type TypeIdHashSet = std::collections::HashSet<std::any::TypeId, TypeIdHashBuilder>;
 
+#[allow(dead_code)]
+#[track_caller]
+pub(crate) fn log_err<E: std::fmt::Display>(error: &E) {
+    let location = std::panic::Location::caller();
+    log::error!("{}:{}: {error}", location.file(), location.line());
+}
+
 #[cfg(test)]
 mod tests {
     use crate::TestAppContext;

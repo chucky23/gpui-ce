@@ -151,6 +151,10 @@ unsafe fn build_classes() {
                 reset_cursor_rects as extern "C" fn(&'static AnyObject, Sel),
             );
             decl.add_method(
+                sel!(pressureChangeWithEvent:),
+                handle_view_event as extern "C" fn(&'static AnyObject, Sel, Id),
+            );
+            decl.add_method(
                 sel!(mouseExited:),
                 handle_view_event as extern "C" fn(&'static AnyObject, Sel, Id),
             );
@@ -794,6 +798,7 @@ struct MacWindowState {
     fullscreen_restore_bounds: Bounds<Pixels>,
     simple_fullscreen_state: Option<SimpleFullscreenState>,
     cursor_style: CursorStyle,
+    cursor_visible: Arc<AtomicBool>,
     sheet_parent: Option<Id>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -1108,6 +1113,7 @@ impl MacWindow {
         }: WindowParams,
         executor: ForegroundExecutor,
         renderer_context: renderer::Context,
+        cursor_visible: Arc<AtomicBool>,
     ) -> Self {
         autoreleasepool(|_| unsafe {
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
@@ -1244,6 +1250,7 @@ impl MacWindow {
                 fullscreen_restore_bounds: Bounds::default(),
                 simple_fullscreen_state: None,
                 cursor_style: CursorStyle::Arrow,
+                cursor_visible,
                 sheet_parent: None,
                 move_tab_to_new_window_callback: None,
                 merge_all_windows_callback: None,
@@ -2533,9 +2540,9 @@ fn frame_trace_input_metadata(
         PlatformInput::ModifiersChanged(_) => (Kind::ModifiersChanged, Phase::Moved),
         PlatformInput::MouseDown(_) => (Kind::PointerDown, Phase::Started),
         PlatformInput::MouseUp(_) => (Kind::PointerUp, Phase::Ended),
-        PlatformInput::MouseMove(_) | PlatformInput::MouseExited(_) => {
-            (Kind::PointerMove, Phase::Moved)
-        }
+        PlatformInput::MouseMove(_)
+        | PlatformInput::MouseExited(_)
+        | PlatformInput::MousePressure(_) => (Kind::PointerMove, Phase::Moved),
         PlatformInput::ScrollWheel(event) => (Kind::Scroll, touch_phase(event.touch_phase)),
         PlatformInput::Magnify(event) => (Kind::Magnify, touch_phase(event.touch_phase)),
         PlatformInput::Rotate(event) => (Kind::Rotate, touch_phase(event.touch_phase)),
@@ -2696,6 +2703,9 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: Id) {
     let event = unsafe { PlatformInput::from_native(native_event, Some(window_height)) };
 
     if let Some(mut event) = event {
+        if matches!(event, PlatformInput::MouseMove(_)) {
+            lock.cursor_visible.store(true, Ordering::Release);
+        }
         lock.arm_idle_wake();
         #[cfg(feature = "frame-trace")]
         let frame_trace_input_sequence_id =

@@ -57,7 +57,10 @@ use std::{
     ptr,
     rc::Rc,
     slice, str,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use strum::IntoEnumIterator;
 use util::{
@@ -301,6 +304,7 @@ pub(crate) struct MacPlatformState {
     text_hash_pasteboard_type: Retained<NSString>,
     metadata_pasteboard_type: Retained<NSString>,
     haptics: MacHaptics,
+    cursor_visible: Arc<AtomicBool>,
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
     on_system_wake: Option<Box<dyn FnMut()>>,
@@ -345,7 +349,14 @@ impl MacPlatform {
         let text_system = Arc::new(crate::MacTextSystem::new());
 
         #[cfg(not(feature = "font-kit"))]
-        let text_system = Arc::new(crate::NoopTextSystem::new());
+        let text_system = {
+            if !headless {
+                log::warn!(
+                    "gpui was compiled without the `font-kit` feature; falling back to NoopTextSystem, text will not render"
+                );
+            }
+            Arc::new(crate::NoopTextSystem::new())
+        };
 
         let keyboard_layout = MacKeyboardLayout::new();
         let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
@@ -364,6 +375,7 @@ impl MacPlatform {
             text_hash_pasteboard_type: ns_string("zed-text-hash"),
             metadata_pasteboard_type: ns_string("zed-metadata"),
             haptics: MacHaptics::new(headless),
+            cursor_visible: Arc::new(AtomicBool::new(true)),
             reopen: None,
             quit: None,
             menu_command: None,
@@ -796,12 +808,16 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
-        let renderer_context = self.0.lock().renderer_context.clone();
+        let (renderer_context, cursor_visible) = {
+            let state = self.0.lock();
+            (state.renderer_context.clone(), state.cursor_visible.clone())
+        };
         Ok(Box::new(MacWindow::open(
             handle,
             options,
             self.foreground_executor(),
             renderer_context,
+            cursor_visible,
         )))
     }
 
@@ -1223,6 +1239,17 @@ impl Platform for MacPlatform {
             }
             super::window::set_active_window_cursor_style(style);
         }
+    }
+
+    fn hide_cursor_until_mouse_moves(&self) {
+        let state = self.0.lock();
+        if state.cursor_visible.swap(false, Ordering::AcqRel) {
+            objc2_app_kit::NSCursor::setHiddenUntilMouseMoves(true);
+        }
+    }
+
+    fn is_cursor_visible(&self) -> bool {
+        self.0.lock().cursor_visible.load(Ordering::Acquire)
     }
 
     fn should_auto_hide_scrollbars(&self) -> bool {

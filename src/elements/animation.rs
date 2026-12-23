@@ -1,10 +1,12 @@
 use std::{
+    cell::Cell,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 use crate::{
-    AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, Window,
+    AnyElement, App, Element, ElementId, GlobalElementId, InspectorElementId, IntoElement,
+    ParentElement, Window,
 };
 
 pub use easing::*;
@@ -17,8 +19,12 @@ pub struct Animation {
     pub duration: Duration,
     /// Whether to repeat this animation when it finishes
     pub oneshot: bool,
+    /// Whether this repeating animation synchronizes its phase with [`App`]'s shared animation epoch.
+    pub synced: bool,
+    /// Optional frame rate cap for this animation in frames per second.
+    pub max_fps: Option<f32>,
     /// A function that takes a delta between 0 and 1 and returns a new delta
-    /// between 0 and 1 based on the given easing function.
+    /// based on the given easing function.
     pub easing: Rc<dyn Fn(f32) -> f32>,
 }
 
@@ -29,6 +35,8 @@ impl Animation {
         Self {
             duration,
             oneshot: true,
+            synced: false,
+            max_fps: None,
             easing: Rc::new(linear),
         }
     }
@@ -39,9 +47,21 @@ impl Animation {
         self
     }
 
+    /// Set the animation to loop in sync with other synced animations sharing the same duration.
+    pub fn repeat_synced(mut self) -> Self {
+        self.oneshot = false;
+        self.synced = true;
+        self
+    }
+
+    /// Limits how frequently this animation requests redraws, in frames per second.
+    pub fn with_max_fps(mut self, max_fps: f32) -> Self {
+        self.max_fps = Some(max_fps);
+        self
+    }
+
     /// Set the easing function to use for this animation.
-    /// The easing function will take a time delta between 0 and 1 and return a new delta
-    /// between 0 and 1
+    /// The easing function will take a time delta between 0 and 1 and return a new delta.
     pub fn with_easing(mut self, easing: impl Fn(f32) -> f32 + 'static) -> Self {
         self.easing = Rc::new(easing);
         self
@@ -106,6 +126,15 @@ impl<E> AnimationElement<E> {
     }
 }
 
+impl<E: ParentElement> ParentElement for AnimationElement<E> {
+    fn extend(&mut self, elements: impl IntoIterator<Item = AnyElement>) {
+        let Some(element) = &mut self.element else {
+            return;
+        };
+        element.extend(elements);
+    }
+}
+
 impl<E: IntoElement + 'static> IntoElement for AnimationElement<E> {
     type Element = AnimationElement<E>;
 
@@ -119,6 +148,7 @@ struct AnimationState {
     #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     virtual_start: Option<Duration>,
     animation_ix: usize,
+    delayed_frame_pending: Rc<Cell<bool>>,
 }
 
 impl<E: IntoElement + 'static> Element for AnimationElement<E> {
@@ -146,20 +176,37 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                 #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
                 virtual_start: window.testing_animation_clock(),
                 animation_ix: 0,
+                delayed_frame_pending: Rc::new(Cell::new(false)),
             });
 
             #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
-            let reduced_motion = window.testing_reduced_motion();
+            let testing_reduced = window.testing_reduced_motion();
             #[cfg(not(any(test, feature = "test-support", feature = "testing-hooks")))]
-            let reduced_motion = false;
+            let testing_reduced = false;
 
-            let (animation_ix, delta, done) = if reduced_motion {
+            let (animation_ix, delta, done) = if cx.reduce_motion() || testing_reduced {
                 let last_index = self.animations.len().saturating_sub(1);
                 state.animation_ix = last_index;
-                (last_index, 1.0, true)
+                // Сохраняем историческое поведение `testing_reduced_motion` (`delta = 1.0`),
+                // а для `App::reduce_motion()` фиксируем циклические анимации в начальной фазе `0.0`.
+                let delta = if self.animations[last_index].oneshot || testing_reduced {
+                    1.0
+                } else {
+                    0.0
+                };
+                (last_index, delta, true)
             } else {
                 let animation_ix = state.animation_ix;
-                let elapsed = {
+                let duration = self.animations[animation_ix].duration;
+                let elapsed = if self.animations[animation_ix].synced && !duration.is_zero() {
+                    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+                    let since_epoch = window
+                        .testing_animation_clock()
+                        .unwrap_or_else(|| cx.synced_animation_epoch.elapsed());
+                    #[cfg(not(any(test, feature = "test-support", feature = "testing-hooks")))]
+                    let since_epoch = cx.synced_animation_epoch.elapsed();
+                    Duration::from_nanos((since_epoch.as_nanos() % duration.as_nanos()) as u64)
+                } else {
                     #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
                     {
                         if let Some(virtual_now) = window.testing_animation_clock() {
@@ -174,7 +221,6 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
                         state.start.elapsed()
                     }
                 };
-                let duration = self.animations[animation_ix].duration;
                 let mut delta = if duration.is_zero() {
                     1.0
                 } else {
@@ -203,16 +249,30 @@ impl<E: IntoElement + 'static> Element for AnimationElement<E> {
             };
             let delta = (self.animations[animation_ix].easing)(delta);
 
-            debug_assert!(
-                (0.0..=1.0).contains(&delta),
-                "delta should always be between 0 and 1"
-            );
+            debug_assert!(delta.is_finite(), "animated value should be finite");
 
             let element = self.element.take().expect("should only be called once");
             let mut element = (self.animator)(element, animation_ix, delta).into_any_element();
 
             if !done {
-                window.request_animation_frame();
+                match self.animations[animation_ix].max_fps {
+                    Some(max_fps) if max_fps.is_finite() && max_fps > 0.0 => {
+                        if !state.delayed_frame_pending.get() {
+                            state.delayed_frame_pending.set(true);
+                            let delayed_frame_pending = state.delayed_frame_pending.clone();
+                            let view = window.current_view();
+                            let interval = Duration::from_secs_f32(1.0 / max_fps);
+                            window
+                                .spawn(cx, async move |cx| {
+                                    cx.background_executor().timer(interval).await;
+                                    delayed_frame_pending.set(false);
+                                    cx.update(move |_, cx| cx.notify(view)).ok();
+                                })
+                                .detach();
+                        }
+                    }
+                    _ => window.request_animation_frame(),
+                }
                 #[cfg(feature = "testing-hooks")]
                 window.next_frame.testing_active_animations.push((
                     format!("{:?}", self.id),

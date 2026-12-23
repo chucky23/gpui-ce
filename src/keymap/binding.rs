@@ -1,10 +1,60 @@
-use std::rc::Rc;
+use std::{any::TypeId, rc::Rc};
 
 use crate::{
     Action, AsKeystroke, DummyKeyboardMapper, InvalidKeystrokeError, KeyBindingContextPredicate,
     KeybindingKeystroke, Keystroke, PlatformKeyboardMapper, SharedString,
 };
+use collections::HashMap;
 use smallvec::SmallVec;
+
+/// A fluent builder for collecting multiple keybindings across actions and emitting them for a context.
+#[derive(Default)]
+pub struct ActionBindingCollection {
+    entries: HashMap<TypeId, ActionBindingEntry>,
+}
+
+#[derive(Debug)]
+struct ActionBindingEntry {
+    action: Box<dyn Action>,
+    keystrokes: Vec<SharedString>,
+}
+
+impl ActionBindingCollection {
+    /// Registers a keystroke sequence for the given default-constructible action.
+    pub fn with<A: Action + Default>(mut self, keystrokes: impl Into<SharedString>) -> Self {
+        let action_id = TypeId::of::<A>();
+        let entry = self
+            .entries
+            .entry(action_id)
+            .or_insert_with(|| ActionBindingEntry {
+                action: Box::new(A::default()),
+                keystrokes: Vec::with_capacity(5),
+            });
+        entry.keystrokes.push(keystrokes.into());
+        self
+    }
+
+    /// Converts all collected entries into [`KeyBinding`] values scoped to `context`.
+    pub fn as_keybindings(&self, context: Option<&str>) -> impl Iterator<Item = KeyBinding> {
+        let context_predicate =
+            context.map(|context| KeyBindingContextPredicate::parse(context).unwrap().into());
+        self.entries.values().flat_map(move |entry| {
+            let action = &entry.action;
+            let context_predicate = context_predicate.clone();
+            entry.keystrokes.iter().map(move |keystrokes| {
+                KeyBinding::load(
+                    keystrokes.as_str(),
+                    action.boxed_clone(),
+                    context_predicate.clone(),
+                    false,
+                    None,
+                    &DummyKeyboardMapper,
+                )
+                .expect("failed to load keybinding")
+            })
+        })
+    }
+}
 
 /// A keybinding and its associated metadata, from the keymap.
 pub struct KeyBinding {

@@ -54,6 +54,26 @@ impl fmt::Debug for Rgba {
 }
 
 impl Rgba {
+    /// Returns a new [`Rgba`] with the alpha channel set to `a`, clamped to `0.0..=1.0`.
+    pub fn alpha(&self, a: f32) -> Self {
+        Rgba {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: a.clamp(0., 1.),
+        }
+    }
+
+    /// Returns a new [`Rgba`] with the alpha channel multiplied by `factor`, clamped to `0.0..=1.0`.
+    pub fn opacity(&self, factor: f32) -> Self {
+        Rgba {
+            r: self.r,
+            g: self.g,
+            b: self.b,
+            a: self.a * factor.clamp(0., 1.),
+        }
+    }
+
     /// Create a new [`Rgba`] color by blending this and another color together
     pub fn blend(&self, other: Rgba) -> Self {
         if other.a >= 1.0 {
@@ -333,7 +353,7 @@ impl Display for Hsla {
 }
 
 /// Construct an [`Hsla`] object from plain values
-pub fn hsla(h: f32, s: f32, l: f32, a: f32) -> Hsla {
+pub const fn hsla(h: f32, s: f32, l: f32, a: f32) -> Hsla {
     Hsla {
         h: h.clamp(0., 1.),
         s: s.clamp(0., 1.),
@@ -373,7 +393,7 @@ pub const fn transparent_white() -> Hsla {
 }
 
 /// Opaque grey in [`Hsla`], values will be clamped to the range [0, 1]
-pub fn opaque_grey(lightness: f32, opacity: f32) -> Hsla {
+pub const fn opaque_grey(lightness: f32, opacity: f32) -> Hsla {
     Hsla {
         h: 0.,
         s: 0.,
@@ -807,7 +827,54 @@ impl LinearColorStop {
     }
 }
 
+/// The decoded kind of a [`Background`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum BackgroundKind {
+    /// A solid color fill.
+    Solid(Hsla),
+    /// A linear gradient fill with an angle in degrees and two color stops.
+    LinearGradient {
+        /// The gradient direction angle in degrees.
+        angle: f32,
+        /// The gradient's start and end color stops.
+        stops: [LinearColorStop; 2],
+    },
+    /// A diagonal slash pattern fill.
+    PatternSlash {
+        /// The color of the slash pattern.
+        color: Hsla,
+        /// The width of each slash.
+        width: f32,
+        /// The interval between slashes.
+        interval: f32,
+    },
+}
+
 impl Background {
+    /// Returns the decoded [`BackgroundKind`] of this background.
+    pub fn kind(&self) -> BackgroundKind {
+        match self.tag {
+            BackgroundTag::Solid => BackgroundKind::Solid(self.solid),
+            BackgroundTag::LinearGradient => BackgroundKind::LinearGradient {
+                angle: self.gradient_angle_or_pattern_height,
+                stops: self.colors,
+            },
+            BackgroundTag::PatternSlash => {
+                let packed = self.gradient_angle_or_pattern_height;
+                BackgroundKind::PatternSlash {
+                    color: self.solid,
+                    width: (packed / 0xFFFF as f32).floor() / 255.0,
+                    interval: packed.rem_euclid(0xFFFF as f32) / 255.0,
+                }
+            }
+        }
+    }
+
+    /// Returns the color space used for gradient interpolation.
+    pub fn interpolation_space(&self) -> ColorSpace {
+        self.color_space
+    }
+
     /// Use specified color space for color interpolation.
     ///
     /// <https://developer.mozilla.org/en-US/docs/Web/CSS/color-interpolation-method>

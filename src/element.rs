@@ -176,6 +176,33 @@ pub trait ParentElement {
     }
 }
 
+/// A typed variant of [`ParentElement`] for containers that accept only a specific child type.
+pub trait ParentElementTyped {
+    /// The concrete child type accepted by this container.
+    type Child;
+
+    /// Extend this element's children with the given typed child elements.
+    fn extend(&mut self, elements: impl IntoIterator<Item = Self::Child>);
+
+    /// Add a single typed child element to this element.
+    fn child(mut self, child: Self::Child) -> Self
+    where
+        Self: Sized,
+    {
+        self.extend(std::iter::once(child));
+        self
+    }
+
+    /// Add multiple typed child elements to this element.
+    fn children(mut self, children: impl IntoIterator<Item = Self::Child>) -> Self
+    where
+        Self: Sized,
+    {
+        self.extend(children);
+        self
+    }
+}
+
 /// An element for rendering components. An implementation detail of the [`IntoElement`] derive macro
 /// for [`RenderOnce`]
 #[doc(hidden)]
@@ -339,6 +366,54 @@ enum ElementDrawPhase<RequestLayoutState, PrepaintState> {
     Painted,
 }
 
+impl<RequestLayoutState, PrepaintState> fmt::Debug
+    for ElementDrawPhase<RequestLayoutState, PrepaintState>
+{
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Start => f.write_str("Start"),
+            Self::RequestLayout {
+                layout_id,
+                global_id,
+                inspector_id,
+                ..
+            } => f
+                .debug_struct("RequestLayout")
+                .field("layout_id", layout_id)
+                .field("global_id", global_id)
+                .field("inspector_id", inspector_id)
+                .finish_non_exhaustive(),
+            Self::LayoutComputed {
+                layout_id,
+                global_id,
+                inspector_id,
+                available_space,
+                ..
+            } => f
+                .debug_struct("LayoutComputed")
+                .field("layout_id", layout_id)
+                .field("global_id", global_id)
+                .field("inspector_id", inspector_id)
+                .field("available_space", available_space)
+                .finish_non_exhaustive(),
+            Self::Prepaint {
+                node_id,
+                global_id,
+                inspector_id,
+                bounds,
+                ..
+            } => f
+                .debug_struct("Prepaint")
+                .field("node_id", node_id)
+                .field("global_id", global_id)
+                .field("inspector_id", inspector_id)
+                .field("bounds", bounds)
+                .finish_non_exhaustive(),
+            Self::Painted => f.write_str("Painted"),
+        }
+    }
+}
+
 /// A wrapper around an implementer of [`Element`] that allows it to be drawn in a window.
 impl<E: Element> Drawable<E> {
     pub(crate) fn new(element: E) -> Self {
@@ -440,10 +515,11 @@ impl<E: Element> Drawable<E> {
                     prepaint,
                 };
             }
-            _ => panic!("must call request_layout before prepaint"),
+            phase => panic!("must call request_layout before prepaint, current phase: {phase:?}"),
         }
     }
 
+    #[track_caller]
     pub(crate) fn paint(
         &mut self,
         window: &mut Window,
@@ -482,7 +558,7 @@ impl<E: Element> Drawable<E> {
                 self.phase = ElementDrawPhase::Painted;
                 (request_layout, prepaint)
             }
-            _ => panic!("must call prepaint before paint"),
+            phase => panic!("must call prepaint before paint, current phase: {phase:?}"),
         }
     }
 
@@ -611,6 +687,7 @@ impl AnyElement {
     }
 
     /// Paints the element stored in this `AnyElement`.
+    #[track_caller]
     pub fn paint(&mut self, window: &mut Window, cx: &mut App) {
         self.0.paint(window, cx);
     }

@@ -3,23 +3,23 @@ use crate::Inspector;
 use crate::{
     Action, AnyDrag, AnyElement, AnyImageCache, AnyTooltip, AnyView, App, AppContext, Arena, Asset,
     AsyncWindowContext, AvailableSpace, Background, BorderStyle, Bounds, BoxShadow, Capslock,
-    Context, Corners, CursorStyle, Decorations, DevicePixels, DispatchActionListener,
-    DispatchNodeId, DispatchTree, DisplayId, Edges, Effect, Entity, EntityId, EventEmitter,
-    FileDropEvent, FontId, FramePresentationSample, Global, GlobalElementId, GlyphId, GpuSpecs,
-    Hsla, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke,
-    KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite,
-    MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels,
-    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
-    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, RasterCacheHandle,
-    RasterCacheStats, RasterCompositorPresentationSample, RasterTileKey, RasterTileLookup,
-    RasterTileRevision, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
-    Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
-    ScaledPixels, Scene, Shadow, SharedString, Size, StrikethroughStyle, Style, SubscriberSet,
-    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
-    TextStyle, TextStyleRefinement, TransformationMatrix, Underline, UnderlineStyle,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
-    WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, px, rems, size,
-    transparent_black,
+    Context, Corners, CursorHideMode, CursorStyle, Decorations, DeferredPriorityStack,
+    DevicePixels, DispatchActionListener, DispatchNodeId, DispatchTree, DisplayId, Edges, Effect,
+    Entity, EntityId, EventEmitter, FileDropEvent, FontId, FramePresentationSample, Global,
+    GlobalElementId, GlyphId, GpuSpecs, Hsla, InputHandler, IsZero, KeyBinding, KeyContext,
+    KeyDownEvent, KeyEvent, Keystroke, KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers,
+    ModifiersChangedEvent, MonochromeSprite, MouseButton, MouseDownEvent, MouseEvent,
+    MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformInputHandler, PlatformWindow, Point, PolychromeSprite, Priority, PromptButton,
+    PromptLevel, Quad, RasterCacheHandle, RasterCacheStats, RasterCompositorPresentationSample,
+    RasterTileKey, RasterTileLookup, RasterTileRevision, Render, RenderGlyphParams, RenderImage,
+    RenderImageParams, RenderSvgParams, Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR,
+    SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow, SharedString, Size,
+    StrikethroughStyle, Style, SubscriberSet, Subscription, SystemWindowTab,
+    SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextStyle, TextStyleRefinement,
+    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControls, WindowDecorations, WindowOptions, WindowParams, WindowTextSystem,
+    point, prelude::*, px, rems, size, transparent_black,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
@@ -557,8 +557,28 @@ impl HitboxId {
     /// `ScrollWheelEvent`, this is typically what you want when determining whether to handle mouse
     /// events or paint hover styles.
     ///
+    /// Returns `false` when the last input modality was keyboard so keyboard navigation
+    /// suppresses hover highlights, unless this hitbox currently captures the pointer.
+    ///
     /// See [`Hitbox::is_hovered`] for details.
     pub fn is_hovered(self, window: &Window) -> bool {
+        if window.captured_hitbox == Some(self) {
+            return true;
+        }
+        if window.last_input_was_keyboard() {
+            return false;
+        }
+        self.hit_test(window)
+    }
+
+    pub(crate) fn is_hovered_ignoring_last_input(self, window: &Window) -> bool {
+        if window.captured_hitbox == Some(self) {
+            return true;
+        }
+        self.hit_test(window)
+    }
+
+    fn hit_test(self, window: &Window) -> bool {
         let hit_test = &window.mouse_hit_test;
         for id in hit_test.ids.iter().take(hit_test.hover_hitbox_count) {
             if self == *id {
@@ -721,6 +741,7 @@ pub(crate) struct DeferredDraw {
     text_style_stack: Vec<TextStyleRefinement>,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
+    content_mask: Option<ContentMask<Pixels>>,
     prepaint_range: Range<PrepaintStateIndex>,
     paint_range: Range<PaintIndex>,
 }
@@ -921,9 +942,11 @@ impl Frame {
             .rev()
             .fold_while(None, |style, request| match request.hitbox_id {
                 None => Done(Some(request.style)),
-                Some(hitbox_id) => Continue(
-                    style.or_else(|| hitbox_id.is_hovered(window).then_some(request.style)),
-                ),
+                Some(hitbox_id) => Continue(style.or_else(|| {
+                    hitbox_id
+                        .is_hovered_ignoring_last_input(window)
+                        .then_some(request.style)
+                })),
             })
             .into_inner()
     }
@@ -1018,6 +1041,7 @@ pub struct Window {
     default_prevented: bool,
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
+    captured_hitbox: Option<HitboxId>,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1530,6 +1554,7 @@ impl Window {
             default_prevented: true,
             mouse_position,
             mouse_hit_test: HitTest::default(),
+            captured_hitbox: None,
             modifiers,
             capslock,
             scale_factor,
@@ -2445,12 +2470,35 @@ impl Window {
     }
 
     /// Determine whether the given action is available along the dispatch path to the currently focused element.
-    pub fn is_action_available(&self, action: &dyn Action, cx: &mut App) -> bool {
+    pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {
         let node_id =
             self.focus_node_id_in_rendered_frame(self.focused(cx).map(|handle| handle.id));
         self.rendered_frame
             .dispatch_tree
             .is_action_available(action, node_id)
+    }
+
+    /// Determine whether the given action is available along the dispatch path to `focus_handle`.
+    pub fn is_action_available_in(&self, action: &dyn Action, focus_handle: &FocusHandle) -> bool {
+        let node_id = self.focus_node_id_in_rendered_frame(Some(focus_handle.id));
+        self.rendered_frame
+            .dispatch_tree
+            .is_action_available(action, node_id)
+    }
+
+    /// Captures pointer hover/hit-test state for `hitbox_id` until [`Self::release_pointer`] or `MouseUp`.
+    pub fn capture_pointer(&mut self, hitbox_id: HitboxId) {
+        self.captured_hitbox = Some(hitbox_id);
+    }
+
+    /// Releases any active pointer capture set via [`Self::capture_pointer`].
+    pub fn release_pointer(&mut self) {
+        self.captured_hitbox = None;
+    }
+
+    /// Returns the hitbox currently capturing the pointer, if any.
+    pub fn captured_hitbox(&self) -> Option<HitboxId> {
+        self.captured_hitbox
     }
 
     /// The position of the mouse relative to the window.
@@ -2716,8 +2764,15 @@ impl Window {
             }
         };
 
-        // Layout all root elements.
+        // Layout all root elements. Like the root element on the web, auto-sized roots stretch
+        // to fill the window viewport while explicit dimensions are preserved.
+        let scale_factor = self.scale_factor();
         let mut root_element = self.root.as_ref().unwrap().clone().into_any();
+        let root_layout_id = root_element.request_layout(self, cx);
+        self.layout_engine
+            .as_mut()
+            .unwrap()
+            .stretch_auto_size_to_fill(root_layout_id, root_size, scale_factor);
         root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -2733,6 +2788,11 @@ impl Window {
         let mut tooltip_element = None;
         if let Some(prompt) = self.prompt.take() {
             let mut element = prompt.view.any_view().into_any();
+            let prompt_layout_id = element.request_layout(self, cx);
+            self.layout_engine
+                .as_mut()
+                .unwrap()
+                .stretch_auto_size_to_fill(prompt_layout_id, root_size, scale_factor);
             element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
             prompt_element = Some(element);
             self.prompt = Some(prompt);
@@ -2869,7 +2929,15 @@ impl Window {
             traversal_order.sort_by_key(|ix| self.next_frame.deferred_draws[*ix].priority);
 
             for deferred_draw_ix in traversal_order {
-                let (element, parent_node, current_view, absolute_offset, prepaint_range) = {
+                let (
+                    element,
+                    parent_node,
+                    current_view,
+                    absolute_offset,
+                    content_mask,
+                    priority,
+                    prepaint_range,
+                ) = {
                     let deferred_draw = &mut self.next_frame.deferred_draws[deferred_draw_ix];
                     self.element_id_stack
                         .clone_from(&deferred_draw.element_id_stack);
@@ -2880,16 +2948,23 @@ impl Window {
                         deferred_draw.parent_node,
                         deferred_draw.current_view,
                         deferred_draw.absolute_offset,
+                        deferred_draw.content_mask,
+                        deferred_draw.priority,
                         deferred_draw.prepaint_range.clone(),
                     )
                 };
                 self.next_frame.dispatch_tree.set_active_node(parent_node);
+                cx.default_global::<DeferredPriorityStack>()
+                    .0
+                    .push(priority);
 
                 let prepaint_start = self.prepaint_index();
                 if let Some(mut element) = element {
                     self.with_rendered_view(current_view, |window| {
                         window.with_absolute_element_offset(absolute_offset, |window| {
-                            element.prepaint(window, cx)
+                            window.with_content_mask(content_mask, |window| {
+                                element.prepaint(window, cx)
+                            })
                         });
                     });
                     self.next_frame.deferred_draws[deferred_draw_ix].element = Some(element);
@@ -2899,6 +2974,7 @@ impl Window {
                 let prepaint_end = self.prepaint_index();
                 self.next_frame.deferred_draws[deferred_draw_ix].prepaint_range =
                     prepaint_start..prepaint_end;
+                cx.default_global::<DeferredPriorityStack>().0.pop();
             }
 
             self.element_id_stack.clear();
@@ -2921,8 +2997,11 @@ impl Window {
 
             let paint_start = self.paint_index();
             if let Some(element) = deferred_draw.element.as_mut() {
+                let content_mask = deferred_draw.content_mask;
                 self.with_rendered_view(deferred_draw.current_view, |window| {
-                    element.paint(window, cx);
+                    window.with_content_mask(content_mask, |window| {
+                        element.paint(window, cx);
+                    });
                 })
             } else {
                 self.reuse_paint(deferred_draw.paint_range.clone());
@@ -2986,6 +3065,7 @@ impl Window {
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     priority: deferred_draw.priority,
+                    content_mask: deferred_draw.content_mask,
                     element: None,
                     absolute_offset: deferred_draw.absolute_offset,
                     prepaint_range: deferred_draw.prepaint_range.clone(),
@@ -3511,6 +3591,18 @@ impl Window {
         absolute_offset: Point<Pixels>,
         priority: usize,
     ) {
+        self.defer_draw_with_mask(element, absolute_offset, priority, None);
+    }
+
+    /// Defers the drawing of the given element with an optional [`ContentMask`] applied during
+    /// both prepaint and paint.
+    pub fn defer_draw_with_mask(
+        &mut self,
+        element: AnyElement,
+        absolute_offset: Point<Pixels>,
+        priority: usize,
+        content_mask: Option<ContentMask<Pixels>>,
+    ) {
         self.invalidator.debug_assert_prepaint();
         let parent_node = self.next_frame.dispatch_tree.active_node_id().unwrap();
         self.next_frame.deferred_draws.push(DeferredDraw {
@@ -3521,6 +3613,7 @@ impl Window {
             priority,
             element: Some(element),
             absolute_offset,
+            content_mask,
             prepaint_range: PrepaintStateIndex::default()..PrepaintStateIndex::default(),
             paint_range: PaintIndex::default()..PaintIndex::default(),
         });
@@ -4480,14 +4573,23 @@ impl Window {
     pub fn dispatch_event(&mut self, event: PlatformInput, cx: &mut App) -> DispatchEventResult {
         self.last_input_timestamp.set(Instant::now());
 
-        // Track whether this input was keyboard-based for focus-visible styling
+        // Track input modality for focus-visible styling and hover suppression.
+        let old_modality = self.last_input_modality;
         self.last_input_modality = match &event {
-            PlatformInput::KeyDown(_) | PlatformInput::ModifiersChanged(_) => {
-                InputModality::Keyboard
-            }
-            PlatformInput::MouseDown(e) if e.is_focusing() => InputModality::Mouse,
+            PlatformInput::KeyDown(_) => InputModality::Keyboard,
+            PlatformInput::MouseMove(_)
+            | PlatformInput::MouseDown(_)
+            | PlatformInput::MouseUp(_)
+            | PlatformInput::MousePressure(_)
+            | PlatformInput::ScrollWheel(_)
+            | PlatformInput::Magnify(_)
+            | PlatformInput::Rotate(_)
+            | PlatformInput::FileDrop(_) => InputModality::Mouse,
             _ => self.last_input_modality,
         };
+        if self.last_input_modality != old_modality {
+            self.refresh();
+        }
 
         // Handlers may set this to false by calling `stop_propagation`.
         cx.propagate_event = true;
@@ -4511,6 +4613,11 @@ impl Window {
                 self.mouse_position = mouse_up.position;
                 self.modifiers = mouse_up.modifiers;
                 PlatformInput::MouseUp(mouse_up)
+            }
+            PlatformInput::MousePressure(mouse_pressure) => {
+                self.mouse_position = mouse_pressure.position;
+                self.modifiers = mouse_pressure.modifiers;
+                PlatformInput::MousePressure(mouse_pressure)
             }
             PlatformInput::MouseExited(mouse_exited) => {
                 self.modifiers = mouse_exited.modifiers;
@@ -4633,6 +4740,10 @@ impl Window {
 
         self.rendered_frame.mouse_listeners = mouse_listeners;
 
+        if event.is::<MouseUpEvent>() && self.captured_hitbox.is_some() {
+            self.captured_hitbox = None;
+        }
+
         if cx.has_active_drag() {
             if event.is::<MouseMoveEvent>() {
                 // If this was a mouse move event, redraw the window so that the
@@ -4690,6 +4801,14 @@ impl Window {
         } else if let Some(key_down_event) = event.downcast_ref::<KeyDownEvent>() {
             self.pending_modifier.saw_other_input = true;
             keystroke = Some(key_down_event.keystroke.clone());
+            if key_down_event.keystroke.key_char.is_some()
+                && matches!(
+                    cx.cursor_hide_mode,
+                    CursorHideMode::OnTyping | CursorHideMode::OnTypingAndAction
+                )
+            {
+                cx.platform.hide_cursor_until_mouse_moves();
+            }
         }
 
         let Some(keystroke) = keystroke else {
@@ -4983,6 +5102,22 @@ impl Window {
     }
 
     fn dispatch_action_on_node(
+        &mut self,
+        node_id: DispatchNodeId,
+        action: &dyn Action,
+        cx: &mut App,
+    ) {
+        self.dispatch_action_on_node_inner(node_id, action, cx);
+
+        if !cx.propagate_event
+            && cx.cursor_hide_mode == CursorHideMode::OnTypingAndAction
+            && self.last_input_was_keyboard()
+        {
+            cx.platform.hide_cursor_until_mouse_moves();
+        }
+    }
+
+    fn dispatch_action_on_node_inner(
         &mut self,
         node_id: DispatchNodeId,
         action: &dyn Action,
@@ -8165,5 +8300,205 @@ mod tests {
             assert!(window.focused(cx).is_none());
         });
         let _ = window;
+    }
+
+    #[gpui::test]
+    fn test_disabled_aux_click_prepaint_pointer_capture_and_deferred_api(cx: &mut TestAppContext) {
+        use crate::{
+            Background, BackgroundKind, ClickEvent, ContentMask, EventEmitter, MouseClickEvent,
+            MouseUpEvent, Rgba, StatefulInteractiveElement, deferred, rgba,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        actions!(batch7b_tests, [Batch7bAction]);
+
+        struct CounterEvent(usize);
+        struct Emitter;
+        impl EventEmitter<CounterEvent> for Emitter {}
+
+        struct View {
+            focus: FocusHandle,
+            enabled_clicks: Arc<AtomicUsize>,
+            aux_clicks: Arc<AtomicUsize>,
+            disabled_clicks: Arc<AtomicUsize>,
+            prepaint_width: Arc<AtomicUsize>,
+            captured_hitbox: Arc<std::sync::Mutex<Option<HitboxId>>>,
+        }
+
+        impl Render for View {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let enabled_clicks = self.enabled_clicks.clone();
+                let aux_clicks = self.aux_clicks.clone();
+                let disabled_clicks = self.disabled_clicks.clone();
+                let prepaint_width = self.prepaint_width.clone();
+                let captured_hitbox = self.captured_hitbox.clone();
+
+                let mut disabled_node = accesskit::Node::new(accesskit::Role::Button);
+                disabled_node.set_label("Disabled");
+
+                div()
+                    .track_focus(&self.focus)
+                    .on_action(|_: &Batch7bAction, _, _| {})
+                    .child(
+                        div()
+                            .id("enabled-btn")
+                            .w(px(60.))
+                            .h(px(30.))
+                            .on_prepaint(move |prepaint, _, _| {
+                                prepaint_width
+                                    .store(prepaint.bounds.size.width.0 as usize, Ordering::SeqCst);
+                            })
+                            .on_click(move |_, _, _| {
+                                enabled_clicks.fetch_add(1, Ordering::SeqCst);
+                            })
+                            .on_aux_click(move |event, _, _| {
+                                if let ClickEvent::Mouse(MouseClickEvent { down, .. }) = event
+                                    && down.button == MouseButton::Middle
+                                {
+                                    aux_clicks.fetch_add(1, Ordering::SeqCst);
+                                }
+                            })
+                            .on_mouse_down_all(move |event, phase, hitbox, window, _| {
+                                if phase == DispatchPhase::Capture
+                                    && event.button == MouseButton::Right
+                                    && hitbox.is_hovered(window)
+                                {
+                                    window.capture_pointer(hitbox.id);
+                                    *captured_hitbox.lock().unwrap() = window.captured_hitbox();
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("disabled-btn")
+                            .w(px(60.))
+                            .h(px(30.))
+                            .disabled(true)
+                            .disabled_style(|s| s.opacity(0.5))
+                            .accessibility(disabled_node)
+                            .on_click(move |_, _, _| {
+                                disabled_clicks.fetch_add(1, Ordering::SeqCst);
+                            }),
+                    )
+                    .child(
+                        deferred(div().w(px(10.)).h(px(10.)))
+                            .priority_auto()
+                            .content_mask(ContentMask {
+                                bounds: Bounds::new(point(px(0.), px(0.)), size(px(50.), px(50.))),
+                            }),
+                    )
+            }
+        }
+
+        // Verify Rgba::alpha/opacity, Background::kind, App::reduce_motion, and App::emit.
+        let color: Rgba = rgba(0x336699ff);
+        assert!((color.alpha(0.5).a - 0.5).abs() < 1e-5);
+        assert!((color.alpha(0.5).opacity(0.5).a - 0.25).abs() < 1e-5);
+        assert!(matches!(
+            Background::from(crate::red()).kind(),
+            BackgroundKind::Solid(_)
+        ));
+
+        let received_events = Arc::new(AtomicUsize::new(0));
+        let _emitter = cx.update(|cx| {
+            assert!(!cx.reduce_motion());
+            cx.set_reduce_motion(true);
+            assert!(cx.reduce_motion());
+            cx.set_reduce_motion(false);
+
+            let emitter = cx.new(|_| Emitter);
+            let received = received_events.clone();
+            cx.subscribe(&emitter, move |_, event: &CounterEvent, _| {
+                received.fetch_add(event.0, Ordering::SeqCst);
+            })
+            .detach();
+            cx.emit(&emitter, CounterEvent(7));
+            emitter
+        });
+        cx.run_until_parked();
+        assert_eq!(received_events.load(Ordering::SeqCst), 7);
+
+        let enabled_clicks = Arc::new(AtomicUsize::new(0));
+        let aux_clicks = Arc::new(AtomicUsize::new(0));
+        let disabled_clicks = Arc::new(AtomicUsize::new(0));
+        let prepaint_width = Arc::new(AtomicUsize::new(0));
+        let captured_hitbox = Arc::new(std::sync::Mutex::new(None));
+
+        let (view, cx) = cx.add_window_view(|_, cx| View {
+            focus: cx.focus_handle(),
+            enabled_clicks: enabled_clicks.clone(),
+            aux_clicks: aux_clicks.clone(),
+            disabled_clicks: disabled_clicks.clone(),
+            prepaint_width: prepaint_width.clone(),
+            captured_hitbox: captured_hitbox.clone(),
+        });
+        cx.run_until_parked();
+
+        assert_eq!(prepaint_width.load(Ordering::SeqCst), 60);
+
+        // Verify is_action_available_in and AccessKit disabled flag.
+        let focus = view.read_with(cx, |view, _| view.focus.clone());
+        cx.update(|window, _| {
+            assert!(window.is_action_available_in(&Batch7bAction, &focus));
+            let tree = window
+                .accessibility
+                .last_tree_update()
+                .expect("accessibility tree should be built");
+            let disabled_node = &tree
+                .nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("Disabled"))
+                .expect("disabled node should exist")
+                .1;
+            assert!(disabled_node.is_disabled());
+        });
+
+        // Middle click fires on_aux_click, not on_click.
+        cx.simulate_click(point(px(20.), px(15.)), Modifiers::none());
+        assert_eq!(enabled_clicks.load(Ordering::SeqCst), 1);
+        assert_eq!(aux_clicks.load(Ordering::SeqCst), 0);
+
+        cx.simulate_mouse_down(
+            point(px(20.), px(15.)),
+            MouseButton::Middle,
+            Modifiers::none(),
+        );
+        cx.simulate_mouse_up(
+            point(px(20.), px(15.)),
+            MouseButton::Middle,
+            Modifiers::none(),
+        );
+        assert_eq!(enabled_clicks.load(Ordering::SeqCst), 1);
+        assert_eq!(aux_clicks.load(Ordering::SeqCst), 1);
+
+        // Disabled button ignores clicks.
+        cx.simulate_click(point(px(20.), px(45.)), Modifiers::none());
+        assert_eq!(disabled_clicks.load(Ordering::SeqCst), 0);
+
+        // Right mouse down captures pointer and MouseUp releases it automatically.
+        cx.simulate_mouse_down(
+            point(px(20.), px(15.)),
+            MouseButton::Right,
+            Modifiers::none(),
+        );
+        let captured = *captured_hitbox.lock().unwrap();
+        assert!(captured.is_some());
+        cx.update(|window, _| {
+            assert_eq!(window.captured_hitbox(), captured);
+            assert!(captured.unwrap().is_hovered(window));
+        });
+        cx.simulate_event(MouseUpEvent {
+            button: MouseButton::Right,
+            position: point(px(200.), px(200.)),
+            modifiers: Modifiers::none(),
+            click_count: 1,
+        });
+        cx.update(|window, _| {
+            assert_eq!(window.captured_hitbox(), None);
+        });
     }
 }

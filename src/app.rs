@@ -284,6 +284,18 @@ type WindowClosedHandler = Box<dyn FnMut(&mut App)>;
 type ReleaseListener = Box<dyn FnOnce(&mut dyn Any, &mut App) + 'static>;
 type NewEntityListener = Box<dyn FnMut(AnyEntity, &mut Option<&mut Window>, &mut App) + 'static>;
 
+/// Controls when the platform mouse cursor is hidden automatically during keyboard input.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CursorHideMode {
+    /// Never automatically hide the cursor on keyboard input.
+    Never,
+    /// Hide the cursor when typing character keys.
+    OnTyping,
+    /// Hide the cursor when typing character keys or invoking keyboard-driven actions.
+    #[default]
+    OnTypingAndAction,
+}
+
 /// Defines when the application should automatically quit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum QuitMode {
@@ -680,6 +692,9 @@ pub struct App {
     pub(crate) name: Option<&'static str>,
     quit_mode: QuitMode,
     quitting: bool,
+    pub(crate) cursor_hide_mode: CursorHideMode,
+    pub(crate) synced_animation_epoch: std::time::Instant,
+    pub(crate) reduce_motion: bool,
 }
 
 impl App {
@@ -756,6 +771,9 @@ impl App {
                 inspector_element_registry: InspectorElementRegistry::default(),
                 quit_mode: QuitMode::default(),
                 quitting: false,
+                cursor_hide_mode: CursorHideMode::default(),
+                synced_animation_epoch: std::time::Instant::now(),
+                reduce_motion: false,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
@@ -892,6 +910,51 @@ impl App {
     /// Plays haptic feedback using the given style if supported by the platform.
     pub fn play_haptic_feedback(&self, style: crate::HapticFeedbackStyle) {
         self.platform.play_haptic_feedback(style);
+    }
+
+    /// Returns the current automatic cursor hiding mode during keyboard input.
+    pub fn cursor_hide_mode(&self) -> CursorHideMode {
+        self.cursor_hide_mode
+    }
+
+    /// Configures when the mouse cursor is automatically hidden on keyboard input.
+    pub fn set_cursor_hide_mode(&mut self, mode: CursorHideMode) {
+        self.cursor_hide_mode = mode;
+    }
+
+    /// Returns whether the platform mouse cursor is currently visible.
+    pub fn is_cursor_visible(&self) -> bool {
+        self.platform.is_cursor_visible()
+    }
+
+    /// Returns whether reduced-motion mode is enabled for animations.
+    pub fn reduce_motion(&self) -> bool {
+        self.reduce_motion
+    }
+
+    /// Enables or disables reduced-motion mode for animations and refreshes windows on change.
+    pub fn set_reduce_motion(&mut self, reduce_motion: bool) {
+        if self.reduce_motion != reduce_motion {
+            self.reduce_motion = reduce_motion;
+            self.refresh_windows();
+        }
+    }
+
+    /// Emits an event on behalf of the given entity to all registered subscribers.
+    pub fn emit<EntityType, EventType>(&mut self, entity: &Entity<EntityType>, event: EventType)
+    where
+        EntityType: EventEmitter<EventType>,
+        EventType: 'static,
+    {
+        let event = self
+            .event_arena
+            .alloc(|| event)
+            .map(|it| it as &mut dyn Any);
+        self.pending_effects.push_back(Effect::Emit {
+            emitter: entity.entity_id(),
+            event_type: TypeId::of::<EventType>(),
+            event,
+        });
     }
 
     /// Gracefully quit the application via the platform's standard routine.

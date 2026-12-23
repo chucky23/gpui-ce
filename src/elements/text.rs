@@ -1071,9 +1071,10 @@ impl Element for InteractiveText {
                         let text_layout = text_layout.clone();
                         let pending_mouse_down = interactive_state.mouse_down_index.clone();
                         move |window: &Window| {
-                            text_layout
-                                .index_for_position(window.mouse_position())
-                                .is_ok()
+                            !window.last_input_was_keyboard()
+                                && text_layout
+                                    .index_for_position(window.mouse_position())
+                                    .is_ok()
                                 && source_bounds.contains(&window.mouse_position())
                                 && pending_mouse_down.get().is_none()
                         }
@@ -1098,6 +1099,7 @@ impl Element for InteractiveText {
                         build_tooltip,
                         check_is_hovered,
                         check_is_hovered_during_prepaint,
+                        None,
                         window,
                     );
                 }
