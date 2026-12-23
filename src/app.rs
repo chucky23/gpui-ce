@@ -654,6 +654,7 @@ pub struct App {
     pending_updates: usize,
     pub(crate) actions: Rc<ActionRegistry>,
     pub(crate) active_drag: Option<AnyDrag>,
+    pub(crate) active_drag_cancel: Option<Box<dyn Fn(&dyn Any, &mut Window, &mut App)>>,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
     pub(crate) loading_assets: FxHashMap<(TypeId, u64), Box<dyn Any>>,
@@ -741,6 +742,7 @@ impl App {
                 flushing_effects: false,
                 pending_updates: 0,
                 active_drag: None,
+                active_drag_cancel: None,
                 background_executor: executor,
                 foreground_executor,
                 svg_renderer: SvgRenderer::new(asset_source.clone()),
@@ -941,6 +943,25 @@ impl App {
     /// Returns whether the platform mouse cursor is currently visible.
     pub fn is_cursor_visible(&self) -> bool {
         self.platform.is_cursor_visible()
+    }
+
+    /// Requests operating-system permission to deliver native notifications.
+    ///
+    /// On macOS, this safely returns an error (without crashing) when invoked outside a
+    /// signed `.app` bundle with a `CFBundleIdentifier`.
+    pub fn request_notification_permission(&self) -> Task<Result<crate::NotificationPermission>> {
+        self.platform.request_notification_permission()
+    }
+
+    /// Delivers a native operating-system notification.
+    ///
+    /// On macOS, this safely returns an error (without crashing) when invoked outside a
+    /// signed `.app` bundle with a `CFBundleIdentifier`.
+    pub fn send_system_notification(
+        &self,
+        notification: crate::SystemNotification,
+    ) -> Task<Result<()>> {
+        self.platform.send_system_notification(notification)
     }
 
     /// Returns the active [`crate::HangWatchdog`], if enabled via [`Application::with_hang_watchdog`].
@@ -2247,11 +2268,14 @@ impl App {
 
     /// Stops active drag and clears any related effects.
     pub fn stop_active_drag(&mut self, window: &mut Window) -> bool {
-        if self.active_drag.is_some() {
-            self.active_drag = None;
+        if let Some(drag) = self.active_drag.take() {
+            if let Some(cancel) = self.active_drag_cancel.take() {
+                cancel(drag.value.as_ref(), window, self);
+            }
             window.refresh();
             true
         } else {
+            self.active_drag_cancel = None;
             false
         }
     }

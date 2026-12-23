@@ -551,6 +551,49 @@ impl Interactivity {
             }));
     }
 
+    /// Bind the given callback to run when a drag initiated from this element is cancelled
+    /// (either via `Escape` or by releasing outside an accepting drop target).
+    pub fn on_drag_cancel<T: 'static>(
+        &mut self,
+        listener: impl Fn(&T, &mut Window, &mut App) + 'static,
+    ) {
+        self.drag_cancel_listener = Some(Box::new(move |dragged_value, window, cx| {
+            if let Some(value) = dragged_value.downcast_ref::<T>() {
+                listener(value, window, cx);
+            }
+        }));
+    }
+
+    /// Bind the given callback to run once when an active drag of type `T` enters this element.
+    pub fn on_drag_enter<T: 'static>(
+        &mut self,
+        listener: impl Fn(&T, &mut Window, &mut App) + 'static,
+    ) {
+        self.drag_enter_listeners.push((
+            TypeId::of::<T>(),
+            Box::new(move |dragged_value, window, cx| {
+                if let Some(value) = dragged_value.downcast_ref::<T>() {
+                    listener(value, window, cx);
+                }
+            }),
+        ));
+    }
+
+    /// Bind the given callback to run once when an active drag of type `T` leaves this element.
+    pub fn on_drag_leave<T: 'static>(
+        &mut self,
+        listener: impl Fn(&T, &mut Window, &mut App) + 'static,
+    ) {
+        self.drag_leave_listeners.push((
+            TypeId::of::<T>(),
+            Box::new(move |dragged_value, window, cx| {
+                if let Some(value) = dragged_value.downcast_ref::<T>() {
+                    listener(value, window, cx);
+                }
+            }),
+        ));
+    }
+
     /// Bind the given callback to drop events of the given type, whether or not the drag started on this element.
     /// The imperative API equivalent to [`InteractiveElement::on_drop`].
     ///
@@ -1347,6 +1390,43 @@ pub trait StatefulInteractiveElement: InteractiveElement {
         self
     }
 
+    /// Bind a callback to run when a drag started from this element is cancelled via `Escape`
+    /// or released outside any accepting drop target.
+    fn on_drag_cancel<T: 'static>(
+        mut self,
+        listener: impl Fn(&T, &mut Window, &mut App) + 'static,
+    ) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().on_drag_cancel(listener);
+        self
+    }
+
+    /// Bind a callback to run once when an active drag of type `T` enters this element.
+    fn on_drag_enter<T: 'static>(
+        mut self,
+        listener: impl Fn(&T, &mut Window, &mut App) + 'static,
+    ) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().on_drag_enter(listener);
+        self
+    }
+
+    /// Bind a callback to run once when an active drag of type `T` leaves this element.
+    fn on_drag_leave<T: 'static>(
+        mut self,
+        listener: impl Fn(&T, &mut Window, &mut App) + 'static,
+    ) -> Self
+    where
+        Self: Sized,
+    {
+        self.interactivity().on_drag_leave(listener);
+        self
+    }
+
     /// Set the given styles to be applied when this element is active.
     fn active(mut self, f: impl FnOnce(StyleRefinement) -> StyleRefinement) -> Self
     where
@@ -1918,10 +1998,13 @@ pub struct Interactivity {
     pub(crate) modifiers_changed_listeners: Vec<ModifiersChangedListener>,
     pub(crate) action_listeners: Vec<(TypeId, ActionListener)>,
     pub(crate) drop_listeners: Vec<(TypeId, DropListener)>,
+    pub(crate) drag_enter_listeners: Vec<(TypeId, DropListener)>,
+    pub(crate) drag_leave_listeners: Vec<(TypeId, DropListener)>,
     pub(crate) can_drop_predicate: Option<CanDropPredicate>,
     pub(crate) click_listeners: Vec<ClickListener>,
     pub(crate) aux_click_listeners: Vec<ClickListener>,
     pub(crate) drag_listener: Option<(Arc<dyn Any>, DragListener)>,
+    pub(crate) drag_cancel_listener: Option<DropListener>,
     pub(crate) hover_listeners: Vec<HoverListener>,
     pub(crate) tooltip_builder: Option<TooltipBuilder>,
     pub(crate) tooltip_show_delay: Option<Duration>,
@@ -2137,6 +2220,8 @@ impl Interactivity {
             || !self.rotate_listeners.is_empty()
             || self.drag_listener.is_some()
             || !self.drop_listeners.is_empty()
+            || !self.drag_enter_listeners.is_empty()
+            || !self.drag_leave_listeners.is_empty()
             || !self.drag_over_styles.is_empty()
             || self.tooltip_builder.is_some()
             || window.is_inspector_picking(cx)
@@ -2633,7 +2718,7 @@ impl Interactivity {
     fn paint_mouse_listeners(
         &mut self,
         hitbox: &Hitbox,
-        element_state: Option<&mut InteractiveElementState>,
+        mut element_state: Option<&mut InteractiveElementState>,
         window: &mut Window,
         cx: &mut App,
     ) {
@@ -2764,10 +2849,51 @@ impl Interactivity {
         let drag_cursor_style = self.base_style.as_ref().mouse_cursor;
 
         let mut drag_listener = mem::take(&mut self.drag_listener);
+        let mut drag_cancel_listener = mem::take(&mut self.drag_cancel_listener);
         let drop_listeners = mem::take(&mut self.drop_listeners);
+        let drag_enter_listeners = mem::take(&mut self.drag_enter_listeners);
+        let drag_leave_listeners = mem::take(&mut self.drag_leave_listeners);
         let click_listeners = mem::take(&mut self.click_listeners);
         let aux_click_listeners = mem::take(&mut self.aux_click_listeners);
         let can_drop_predicate = mem::take(&mut self.can_drop_predicate);
+
+        if !disabled
+            && (!drag_enter_listeners.is_empty() || !drag_leave_listeners.is_empty())
+            && let Some(element_state) = element_state.as_mut()
+        {
+            let drag_entered = element_state
+                .drag_entered
+                .get_or_insert_with(Default::default)
+                .clone();
+            let hitbox = hitbox.clone();
+            window.on_mouse_event(move |_: &MouseMoveEvent, phase, window, cx| {
+                if phase != DispatchPhase::Bubble {
+                    return;
+                }
+                let Some(drag) = cx.active_drag.as_ref() else {
+                    *drag_entered.borrow_mut() = false;
+                    return;
+                };
+                let hovered = hitbox.is_hovered(window);
+                let was_entered = *drag_entered.borrow();
+                if hovered == was_entered {
+                    return;
+                }
+                *drag_entered.borrow_mut() = hovered;
+                let value = drag.value.clone();
+                let value_type = value.as_ref().type_id();
+                let listeners = if hovered {
+                    &drag_enter_listeners
+                } else {
+                    &drag_leave_listeners
+                };
+                for (target_type, listener) in listeners {
+                    if *target_type == value_type {
+                        listener(value.as_ref(), window, cx);
+                    }
+                }
+            });
+        }
 
         if !disabled && !drop_listeners.is_empty() {
             let hitbox = hitbox.clone();
@@ -2791,6 +2917,7 @@ impl Interactivity {
                                 }
 
                                 if can_drop {
+                                    cx.active_drag_cancel = None;
                                     listener(drag.value.as_ref(), window, cx);
                                     window.refresh();
                                     cx.stop_propagation();
@@ -2866,6 +2993,7 @@ impl Interactivity {
                                 cursor_offset,
                                 cursor_style: drag_cursor_style,
                             });
+                            cx.active_drag_cancel = drag_cancel_listener.take();
                             pending_mouse_down.take();
                             window.refresh();
                             cx.stop_propagation();
@@ -3404,6 +3532,7 @@ pub struct InteractiveElementState {
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    pub(crate) drag_entered: Option<Rc<RefCell<bool>>>,
     pub(crate) transition_state: Option<Rc<RefCell<crate::motion::StyleTransitionState>>>,
 }
 
@@ -4298,5 +4427,81 @@ mod tests {
         let concurrent_offset = concurrent_handle.offset();
         assert!(concurrent_offset.x < px(0.));
         assert!(concurrent_offset.y < px(0.));
+    }
+
+    #[crate::test]
+    fn drag_lifecycle_supports_enter_leave_and_escape_cancel(cx: &mut TestAppContext) {
+        let entered = Rc::new(Cell::new(0usize));
+        let left = Rc::new(Cell::new(0usize));
+        let cancelled = Rc::new(Cell::new(0usize));
+
+        struct LifecycleView {
+            entered: Rc<Cell<usize>>,
+            left: Rc<Cell<usize>>,
+            cancelled: Rc<Cell<usize>>,
+        }
+
+        impl Render for LifecycleView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                let entered = self.entered.clone();
+                let left = self.left.clone();
+                let cancelled = self.cancelled.clone();
+                div()
+                    .id("dnd-root")
+                    .size(px(200.))
+                    .child(
+                        div()
+                            .id("source")
+                            .size(px(50.))
+                            .on_drag(TestDragPayload(42), |_, _, _, cx| cx.new(|_| DragView))
+                            .on_drag_cancel(move |payload: &TestDragPayload, _, _| {
+                                if payload.0 == 42 {
+                                    cancelled.set(cancelled.get() + 1);
+                                }
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("zone")
+                            .size(px(100.))
+                            .on_drag_enter(move |payload: &TestDragPayload, _, _| {
+                                if payload.0 == 42 {
+                                    entered.set(entered.get() + 1);
+                                }
+                            })
+                            .on_drag_leave(move |payload: &TestDragPayload, _, _| {
+                                if payload.0 == 42 {
+                                    left.set(left.get() + 1);
+                                }
+                            }),
+                    )
+            }
+        }
+
+        let window = cx.add_window({
+            let entered = entered.clone();
+            let left = left.clone();
+            let cancelled = cancelled.clone();
+            move |_, _| LifecycleView {
+                entered,
+                left,
+                cancelled,
+            }
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        // Старт drag из (10, 10) -> вход в zone (40, 80) -> выход из zone (160, 80) -> Escape.
+        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(point(px(20.), px(20.)), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(point(px(40.), px(80.)), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(point(px(160.), px(80.)), MouseButton::Left, Default::default());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        assert_eq!(entered.get(), 1);
+        assert_eq!(left.get(), 1);
+        assert_eq!(cancelled.get(), 1);
+        cx.read(|cx| assert!(!cx.has_active_drag()));
     }
 }

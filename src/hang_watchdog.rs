@@ -335,14 +335,12 @@ mod tests {
     #[test]
     fn watchdog_detects_stall_and_respects_pause_guard() {
         let stalled = Arc::new(AtomicBool::new(true));
-        let dispatcher = Arc::new(StallableDispatcher {
-            stalled: stalled.clone(),
-        });
+        let dispatcher = Arc::new(StallableDispatcher { stalled });
         let seen = Arc::new(AtomicUsize::new(0));
         let seen_cb = seen.clone();
 
         let watchdog = HangWatchdog::start(
-            dispatcher.clone(),
+            dispatcher,
             HangWatchdogConfig {
                 threshold: Duration::from_millis(25),
                 poll_interval: Duration::from_millis(10),

@@ -894,6 +894,124 @@ impl Platform for MacPlatform {
             .spawn(async { crate::Flatten::flatten(done_rx.await.map_err(|e| anyhow!(e))) })
     }
 
+    fn request_notification_permission(&self) -> Task<Result<crate::NotificationPermission>> {
+        if let Err(err) = ensure_macos_app_bundle() {
+            return Task::ready(Err(err));
+        }
+
+        let Some(center_class) = objc2::runtime::AnyClass::get(c"UNUserNotificationCenter") else {
+            return Task::ready(Err(anyhow!("UNUserNotificationCenter class is unavailable")));
+        };
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let done_tx = Cell::new(Some(done_tx));
+        unsafe {
+            let center: Id = msg_send![center_class, currentNotificationCenter];
+            if center == NIL {
+                return Task::ready(Err(anyhow!(
+                    "UNUserNotificationCenter returned nil notification center"
+                )));
+            }
+            // UNAuthorizationOptionBadge (1) | Sound (2) | Alert (4) = 7
+            let options: usize = 1 | 2 | 4;
+            let block = RcBlock::new(move |granted: Bool, error: Id| {
+                let result = if error != NIL {
+                    let desc: Id = msg_send![error, localizedDescription];
+                    Err(anyhow!("notification authorization failed: {desc:?}"))
+                } else if granted.as_bool() {
+                    Ok(crate::NotificationPermission::Authorized)
+                } else {
+                    Ok(crate::NotificationPermission::Denied)
+                };
+                if let Some(tx) = done_tx.take() {
+                    let _ = tx.send(result);
+                }
+            });
+            let _: () = msg_send![
+                center,
+                requestAuthorizationWithOptions: options,
+                completionHandler: &*block
+            ];
+        }
+
+        self.background_executor()
+            .spawn(async { crate::Flatten::flatten(done_rx.await.map_err(|e| anyhow!(e))) })
+    }
+
+    fn send_system_notification(&self, notification: crate::SystemNotification) -> Task<Result<()>> {
+        if let Err(err) = ensure_macos_app_bundle() {
+            return Task::ready(Err(err));
+        }
+
+        let (Some(center_class), Some(content_class), Some(request_class)) = (
+            objc2::runtime::AnyClass::get(c"UNUserNotificationCenter"),
+            objc2::runtime::AnyClass::get(c"UNMutableNotificationContent"),
+            objc2::runtime::AnyClass::get(c"UNNotificationRequest"),
+        ) else {
+            return Task::ready(Err(anyhow!(
+                "UserNotifications framework classes are unavailable"
+            )));
+        };
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let done_tx = Cell::new(Some(done_tx));
+        unsafe {
+            let center: Id = msg_send![center_class, currentNotificationCenter];
+            if center == NIL {
+                return Task::ready(Err(anyhow!(
+                    "UNUserNotificationCenter returned nil notification center"
+                )));
+            }
+            let content: Id = msg_send![content_class, new];
+            let title = ns_string(&notification.title);
+            let body = ns_string(&notification.body);
+            let _: () = msg_send![content, setTitle: &*title];
+            let _: () = msg_send![content, setBody: &*body];
+            if let Some(subtitle) = &notification.subtitle {
+                let subtitle = ns_string(subtitle);
+                let _: () = msg_send![content, setSubtitle: &*subtitle];
+            }
+            if notification.sound
+                && let Some(sound_class) = objc2::runtime::AnyClass::get(c"UNNotificationSound")
+            {
+                let sound: Id = msg_send![sound_class, defaultSound];
+                let _: () = msg_send![content, setSound: sound];
+            }
+
+            let identifier = notification
+                .id
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            let identifier = ns_string(&identifier);
+            let request: Id = msg_send![
+                request_class,
+                requestWithIdentifier: &*identifier,
+                content: content,
+                trigger: NIL
+            ];
+            let _: () = msg_send![content, release];
+
+            let block = RcBlock::new(move |error: Id| {
+                let result = if error == NIL {
+                    Ok(())
+                } else {
+                    let desc: Id = msg_send![error, localizedDescription];
+                    Err(anyhow!("failed to schedule notification: {desc:?}"))
+                };
+                if let Some(tx) = done_tx.take() {
+                    let _ = tx.send(result);
+                }
+            });
+            let _: () = msg_send![
+                center,
+                addNotificationRequest: request,
+                withCompletionHandler: &*block
+            ];
+        }
+
+        self.background_executor()
+            .spawn(async { crate::Flatten::flatten(done_rx.await.map_err(|e| anyhow!(e))) })
+    }
+
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
         self.0.lock().open_urls = Some(callback);
     }
@@ -905,6 +1023,7 @@ impl Platform for MacPlatform {
         let (done_tx, done_rx) = oneshot::channel();
         self.foreground_executor()
             .spawn(async move {
+                let _hang_guard = crate::HangWatchdog::pause_guard();
                 unsafe {
                     let panel: Id = msg_send![class!(NSOpenPanel), openPanel];
                     let _: () =
@@ -2030,6 +2149,13 @@ mod tests {
         assert_eq!(platform.read_from_find_pasteboard(), Some(find_item));
     }
 
+    #[test]
+    fn macos_notification_bundle_guard_rejects_unbundled_test_binary() {
+        // В тестовом бинаре вне `.app` бандла guard обязан вернуть ошибку,
+        // не вызывая `UNUserNotificationCenter::currentNotificationCenter` (иначе SIGABRT).
+        assert!(ensure_macos_app_bundle().is_err());
+    }
+
     fn build_platform() -> MacPlatform {
         let platform = MacPlatform::new(false);
         let mut state = platform.0.lock();
@@ -2037,5 +2163,35 @@ mod tests {
         state.find_pasteboard = NSPasteboard::pasteboardWithUniqueName();
         drop(state);
         platform
+    }
+}
+
+#[link(name = "UserNotifications", kind = "framework")]
+unsafe extern "C" {}
+
+fn ensure_macos_app_bundle() -> Result<()> {
+    unsafe {
+        let bundle: Id = msg_send![class!(NSBundle), mainBundle];
+        if bundle == NIL {
+            anyhow::bail!("macOS system notifications require running from a .app bundle");
+        }
+        let bundle_id: Id = msg_send![bundle, bundleIdentifier];
+        if bundle_id == NIL {
+            anyhow::bail!(
+                "macOS system notifications require a .app bundle with CFBundleIdentifier"
+            );
+        }
+        let bundle_path: Id = msg_send![bundle, bundlePath];
+        if bundle_path == NIL {
+            anyhow::bail!("macOS system notifications require a valid .app bundle path");
+        }
+        let path = path_from_objc(bundle_path);
+        if path.extension().and_then(|ext| ext.to_str()) != Some("app") {
+            anyhow::bail!(
+                "macOS system notifications require running from a .app bundle (got {})",
+                path.display()
+            );
+        }
+        Ok(())
     }
 }

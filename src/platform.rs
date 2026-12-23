@@ -261,6 +261,16 @@ pub(crate) trait Platform: 'static {
     fn open_url(&self, url: &str);
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>);
     fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
+    fn request_notification_permission(&self) -> Task<Result<NotificationPermission>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "system notifications are not supported on this platform"
+        )))
+    }
+    fn send_system_notification(&self, _notification: SystemNotification) -> Task<Result<()>> {
+        Task::ready(Err(anyhow::anyhow!(
+            "system notifications are not supported on this platform"
+        )))
+    }
 
     fn prompt_for_paths(
         &self,
@@ -688,6 +698,9 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn request_decorations(&self, _decorations: WindowDecorations) {}
     fn show_window_menu(&self, _position: Point<Pixels>) {}
     fn start_window_move(&self) {}
+    fn start_file_drag(&self, _paths: &[PathBuf]) -> Result<()> {
+        anyhow::bail!("system file drag-out is not supported on this platform")
+    }
     fn start_window_resize(&self, _edge: ResizeEdge) {}
     fn window_decorations(&self) -> Decorations {
         Decorations::Server
@@ -1576,6 +1589,63 @@ pub struct PathPromptOptions {
     pub multiple: bool,
     /// The prompt to show to a user when selecting a path
     pub prompt: Option<SharedString>,
+}
+
+/// Authorization status for delivering native OS notifications.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum NotificationPermission {
+    /// The user has not yet been prompted for notification permission.
+    NotDetermined,
+    /// The user denied notification delivery.
+    Denied,
+    /// The application is authorized to display notifications.
+    Authorized,
+}
+
+/// A native operating system notification payload.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SystemNotification {
+    /// Optional stable identifier (replacing an existing notification with the same ID).
+    pub id: Option<String>,
+    /// Primary notification title.
+    pub title: String,
+    /// Optional secondary subtitle (supported on macOS).
+    pub subtitle: Option<String>,
+    /// Main notification body text.
+    pub body: String,
+    /// Whether to play the default system notification sound.
+    pub sound: bool,
+}
+
+impl SystemNotification {
+    /// Creates a new notification with `title`, `body`, and default sound enabled.
+    pub fn new(title: impl Into<String>, body: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            title: title.into(),
+            subtitle: None,
+            body: body.into(),
+            sound: true,
+        }
+    }
+
+    /// Sets a stable identifier for this notification.
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+
+    /// Sets an optional subtitle.
+    pub fn with_subtitle(mut self, subtitle: impl Into<String>) -> Self {
+        self.subtitle = Some(subtitle.into());
+        self
+    }
+
+    /// Enables or disables the default system sound.
+    pub fn with_sound(mut self, sound: bool) -> Self {
+        self.sound = sound;
+        self
+    }
 }
 
 /// What kind of prompt styling to show

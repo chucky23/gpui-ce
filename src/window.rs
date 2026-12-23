@@ -2388,6 +2388,19 @@ impl Window {
     }
 
     /// Handle window movement for Linux and macOS.
+    /// Initiates a native operating-system file drag-out session (for example, dragging
+    /// attachments out of the window into Finder on macOS).
+    ///
+    /// Any active in-app GPUI drag is cancelled before handing off to the OS.
+    pub fn start_file_drag(
+        &mut self,
+        paths: &[std::path::PathBuf],
+        cx: &mut App,
+    ) -> anyhow::Result<()> {
+        cx.stop_active_drag(self);
+        self.platform_window.start_file_drag(paths)
+    }
+
     /// Tells the compositor to take control of window movement (Wayland and X11)
     ///
     /// Events may not be received during a move operation.
@@ -5033,10 +5046,8 @@ impl Window {
                 // active drag can follow the mouse cursor.
                 self.refresh();
             } else if event.is::<MouseUpEvent>() {
-                // If this was a mouse up event, cancel the active drag and redraw
-                // the window.
-                cx.active_drag = None;
-                self.refresh();
+                // If this was a mouse up event, cancel the active drag and notify cancel handlers.
+                cx.stop_active_drag(self);
             }
         }
     }
@@ -5044,6 +5055,17 @@ impl Window {
     fn dispatch_key_event(&mut self, event: &dyn Any, cx: &mut App) {
         if self.invalidator.is_dirty() {
             self.draw(cx).clear();
+        }
+
+        // Нажатие `Escape` во время активного перетаскивания отменяет drag-сессию
+        // и вызывает `on_drag_cancel` без ручного перехвата в каждом компоненте.
+        if let Some(key_down) = event.downcast_ref::<KeyDownEvent>()
+            && key_down.keystroke.key == "escape"
+            && !key_down.keystroke.modifiers.modified()
+            && cx.has_active_drag()
+        {
+            cx.stop_active_drag(self);
+            return;
         }
 
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);

@@ -2393,6 +2393,129 @@ impl PlatformWindow for MacWindow {
             let _: () = msg_send![window, performWindowDragWithEvent: event];
         }
     }
+
+    fn start_file_drag(&self, paths: &[std::path::PathBuf]) -> anyhow::Result<()> {
+        if paths.is_empty() {
+            anyhow::bail!("start_file_drag requires at least one file path");
+        }
+        let validated_paths: Vec<String> = paths
+            .iter()
+            .map(|path| {
+                path.to_str()
+                    .map(str::to_owned)
+                    .ok_or_else(|| anyhow::anyhow!("non-UTF-8 file path: {path:?}"))
+            })
+            .collect::<anyhow::Result<_>>()?;
+
+        let native_view: Id = {
+            let mut this = self.0.lock();
+            this.synthetic_drag_counter = 0;
+            this.native_view.as_ptr()
+        };
+
+        let current_event: Id = unsafe {
+            let app: Id = msg_send![class!(NSApplication), sharedApplication];
+            msg_send![app, currentEvent]
+        };
+        if current_event == NIL {
+            anyhow::bail!("no active NSEvent available to begin system file drag");
+        }
+
+        struct SendId(Id);
+        unsafe impl Send for SendId {}
+
+        unsafe {
+            let _: Id = msg_send![native_view, retain];
+            let _: Id = msg_send![current_event, retain];
+        }
+        let view_ref = SendId(native_view);
+        let event_ref = SendId(current_event);
+
+        // Запускаем `beginDraggingSessionWithItems:` асинхронно в следующем такте main queue,
+        // чтобы вложенный tracking runloop AppKit никогда не выполнялся под `MacWindowState::lock()`
+        // или `AppCell::borrow_mut()`.
+        dispatch2::DispatchQueue::main().exec_async(move || {
+            let view_ref = view_ref;
+            let event_ref = event_ref;
+            unsafe {
+                let source_class = file_dragging_source_class();
+                let source: Id = msg_send![source_class, new];
+                let workspace: Id = msg_send![class!(NSWorkspace), sharedWorkspace];
+                let location_in_window: NSPoint = msg_send![event_ref.0, locationInWindow];
+                let location_in_view: NSPoint =
+                    msg_send![view_ref.0, convertPoint: location_in_window, fromView: NIL];
+
+                let items: Id = msg_send![class!(NSMutableArray), arrayWithCapacity: validated_paths.len()];
+                for (index, path) in validated_paths.iter().enumerate() {
+                    let ns_path = ns_string(path);
+                    let file_url: Id = msg_send![class!(NSURL), fileURLWithPath: &*ns_path];
+                    if file_url == NIL {
+                        continue;
+                    }
+                    let item: Id = msg_send![class!(NSDraggingItem), alloc];
+                    let item: Id = msg_send![item, initWithPasteboardWriter: file_url];
+                    if item == NIL {
+                        continue;
+                    }
+                    let icon: Id = msg_send![workspace, iconForFile: &*ns_path];
+                    let offset = (index as f64) * 4.0;
+                    let frame = NSRect {
+                        origin: NSPoint {
+                            x: location_in_view.x - 16.0 + offset,
+                            y: location_in_view.y - 16.0 - offset,
+                        },
+                        size: NSSize {
+                            width: 32.0,
+                            height: 32.0,
+                        },
+                    };
+                    let _: () = msg_send![item, setDraggingFrame: frame, contents: icon];
+                    let _: () = msg_send![items, addObject: item];
+                    let _: () = msg_send![item, release];
+                }
+
+                let count: usize = msg_send![items, count];
+                if count > 0 {
+                    let _: Id = msg_send![
+                        view_ref.0,
+                        beginDraggingSessionWithItems: items,
+                        event: event_ref.0,
+                        source: source
+                    ];
+                }
+
+                let _: () = msg_send![source, release];
+                let _: () = msg_send![event_ref.0, release];
+                let _: () = msg_send![view_ref.0, release];
+            }
+        });
+
+        Ok(())
+    }
+}
+
+fn file_dragging_source_class() -> &'static AnyClass {
+    static CLASS: std::sync::LazyLock<&'static AnyClass> = std::sync::LazyLock::new(|| {
+        extern "C" fn source_operation_mask(
+            _this: &'static AnyObject,
+            _sel: Sel,
+            _session: Id,
+            _context: isize,
+        ) -> usize {
+            // NSDragOperationCopy = 1
+            1
+        }
+        let mut decl = ClassBuilder::new(c"GPUIFileDraggingSource", class!(NSObject))
+            .expect("GPUIFileDraggingSource class registration failed");
+        unsafe {
+            decl.add_method(
+                sel!(draggingSession:sourceOperationMaskForDraggingContext:),
+                source_operation_mask as extern "C" fn(&'static AnyObject, Sel, Id, isize) -> usize,
+            );
+        }
+        decl.register()
+    });
+    *CLASS
 }
 
 impl rwh::HasWindowHandle for MacWindow {
