@@ -2,9 +2,9 @@ use crate::{
     ActiveTooltip, AnyView, App, Bounds, DispatchPhase, Element, ElementId, GlobalElementId,
     HighlightStyle, Hitbox, HitboxBehavior, InspectorElementId, IntoElement, LayoutId,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, ScaledPixels, SharedString, Size,
-    TextOverflow, TextRun, TextStyle, TextStyleRefinement, TooltipId, TransformationMatrix,
-    WhiteSpace, Window, WrappedLine, WrappedLineLayout, register_tooltip_mouse_handlers,
-    set_tooltip_on_window,
+    TextOverflow, TextRun, TextStyle, TextStyleRefinement, TextTransform, TooltipId,
+    TransformationMatrix, TruncateFrom, WhiteSpace, Window, WrappedLine, WrappedLineLayout,
+    register_tooltip_mouse_handlers, set_tooltip_on_window,
 };
 use anyhow::Context as _;
 use smallvec::SmallVec;
@@ -16,6 +16,7 @@ use std::{
     rc::Rc,
     sync::Arc,
 };
+use unicode_segmentation::UnicodeSegmentation;
 use util::ResultExt;
 
 impl Element for &'static str {
@@ -431,6 +432,7 @@ impl TextLayout {
         _: &mut App,
     ) -> LayoutId {
         let text_style = window.text_style();
+        let text = apply_text_transform_preserving_byte_len(text, text_style.text_transform);
         let rem_size = window.rem_size();
         let font_size = text_style.font_size.to_pixels(rem_size);
         let line_height = text_style
@@ -455,7 +457,7 @@ impl TextLayout {
                     None
                 };
 
-                let (truncate_width, truncation_suffix) =
+                let (truncate_width, truncation_affix, truncate_from) =
                     if let Some(text_overflow) = text_style.text_overflow.clone() {
                         let width = known_dimensions.width.or(match available_space.width {
                             crate::AvailableSpace::Definite(x) => match text_style.line_clamp {
@@ -466,10 +468,12 @@ impl TextLayout {
                         });
 
                         match text_overflow {
-                            TextOverflow::Truncate(s) => (width, s),
+                            TextOverflow::Truncate(s) => (width, s, TruncateFrom::End),
+                            TextOverflow::TruncateStart(s) => (width, s, TruncateFrom::Start),
+                            TextOverflow::TruncateMiddle(s) => (width, s, TruncateFrom::Middle),
                         }
                     } else {
-                        (None, "".into())
+                        (None, "".into(), TruncateFrom::End)
                     };
 
                 if let Some(text_layout) = element_state.measurement.borrow().as_ref()
@@ -487,16 +491,18 @@ impl TextLayout {
                 element_state.raster_paint_cache.borrow_mut().clear();
 
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+                line_wrapper.set_letter_spacing(text_style.letter_spacing);
                 let (text, runs) = if let Some(truncate_width) = truncate_width {
                     if let Some(max_lines) = text_style.line_clamp
                         && let Some(wrap_width) = wrap_width
                     {
-                        line_wrapper.truncate_wrapped_line(
+                        line_wrapper.truncate_wrapped_line_from(
                             text.clone(),
                             wrap_width,
                             max_lines,
-                            &truncation_suffix,
+                            &truncation_affix,
                             &runs,
+                            truncate_from,
                         )
                     } else if let Some(unclipped) = window
                         .text_system()
@@ -510,11 +516,12 @@ impl TextLayout {
                         // строка помещается в доступную ширину, усечение не требуется.
                         (text.clone(), Cow::Borrowed(&*runs))
                     } else {
-                        line_wrapper.truncate_line(
+                        line_wrapper.truncate_line_from(
                             text.clone(),
                             truncate_width,
-                            &truncation_suffix,
+                            &truncation_affix,
                             &runs,
+                            truncate_from,
                         )
                     }
                 } else {
@@ -1109,5 +1116,103 @@ impl IntoElement for InteractiveText {
 
     fn into_element(self) -> Self::Element {
         self
+    }
+}
+
+fn apply_text_transform_preserving_byte_len(
+    text: SharedString,
+    transform: Option<TextTransform>,
+) -> SharedString {
+    let Some(transform) = transform else {
+        return text;
+    };
+    if matches!(transform, TextTransform::None) {
+        return text;
+    }
+
+    let mut output = String::with_capacity(text.len());
+    match transform {
+        TextTransform::Uppercase => {
+            for character in text.as_ref().chars() {
+                push_case_mapped_character(&mut output, character, CaseMapKind::Upper);
+            }
+        }
+        TextTransform::Lowercase => {
+            for character in text.as_ref().chars() {
+                push_case_mapped_character(&mut output, character, CaseMapKind::Lower);
+            }
+        }
+        TextTransform::Capitalize => {
+            for piece in text.as_ref().split_word_bounds() {
+                let mut seen_first_letter = false;
+                for character in piece.chars() {
+                    if !seen_first_letter && character.is_alphabetic() {
+                        push_case_mapped_character(&mut output, character, CaseMapKind::Upper);
+                        seen_first_letter = true;
+                    } else {
+                        output.push(character);
+                    }
+                }
+            }
+        }
+        TextTransform::None => return text,
+    }
+
+    SharedString::from(output)
+}
+
+#[derive(Copy, Clone)]
+enum CaseMapKind {
+    Upper,
+    Lower,
+}
+
+fn push_case_mapped_character(output: &mut String, character: char, kind: CaseMapKind) {
+    let mapped = match kind {
+        CaseMapKind::Upper => character.to_uppercase().collect::<String>(),
+        CaseMapKind::Lower => character.to_lowercase().collect::<String>(),
+    };
+
+    if mapped.len() == character.len_utf8() && mapped.chars().count() == 1 {
+        output.push_str(&mapped);
+    } else {
+        output.push(character);
+    }
+}
+
+#[cfg(test)]
+mod text_transform_tests {
+    use super::apply_text_transform_preserving_byte_len;
+    use crate::{SharedString, TextTransform};
+
+    #[test]
+    fn text_transforms_preserve_bytes_and_spacing() {
+        let input = SharedString::from("hello   WORLD\tfoo-bar 123baz déjà vu");
+        let uppercase =
+            apply_text_transform_preserving_byte_len(input.clone(), Some(TextTransform::Uppercase));
+        let lowercase =
+            apply_text_transform_preserving_byte_len(input.clone(), Some(TextTransform::Lowercase));
+        let capitalize = apply_text_transform_preserving_byte_len(
+            input.clone(),
+            Some(TextTransform::Capitalize),
+        );
+
+        assert_eq!(uppercase.as_ref(), "HELLO   WORLD\tFOO-BAR 123BAZ DÉJÀ VU");
+        assert_eq!(lowercase.as_ref(), "hello   world\tfoo-bar 123baz déjà vu");
+        assert_eq!(capitalize.as_ref(), "Hello   WORLD\tFoo-Bar 123Baz Déjà Vu");
+        assert_eq!(input.len(), uppercase.len());
+        assert_eq!(input.len(), lowercase.len());
+        assert_eq!(input.len(), capitalize.len());
+    }
+
+    #[test]
+    fn text_transforms_skip_length_changing_characters() {
+        let sharp_s = SharedString::from("straße");
+        let uppercase = apply_text_transform_preserving_byte_len(
+            sharp_s.clone(),
+            Some(TextTransform::Uppercase),
+        );
+        assert_eq!(uppercase.as_ref(), "STRAßE");
+        assert_eq!(uppercase.len(), sharp_s.len());
     }
 }

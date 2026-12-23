@@ -1687,6 +1687,7 @@ fn get_font_identifier_and_font_struct(
         family: family_name.into(),
         features: FontFeatures::default(),
         weight: weight.into(),
+        width: FontWidth::default(),
         style: style.into(),
         fallbacks: None,
     };

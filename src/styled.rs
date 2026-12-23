@@ -1,15 +1,16 @@
 use crate::{
     self as gpui, AbsoluteLength, AlignContent, AlignItems, BorderStyle, CursorStyle,
     DefiniteLength, Display, Fill, FlexDirection, FlexWrap, Font, FontFeatures, FontStyle,
-    FontWeight, GridPlacement, Hsla, JustifyContent, Length, Radians, SharedString,
-    StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow, TextStyleRefinement,
-    UnderlineStyle, WhiteSpace, px, relative, rems,
+    FontWeight, FontWidth, GridPlacement, Hsla, JustifyContent, Length, Pixels, Radians,
+    SharedString, StrikethroughStyle, StyleRefinement, TextAlign, TextOverflow,
+    TextStyleRefinement, TextTransform, UnderlineStyle, WhiteSpace, px, relative, rems,
 };
 pub use gpui_macros::{
     border_style_methods, box_shadow_style_methods, cursor_style_methods, margin_style_methods,
     overflow_style_methods, padding_style_methods, position_style_methods,
     visibility_style_methods,
 };
+use refineable::Refineable as _;
 const ELLIPSIS: SharedString = SharedString::new_static("…");
 
 /// A trait for elements that can be styled.
@@ -61,6 +62,26 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Refines the style of this element with the given [`StyleRefinement`].
+    fn refine_style(mut self, refinement: &StyleRefinement) -> Self {
+        self.style().refine(refinement);
+        self
+    }
+
+    /// Sets the flex direction of the element.
+    fn flex_direction(mut self, direction: FlexDirection) -> Self {
+        self.style().flex_direction = Some(direction);
+        self
+    }
+
+    /// Sets the whitespace handling of the element.
+    fn whitespace(mut self, white_space: WhiteSpace) -> Self {
+        self.text_style()
+            .get_or_insert_with(Default::default)
+            .white_space = Some(white_space);
+        self
+    }
+
     /// Sets the whitespace of the element to `normal`.
     /// [Docs](https://tailwindcss.com/docs/whitespace#normal)
     fn whitespace_normal(mut self) -> Self {
@@ -85,6 +106,46 @@ pub trait Styled: Sized {
         self.text_style()
             .get_or_insert_with(Default::default)
             .text_overflow = Some(TextOverflow::Truncate(ELLIPSIS));
+        self
+    }
+
+    /// Truncates overflowing text from the start with an ellipsis (…) if needed.
+    fn text_ellipsis_start(mut self) -> Self {
+        self.text_style()
+            .get_or_insert_with(Default::default)
+            .text_overflow = Some(TextOverflow::TruncateStart(ELLIPSIS));
+        self
+    }
+
+    /// Truncates overflowing text in the middle with an ellipsis (…) if needed.
+    fn text_ellipsis_middle(mut self) -> Self {
+        self.text_style()
+            .get_or_insert_with(Default::default)
+            .text_overflow = Some(TextOverflow::TruncateMiddle(ELLIPSIS));
+        self
+    }
+
+    /// Sets additional horizontal spacing between characters.
+    fn letter_spacing(mut self, spacing: impl Into<Pixels>) -> Self {
+        self.text_style()
+            .get_or_insert_with(Default::default)
+            .letter_spacing = Some(spacing.into());
+        self
+    }
+
+    /// Sets the text transform (casing) of this element and its children.
+    fn text_transform(mut self, transform: TextTransform) -> Self {
+        self.text_style()
+            .get_or_insert_with(Default::default)
+            .text_transform = Some(transform);
+        self
+    }
+
+    /// Sets the font width (stretch) of this element and its children.
+    fn font_width(mut self, width: impl Into<FontWidth>) -> Self {
+        self.text_style()
+            .get_or_insert_with(Default::default)
+            .font_width = Some(width.into());
         self
     }
 
@@ -646,6 +707,7 @@ pub trait Styled: Sized {
             features,
             fallbacks,
             weight,
+            width,
             style,
         } = font;
 
@@ -653,6 +715,7 @@ pub trait Styled: Sized {
         text_style.font_family = Some(family);
         text_style.font_features = Some(features);
         text_style.font_weight = Some(weight);
+        text_style.font_width = Some(width);
         text_style.font_style = Some(style);
         text_style.font_fallbacks = fallbacks;
 

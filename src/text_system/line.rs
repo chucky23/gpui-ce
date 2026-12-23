@@ -103,6 +103,111 @@ impl ShapedLine {
 
         Ok(())
     }
+
+    /// Split this shaped line at a UTF-8 byte boundary into `(prefix, suffix)`.
+    pub fn split_at(&self, byte_index: usize) -> (ShapedLine, ShapedLine) {
+        let (left_layout, right_layout) = self.layout.split_at(byte_index);
+        let left_text = SharedString::from(self.text[..byte_index].to_string());
+        let right_text = SharedString::from(self.text[byte_index..].to_string());
+
+        let mut left_decorations = Vec::new();
+        let mut right_decorations = Vec::new();
+        let mut cursor = 0usize;
+        for run in &self.decoration_runs {
+            let run_len = run.len as usize;
+            let run_end = cursor + run_len;
+            if run_end <= byte_index {
+                left_decorations.push(run.clone());
+            } else if cursor >= byte_index {
+                right_decorations.push(run.clone());
+            } else {
+                let left_len = byte_index - cursor;
+                let right_len = run_end - byte_index;
+                if left_len > 0 {
+                    let mut left_run = run.clone();
+                    left_run.len = left_len as u32;
+                    left_decorations.push(left_run);
+                }
+                if right_len > 0 {
+                    let mut right_run = run.clone();
+                    right_run.len = right_len as u32;
+                    right_decorations.push(right_run);
+                }
+            }
+            cursor = run_end;
+        }
+
+        (
+            ShapedLine {
+                layout: Arc::new(left_layout),
+                text: left_text,
+                decoration_runs: left_decorations,
+            },
+            ShapedLine {
+                layout: Arc::new(right_layout),
+                text: right_text,
+                decoration_runs: right_decorations,
+            },
+        )
+    }
+}
+
+impl LineLayout {
+    /// Paint this layout to the window, using the given decoration runs to color
+    /// glyphs and draw underlines and strikethroughs.
+    ///
+    /// This is a lower-level alternative to [`ShapedLine::paint`] for callers that
+    /// hold a bare layout and track decorations themselves.
+    pub fn paint(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Option<Pixels>,
+        decoration_runs: &[DecorationRun],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        paint_line(
+            origin,
+            self,
+            line_height,
+            align,
+            align_width,
+            decoration_runs,
+            &[],
+            window,
+            cx,
+        )
+    }
+
+    /// Paint the background of this layout to the window, using the given
+    /// decoration runs to determine background colors.
+    ///
+    /// This is a lower-level alternative to [`ShapedLine::paint_background`] for
+    /// callers that hold a bare layout and track decorations themselves.
+    pub fn paint_background(
+        &self,
+        origin: Point<Pixels>,
+        line_height: Pixels,
+        align: TextAlign,
+        align_width: Option<Pixels>,
+        decoration_runs: &[DecorationRun],
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Result<()> {
+        paint_line_background(
+            origin,
+            self,
+            line_height,
+            align,
+            align_width,
+            decoration_runs,
+            &[],
+            window,
+            cx,
+        )
+    }
 }
 
 /// A line of text that has been shaped, decorated, and wrapped by the text layout system.

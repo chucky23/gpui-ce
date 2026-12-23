@@ -7,9 +7,9 @@ use std::{
 use crate::{
     AbsoluteLength, App, Background, BackgroundTag, BorderStyle, Bounds, ContentMask, Corners,
     CornersRefinement, CursorStyle, DefiniteLength, DevicePixels, Edges, EdgesRefinement, Font,
-    FontFallbacks, FontFeatures, FontStyle, FontWeight, GridLocation, Hsla, Length, Pixels, Point,
-    PointRefinement, Radians, Rgba, SharedString, Size, SizeRefinement, Styled, TextRun, Window,
-    black, phi, point, quad, rems, size,
+    FontFallbacks, FontFeatures, FontStyle, FontWeight, FontWidth, GridLocation, Hsla, Length,
+    Pixels, Point, PointRefinement, Radians, Rgba, SharedString, Size, SizeRefinement, Styled,
+    TextRun, Window, black, phi, point, px, quad, rems, size,
 };
 use collections::HashSet;
 use refineable::Refineable;
@@ -322,6 +322,30 @@ pub struct BoxShadow {
     pub spread_radius: Pixels,
 }
 
+impl BoxShadow {
+    /// Create a new [`BoxShadow`] with the given offset and color.
+    pub fn new(offset_x: Pixels, offset_y: Pixels, color: Hsla) -> Self {
+        Self {
+            color,
+            offset: point(offset_x, offset_y),
+            blur_radius: px(0.),
+            spread_radius: px(0.),
+        }
+    }
+
+    /// Sets the blur radius of the shadow.
+    pub fn blur_radius(mut self, blur_radius: Pixels) -> Self {
+        self.blur_radius = blur_radius;
+        self
+    }
+
+    /// Sets the spread radius of the shadow.
+    pub fn spread_radius(mut self, spread_radius: Pixels) -> Self {
+        self.spread_radius = spread_radius;
+        self
+    }
+}
+
 /// How to handle whitespace in text
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum WhiteSpace {
@@ -332,12 +356,30 @@ pub enum WhiteSpace {
     Nowrap,
 }
 
+/// How to transform text casing when rendering.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum TextTransform {
+    /// Leave text unchanged.
+    #[default]
+    None,
+    /// Convert characters to uppercase where UTF-8 byte length is preserved.
+    Uppercase,
+    /// Convert characters to lowercase where UTF-8 byte length is preserved.
+    Lowercase,
+    /// Capitalize the first alphabetic character of each Unicode word.
+    Capitalize,
+}
+
 /// How to truncate text that overflows the width of the element
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub enum TextOverflow {
-    /// Truncate the text when it doesn't fit, and represent this truncation by displaying the
+    /// Truncate the text from the end when it doesn't fit, and represent this truncation by displaying the
     /// provided string.
     Truncate(SharedString),
+    /// Truncate the text from the start when it doesn't fit, prefixing with the provided string.
+    TruncateStart(SharedString),
+    /// Truncate the text in the middle when it doesn't fit, joining start and end with the provided string.
+    TruncateMiddle(SharedString),
 }
 
 /// How to align text within the element
@@ -379,8 +421,17 @@ pub struct TextStyle {
     /// The font weight, e.g. bold
     pub font_weight: FontWeight,
 
+    /// The font width (stretch), as a percentage where 100 is normal
+    pub font_width: FontWidth,
+
     /// The font style, e.g. italic
     pub font_style: FontStyle,
+
+    /// Additional horizontal spacing to apply between characters
+    pub letter_spacing: Option<Pixels>,
+
+    /// How to transform text casing when rendering
+    pub text_transform: Option<TextTransform>,
 
     /// The background color of the text
     pub background_color: Option<Hsla>,
@@ -415,7 +466,10 @@ impl Default for TextStyle {
             font_size: rems(1.).into(),
             line_height: phi(),
             font_weight: FontWeight::default(),
+            font_width: FontWidth::default(),
             font_style: FontStyle::default(),
+            letter_spacing: None,
+            text_transform: None,
             background_color: None,
             underline: None,
             strikethrough: None,
@@ -433,6 +487,9 @@ impl TextStyle {
         let style = style.into();
         if let Some(weight) = style.font_weight {
             self.font_weight = weight;
+        }
+        if let Some(width) = style.font_width {
+            self.font_width = width;
         }
         if let Some(style) = style.font_style {
             self.font_style = style;
@@ -468,6 +525,7 @@ impl TextStyle {
             features: self.font_features.clone(),
             fallbacks: self.font_fallbacks.clone(),
             weight: self.font_weight,
+            width: self.font_width,
             style: self.font_style,
         }
     }
@@ -486,12 +544,14 @@ impl TextStyle {
                 features: self.font_features.clone(),
                 fallbacks: self.font_fallbacks.clone(),
                 weight: self.font_weight,
+                width: self.font_width,
                 style: self.font_style,
             },
             color: self.color,
             background_color: self.background_color,
             underline: self.underline,
             strikethrough: self.strikethrough,
+            letter_spacing: self.letter_spacing,
         }
     }
 }
@@ -505,6 +565,9 @@ pub struct HighlightStyle {
 
     /// The font weight, e.g. bold
     pub font_weight: Option<FontWeight>,
+
+    /// The font width (stretch)
+    pub font_width: Option<FontWidth>,
 
     /// The font style, e.g. italic
     pub font_style: Option<FontStyle>,
@@ -528,6 +591,7 @@ impl Hash for HighlightStyle {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.color.hash(state);
         self.font_weight.hash(state);
+        self.font_width.hash(state);
         self.font_style.hash(state);
         self.background_color.hash(state);
         self.underline.hash(state);
@@ -824,6 +888,7 @@ impl From<&TextStyle> for HighlightStyle {
         Self {
             color: Some(other.color),
             font_weight: Some(other.font_weight),
+            font_width: Some(other.font_width),
             font_style: Some(other.font_style),
             background_color: other.background_color,
             underline: other.underline,
@@ -857,6 +922,7 @@ impl HighlightStyle {
                 })
                 .or(self.color),
             font_weight: other.font_weight.or(self.font_weight),
+            font_width: other.font_width.or(self.font_width),
             font_style: other.font_style.or(self.font_style),
             background_color: other.background_color.or(self.background_color),
             underline: other.underline.or(self.underline),
@@ -886,6 +952,15 @@ impl From<FontWeight> for HighlightStyle {
     fn from(font_weight: FontWeight) -> Self {
         Self {
             font_weight: Some(font_weight),
+            ..Default::default()
+        }
+    }
+}
+
+impl From<FontWidth> for HighlightStyle {
+    fn from(font_width: FontWidth) -> Self {
+        Self {
+            font_width: Some(font_width),
             ..Default::default()
         }
     }
@@ -1279,6 +1354,7 @@ mod tests {
             fade_out: Some(0.),
             font_style: Some(FontStyle::Italic),
             font_weight: Some(FontWeight(300.)),
+            font_width: None,
             background_color: Some(yellow()),
             underline: Some(UnderlineStyle {
                 thickness: px(2.),
@@ -1311,6 +1387,7 @@ mod tests {
             fade_out: Some(0.),
             font_style: Some(FontStyle::Oblique),
             font_weight: Some(FontWeight(800.)),
+            font_width: None,
             background_color: Some(green()),
             underline: Some(UnderlineStyle {
                 thickness: px(4.),
@@ -1329,6 +1406,7 @@ mod tests {
             fade_out: Some(0.),
             font_style: Some(FontStyle::Oblique),
             font_weight: Some(FontWeight(800.)),
+            font_width: None,
             background_color: Some(green()),
             underline: Some(UnderlineStyle {
                 thickness: px(4.),

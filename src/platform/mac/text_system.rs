@@ -1,6 +1,6 @@
 use crate::{
     Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
-    FontStyle, FontWeight, GlyphId, Hsla, LineLayout, Pixels, PlatformTextSystem, Point,
+    FontStyle, FontWeight, FontWidth, GlyphId, Hsla, LineLayout, Pixels, PlatformTextSystem, Point,
     RenderGlyphParams, Result, Rgba, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun, SharedString,
     Size, point, px, size, swap_rgba_pa_to_bgra,
 };
@@ -27,7 +27,7 @@ use core_text::{
         kCTFontWeightTrait, kCTFontWidthTrait,
     },
     line::CTLine,
-    string_attributes::kCTFontAttributeName,
+    string_attributes::{kCTFontAttributeName, kCTKernAttributeName},
 };
 use font_kit::{
     font::Font as FontKitFont,
@@ -157,7 +157,7 @@ impl PlatformTextSystem for MacTextSystem {
                 &font_kit::properties::Properties {
                     style: font.style.into(),
                     weight: font.weight.into(),
-                    stretch: Default::default(),
+                    stretch: font.width.into(),
                 },
             )?;
 
@@ -560,6 +560,13 @@ impl MacTextSystemState {
                         kCTFontAttributeName,
                         &font.native_font().clone_with_font_size(font_size.into()),
                     );
+                    if let Some(spacing) = run.letter_spacing {
+                        string.set_attribute(
+                            cf_range,
+                            kCTKernAttributeName,
+                            &CFNumber::from(f64::from(spacing.0)),
+                        );
+                    }
                 }
                 break_ligature = !break_ligature;
             }
@@ -718,6 +725,12 @@ impl From<FontWeight> for FontkitWeight {
     }
 }
 
+impl From<FontWidth> for font_kit::properties::Stretch {
+    fn from(value: FontWidth) -> Self {
+        font_kit::properties::Stretch(value.0 / 100.0)
+    }
+}
+
 impl From<FontStyle> for FontkitStyle {
     fn from(style: FontStyle) -> Self {
         match style {
@@ -784,6 +797,7 @@ mod tests {
         let mut style = FontRun {
             font_id,
             len: line.len(),
+            letter_spacing: None,
         };
 
         let layout = fonts.layout_line(line, px(16.), &[style]);
@@ -805,10 +819,12 @@ mod tests {
             FontRun {
                 len: "\u{feff}".len(),
                 font_id,
+                letter_spacing: None,
             },
             FontRun {
                 len: "ab".len(),
                 font_id,
+                letter_spacing: None,
             },
         ];
         let layout = fonts.layout_line(line, px(16.), font_runs);
@@ -827,8 +843,16 @@ mod tests {
 
         let text = "hello world";
         let font_runs = &[
-            FontRun { font_id, len: 5 }, // "hello"
-            FontRun { font_id, len: 6 }, // " world"
+            FontRun {
+                font_id,
+                len: 5,
+                letter_spacing: None,
+            }, // "hello"
+            FontRun {
+                font_id,
+                len: 6,
+                letter_spacing: None,
+            }, // " world"
         ];
 
         let layout = fonts.layout_line(text, px(16.), font_runs);
@@ -848,11 +872,16 @@ mod tests {
         // Test with different font runs - should not insert ZWNJ
         let font_id2 = fonts.font_id(&font("Times")).unwrap_or(font_id);
         let font_runs_different = &[
-            FontRun { font_id, len: 5 }, // "hello"
+            FontRun {
+                font_id,
+                len: 5,
+                letter_spacing: None,
+            }, // "hello"
             // " world"
             FontRun {
                 font_id: font_id2,
                 len: 6,
+                letter_spacing: None,
             },
         ];
 
@@ -877,15 +906,31 @@ mod tests {
         let font_id = fonts.font_id(&font("Helvetica")).unwrap();
 
         let text = "hello";
-        let font_runs = &[FontRun { font_id, len: 5 }];
+        let font_runs = &[FontRun {
+            font_id,
+            len: 5,
+            letter_spacing: None,
+        }];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());
 
         let text = "abc";
         let font_runs = &[
-            FontRun { font_id, len: 1 }, // "a"
-            FontRun { font_id, len: 1 }, // "b"
-            FontRun { font_id, len: 1 }, // "c"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: None,
+            }, // "a"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: None,
+            }, // "b"
+            FontRun {
+                font_id,
+                len: 1,
+                letter_spacing: None,
+            }, // "c"
         ];
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, text.len());
@@ -907,6 +952,26 @@ mod tests {
         let layout = fonts.layout_line(text, px(16.), font_runs);
         assert_eq!(layout.len, 0);
         assert!(layout.runs.is_empty());
+
+        let wide = fonts.layout_line(
+            "TEST",
+            px(16.),
+            &[FontRun {
+                font_id,
+                len: 4,
+                letter_spacing: Some(px(2.0)),
+            }],
+        );
+        let normal = fonts.layout_line(
+            "TEST",
+            px(16.),
+            &[FontRun {
+                font_id,
+                len: 4,
+                letter_spacing: None,
+            }],
+        );
+        assert!(wide.width > normal.width);
     }
 
     #[test]
@@ -951,6 +1016,7 @@ mod tests {
                     &[FontRun {
                         font_id,
                         len: text.len(),
+                        letter_spacing: None,
                     }],
                 );
 

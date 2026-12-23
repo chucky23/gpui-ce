@@ -1,11 +1,13 @@
 mod font_fallbacks;
 mod font_features;
+mod font_width;
 mod line;
 mod line_layout;
 mod line_wrapper;
 
 pub use font_fallbacks::*;
 pub use font_features::*;
+pub use font_width::*;
 pub use line::*;
 pub use line_layout::*;
 pub use line_wrapper::*;
@@ -455,6 +457,7 @@ impl WindowTextSystem {
                 let font_id = self.resolve_font(&run.font);
                 if let Some(font_run) = font_runs.last_mut()
                     && font_id == font_run.font_id
+                    && run.letter_spacing == font_run.letter_spacing
                     && !decoration_changed
                 {
                     font_run.len += run_len_within_line;
@@ -462,6 +465,7 @@ impl WindowTextSystem {
                     font_runs.push(FontRun {
                         len: run_len_within_line,
                         font_id,
+                        letter_spacing: run.letter_spacing,
                     });
                 }
 
@@ -569,6 +573,7 @@ impl WindowTextSystem {
             let font_id = self.resolve_font(&run.font);
             if let Some(font_run) = font_runs.last_mut()
                 && font_id == font_run.font_id
+                && run.letter_spacing == font_run.letter_spacing
                 && !decoration_changed
             {
                 font_run.len += run.len;
@@ -576,6 +581,7 @@ impl WindowTextSystem {
                 font_runs.push(FontRun {
                     len: run.len,
                     font_id,
+                    letter_spacing: run.letter_spacing,
                 });
             }
         }
@@ -608,7 +614,8 @@ pub struct LineWrapperHandle {
 impl Drop for LineWrapperHandle {
     fn drop(&mut self) {
         let mut state = self.text_system.wrapper_pool.lock();
-        let wrapper = self.wrapper.take().unwrap();
+        let mut wrapper = self.wrapper.take().unwrap();
+        wrapper.set_letter_spacing(None);
         state
             .get_mut(&FontIdWithSize {
                 font_id: wrapper.font_id,
@@ -750,6 +757,8 @@ pub struct TextRun {
     pub underline: Option<UnderlineStyle>,
     /// The strikethrough style (if any)
     pub strikethrough: Option<StrikethroughStyle>,
+    /// Additional horizontal spacing to apply between characters (if any)
+    pub letter_spacing: Option<Pixels>,
 }
 
 #[cfg(all(target_os = "macos", test))]
@@ -808,6 +817,9 @@ pub struct Font {
     /// The font weight.
     pub weight: FontWeight,
 
+    /// The font width.
+    pub width: FontWidth,
+
     /// The font style.
     pub style: FontStyle,
 }
@@ -824,6 +836,7 @@ pub fn font(family: impl Into<SharedString>) -> Font {
         family: family.into(),
         features: FontFeatures::default(),
         weight: FontWeight::default(),
+        width: FontWidth::default(),
         style: FontStyle::default(),
         fallbacks: None,
     }

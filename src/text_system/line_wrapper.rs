@@ -2,11 +2,23 @@ use crate::{FontId, FontRun, Pixels, PlatformTextSystem, SharedString, TextRun, 
 use collections::HashMap;
 use std::{borrow::Cow, iter, sync::Arc};
 
+/// Determines whether to truncate text from the start, middle, or end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TruncateFrom {
+    /// Truncate text from the start.
+    Start,
+    /// Truncate text from the end.
+    End,
+    /// Truncate text from the middle, preserving the start and end.
+    Middle,
+}
+
 /// The GPUI line wrapper, used to wrap lines of text to a given width.
 pub struct LineWrapper {
     platform_text_system: Arc<dyn PlatformTextSystem>,
     pub(crate) font_id: FontId,
     pub(crate) font_size: Pixels,
+    letter_spacing: Option<Pixels>,
     cached_ascii_char_widths: [Option<Pixels>; 128],
     cached_other_char_widths: HashMap<char, Pixels>,
 }
@@ -24,9 +36,14 @@ impl LineWrapper {
             platform_text_system: text_system,
             font_id,
             font_size,
+            letter_spacing: None,
             cached_ascii_char_widths: [None; 128],
             cached_other_char_widths: HashMap::default(),
         }
+    }
+
+    pub(crate) fn set_letter_spacing(&mut self, letter_spacing: Option<Pixels>) {
+        self.letter_spacing = letter_spacing;
     }
 
     /// Wrap a line of text to the given width with this wrapper's font and font size.
@@ -43,6 +60,7 @@ impl LineWrapper {
         let mut last_wrap_ix = 0;
         let mut prev_c = '\0';
         let mut index = 0;
+        let mut previous_text_character = false;
         let mut candidates = fragments
             .iter()
             .flat_map(move |fragment| fragment.wrap_boundary_candidates())
@@ -52,9 +70,11 @@ impl LineWrapper {
                 let ix = index;
                 index += candidate.len_utf8();
                 let mut new_prev_c = prev_c;
+                let mut item_had_spacing = false;
                 let item_width = match candidate {
                     WrapBoundaryCandidate::Char { character: c } => {
                         if c == '\n' {
+                            previous_text_character = false;
                             continue;
                         }
 
@@ -77,7 +97,15 @@ impl LineWrapper {
 
                         new_prev_c = c;
 
-                        self.width_for_char(c)
+                        let char_width = self.width_for_char(c);
+                        let spacing = if previous_text_character {
+                            self.letter_spacing.unwrap_or_default()
+                        } else {
+                            px(0.)
+                        };
+                        item_had_spacing = previous_text_character;
+                        previous_text_character = true;
+                        char_width + spacing
                     }
                     WrapBoundaryCandidate::Element {
                         width: element_width,
@@ -108,10 +136,15 @@ impl LineWrapper {
                     if last_candidate_ix > 0 {
                         last_wrap_ix = last_candidate_ix;
                         width -= last_candidate_width;
+                        width -= self.letter_spacing.unwrap_or_default();
                         last_candidate_ix = 0;
                     } else {
                         last_wrap_ix = ix;
-                        width = item_width;
+                        width = if item_had_spacing {
+                            item_width - self.letter_spacing.unwrap_or_default()
+                        } else {
+                            item_width
+                        };
                     }
 
                     if let Some(indent) = indent {
@@ -128,7 +161,117 @@ impl LineWrapper {
         })
     }
 
-    /// Truncate a line of text to the given width with this wrapper's font and font size.
+    /// Determines if a line should be truncated based on its width.
+    ///
+    /// Returns the truncation byte index in `line`.
+    pub fn should_truncate_line(
+        &mut self,
+        line: &str,
+        truncate_width: Pixels,
+        truncation_affix: &str,
+        truncate_from: TruncateFrom,
+    ) -> Option<usize> {
+        let mut width = px(0.);
+        let suffix_width = self.width_for_text(truncation_affix)
+            + if truncation_affix.is_empty() {
+                px(0.)
+            } else {
+                self.letter_spacing.unwrap_or_default()
+            };
+        let mut truncate_ix = 0;
+
+        match truncate_from {
+            TruncateFrom::Start => {
+                let mut previous_text_character = false;
+                for (ix, c) in line.char_indices().rev() {
+                    if width + suffix_width < truncate_width {
+                        truncate_ix = ix;
+                    }
+
+                    let char_width =
+                        self.width_for_char_with_spacing(c, &mut previous_text_character);
+                    width += char_width;
+
+                    if width.floor() > truncate_width {
+                        return Some(truncate_ix);
+                    }
+                }
+            }
+            TruncateFrom::End => {
+                let mut previous_text_character = false;
+                for (ix, c) in line.char_indices() {
+                    if width + suffix_width < truncate_width {
+                        truncate_ix = ix;
+                    }
+
+                    let char_width =
+                        self.width_for_char_with_spacing(c, &mut previous_text_character);
+                    width += char_width;
+
+                    if width.floor() > truncate_width {
+                        return Some(truncate_ix);
+                    }
+                }
+            }
+            TruncateFrom::Middle => {}
+        }
+
+        None
+    }
+
+    fn should_truncate_line_middle(
+        &mut self,
+        line: &str,
+        truncate_width: Pixels,
+        truncation_affix: &str,
+    ) -> Option<(usize, usize)> {
+        let suffix_width = self.width_for_text(truncation_affix);
+        let total_width = self.width_for_text(line);
+
+        if total_width <= truncate_width {
+            return None;
+        }
+
+        let content_budget = truncate_width - suffix_width;
+        if content_budget <= px(0.) {
+            return Some((0, line.len()));
+        }
+
+        let front_budget = content_budget * (2.0 / 3.0);
+        let back_budget = content_budget - front_budget;
+
+        let mut front_width = px(0.);
+        let mut front_end_ix = 0usize;
+        let mut prev_front = false;
+        for (ix, c) in line.char_indices() {
+            let char_width = self.width_for_char_with_spacing(c, &mut prev_front);
+            if front_width + char_width > front_budget {
+                break;
+            }
+            front_width += char_width;
+            front_end_ix = ix + c.len_utf8();
+        }
+
+        let mut back_width = px(0.);
+        let mut back_start_ix = line.len();
+        let mut prev_back = false;
+        for (ix, c) in line.char_indices().rev() {
+            let char_width = self.width_for_char_with_spacing(c, &mut prev_back);
+            if back_width + char_width > back_budget {
+                break;
+            }
+            back_width += char_width;
+            back_start_ix = ix;
+        }
+
+        if front_end_ix >= back_start_ix {
+            return Some((0, line.len()));
+        }
+
+        Some((front_end_ix, back_start_ix))
+    }
+
+    /// Truncate a line of text from the end to the given width with this wrapper's font and font size.
     pub fn truncate_line<'a>(
         &mut self,
         line: SharedString,
@@ -136,32 +279,67 @@ impl LineWrapper {
         truncation_suffix: &str,
         runs: &'a [TextRun],
     ) -> (SharedString, Cow<'a, [TextRun]>) {
-        let mut width = px(0.);
-        let mut suffix_width = truncation_suffix
-            .chars()
-            .map(|c| self.width_for_char(c))
-            .fold(px(0.0), |a, x| a + x);
-        let mut char_indices = line.char_indices();
-        let mut truncate_ix = 0;
-        for (ix, c) in char_indices {
-            if width + suffix_width < truncate_width {
-                truncate_ix = ix;
-            }
+        self.truncate_line_from(
+            line,
+            truncate_width,
+            truncation_suffix,
+            runs,
+            TruncateFrom::End,
+        )
+    }
 
-            let char_width = self.width_for_char(c);
-            width += char_width;
-
-            if width.floor() > truncate_width {
-                let result =
-                    SharedString::from(format!("{}{}", &line[..truncate_ix], truncation_suffix));
+    /// Truncate a line of text from the specified side to the given width.
+    pub fn truncate_line_from<'a>(
+        &mut self,
+        line: SharedString,
+        truncate_width: Pixels,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+        truncate_from: TruncateFrom,
+    ) -> (SharedString, Cow<'a, [TextRun]>) {
+        if truncate_from == TruncateFrom::Middle {
+            if let Some((front_end_ix, back_start_ix)) =
+                self.should_truncate_line_middle(&line, truncate_width, truncation_affix)
+            {
+                let result = SharedString::from(format!(
+                    "{}{truncation_affix}{}",
+                    &line[..front_end_ix],
+                    &line[back_start_ix..]
+                ));
                 let mut runs = runs.to_vec();
-                update_runs_after_truncation(&result, truncation_suffix, &mut runs);
-
+                update_runs_after_middle_truncation(
+                    truncation_affix,
+                    &mut runs,
+                    front_end_ix,
+                    back_start_ix,
+                );
                 return (result, Cow::Owned(runs));
+            } else {
+                return (line, Cow::Borrowed(runs));
             }
         }
 
-        (line, Cow::Borrowed(runs))
+        if let Some(truncate_ix) =
+            self.should_truncate_line(&line, truncate_width, truncation_affix, truncate_from)
+        {
+            let result = match truncate_from {
+                TruncateFrom::Start => SharedString::from(format!(
+                    "{truncation_affix}{}",
+                    &line[line.ceil_char_boundary(truncate_ix + 1)..]
+                )),
+                TruncateFrom::End => SharedString::from(format!(
+                    "{}{truncation_affix}",
+                    line[..truncate_ix]
+                        .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation())
+                )),
+                TruncateFrom::Middle => unreachable!("Middle truncation is handled above"),
+            };
+            let mut runs = runs.to_vec();
+            update_runs_after_truncation(&result, truncation_affix, &mut runs, truncate_from);
+            (result, Cow::Owned(runs))
+        } else {
+            (line, Cow::Borrowed(runs))
+        }
     }
 
     /// Truncate a wrapped multi-line string to at most `max_lines` lines within `wrap_width`.
@@ -173,14 +351,51 @@ impl LineWrapper {
         truncation_affix: &str,
         runs: &'a [TextRun],
     ) -> (SharedString, Cow<'a, [TextRun]>) {
-        if max_lines <= 1 {
-            return self.truncate_line(text, wrap_width * max_lines, truncation_affix, runs);
+        self.truncate_wrapped_line_from(
+            text,
+            wrap_width,
+            max_lines,
+            truncation_affix,
+            runs,
+            TruncateFrom::End,
+        )
+    }
+
+    /// Truncate a wrapped multi-line string from the specified side to at most `max_lines` lines.
+    pub fn truncate_wrapped_line_from<'a>(
+        &mut self,
+        text: SharedString,
+        wrap_width: Pixels,
+        max_lines: usize,
+        truncation_affix: &str,
+        runs: &'a [TextRun],
+        truncate_from: TruncateFrom,
+    ) -> (SharedString, Cow<'a, [TextRun]>) {
+        if max_lines <= 1 || truncate_from == TruncateFrom::Start {
+            return self.truncate_line_from(
+                text,
+                wrap_width * max_lines,
+                truncation_affix,
+                runs,
+                truncate_from,
+            );
+        }
+        if truncate_from == TruncateFrom::Middle {
+            return self.truncate_line_from(
+                text,
+                wrap_width,
+                truncation_affix,
+                runs,
+                truncate_from,
+            );
         }
 
-        let affix_width = truncation_affix
-            .chars()
-            .map(|c| self.width_for_char(c))
-            .fold(px(0.0), |a, x| a + x);
+        let affix_width = self.width_for_text(truncation_affix)
+            + if truncation_affix.is_empty() {
+                px(0.)
+            } else {
+                self.letter_spacing.unwrap_or_default()
+            };
 
         let mut width = px(0.);
         let mut line = 0usize;
@@ -191,6 +406,7 @@ impl LineWrapper {
         let mut prev_c = '\0';
         let mut indent: Option<u32> = None;
         let mut truncate_ix = 0usize;
+        let mut previous_text_character = false;
 
         for (ix, c) in text.char_indices() {
             if c == '\n' {
@@ -199,7 +415,12 @@ impl LineWrapper {
                         .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
                     let result = SharedString::from(format!("{truncated}{truncation_affix}"));
                     let mut runs = runs.to_vec();
-                    update_runs_after_truncation(&result, truncation_affix, &mut runs);
+                    update_runs_after_truncation(
+                        &result,
+                        truncation_affix,
+                        &mut runs,
+                        TruncateFrom::End,
+                    );
                     return (result, Cow::Owned(runs));
                 }
 
@@ -212,10 +433,11 @@ impl LineWrapper {
                 prev_c = '\0';
                 indent = None;
                 truncate_ix = ix + 1;
+                previous_text_character = false;
                 continue;
             }
 
-            let char_width = self.width_for_char(c);
+            let char_width = self.width_for_char_with_spacing(c, &mut previous_text_character);
 
             if Self::is_word_char(c) {
                 if prev_c == ' ' && first_non_whitespace_ix.is_some() {
@@ -242,10 +464,11 @@ impl LineWrapper {
                     if last_candidate_ix > last_wrap_ix {
                         last_wrap_ix = last_candidate_ix;
                         width -= last_candidate_width;
+                        width -= self.letter_spacing.unwrap_or_default();
                         last_candidate_ix = 0;
                     } else {
                         last_wrap_ix = ix;
-                        width = char_width;
+                        width = self.width_for_char(c);
                     }
 
                     if let Some(ind) = indent {
@@ -265,7 +488,12 @@ impl LineWrapper {
                         .trim_end_matches(|c: char| c.is_whitespace() || c.is_ascii_punctuation());
                     let result = SharedString::from(format!("{truncated}{truncation_affix}"));
                     let mut runs = runs.to_vec();
-                    update_runs_after_truncation(&result, truncation_affix, &mut runs);
+                    update_runs_after_truncation(
+                        &result,
+                        truncation_affix,
+                        &mut runs,
+                        TruncateFrom::End,
+                    );
                     return (result, Cow::Owned(runs));
                 }
             }
@@ -340,23 +568,124 @@ impl LineWrapper {
                 &[FontRun {
                     len: buffer.len(),
                     font_id: self.font_id,
+                    letter_spacing: None,
                 }],
             )
             .width
     }
+
+    fn width_for_char_with_spacing(
+        &mut self,
+        c: char,
+        previous_text_character: &mut bool,
+    ) -> Pixels {
+        let width = self.width_for_char(c);
+        let spacing = if *previous_text_character {
+            self.letter_spacing.unwrap_or_default()
+        } else {
+            px(0.)
+        };
+        *previous_text_character = true;
+        width + spacing
+    }
+
+    fn width_for_text(&mut self, text: &str) -> Pixels {
+        let mut previous_text_character = false;
+        text.chars()
+            .map(|character| {
+                self.width_for_char_with_spacing(character, &mut previous_text_character)
+            })
+            .fold(px(0.), |acc, width| acc + width)
+    }
 }
 
-fn update_runs_after_truncation(result: &str, ellipsis: &str, runs: &mut Vec<TextRun>) {
+fn update_runs_after_truncation(
+    result: &str,
+    ellipsis: &str,
+    runs: &mut Vec<TextRun>,
+    truncate_from: TruncateFrom,
+) {
     let mut truncate_at = result.len() - ellipsis.len();
-    for (run_index, run) in runs.iter_mut().enumerate() {
-        if run.len <= truncate_at {
-            truncate_at -= run.len;
-        } else {
-            run.len = truncate_at + ellipsis.len();
-            runs.truncate(run_index + 1);
-            break;
+    match truncate_from {
+        TruncateFrom::Start => {
+            for (run_index, run) in runs.iter_mut().enumerate().rev() {
+                if run.len <= truncate_at {
+                    truncate_at -= run.len;
+                } else {
+                    run.len = truncate_at + ellipsis.len();
+                    runs.splice(..run_index, std::iter::empty());
+                    break;
+                }
+            }
+        }
+        TruncateFrom::End => {
+            for (run_index, run) in runs.iter_mut().enumerate() {
+                if run.len <= truncate_at {
+                    truncate_at -= run.len;
+                } else {
+                    run.len = truncate_at + ellipsis.len();
+                    runs.truncate(run_index + 1);
+                    break;
+                }
+            }
+        }
+        TruncateFrom::Middle => {
+            unreachable!("Middle truncation uses update_runs_after_middle_truncation")
         }
     }
+}
+
+fn update_runs_after_middle_truncation(
+    ellipsis: &str,
+    runs: &mut Vec<TextRun>,
+    front_end_ix: usize,
+    back_start_ix: usize,
+) {
+    let original_runs = std::mem::take(runs);
+    let mut result_runs: Vec<TextRun> = Vec::with_capacity(original_runs.len());
+
+    let mut front_remaining = front_end_ix;
+    let mut front_done = false;
+    for run in &original_runs {
+        if front_done {
+            break;
+        }
+        if run.len <= front_remaining {
+            result_runs.push(run.clone());
+            front_remaining -= run.len;
+        } else {
+            let mut partial = run.clone();
+            partial.len = front_remaining + ellipsis.len();
+            result_runs.push(partial);
+            front_done = true;
+        }
+    }
+    if !front_done {
+        if let Some(last) = result_runs.last_mut() {
+            last.len += ellipsis.len();
+        } else if let Some(first) = original_runs.first() {
+            let mut affix_run = first.clone();
+            affix_run.len = ellipsis.len();
+            result_runs.push(affix_run);
+        }
+    }
+
+    let mut byte_pos = 0usize;
+    for run in &original_runs {
+        let run_end = byte_pos + run.len;
+        if run_end > back_start_ix {
+            if byte_pos < back_start_ix {
+                let mut partial = run.clone();
+                partial.len = run_end - back_start_ix;
+                result_runs.push(partial);
+            } else {
+                result_runs.push(run.clone());
+            }
+        }
+        byte_pos = run_end;
+    }
+
+    *runs = result_runs;
 }
 
 /// A fragment of a line that can be wrapped.
@@ -458,6 +787,7 @@ mod tests {
                     features: FontFeatures::default(),
                     fallbacks: None,
                     weight: FontWeight::default(),
+                    width: crate::FontWidth::default(),
                     style: FontStyle::Normal,
                 },
                 ..Default::default()
@@ -704,7 +1034,7 @@ mod tests {
     fn test_update_run_after_truncation() {
         fn perform_test(result: &str, run_lens: &[usize], result_run_lens: &[usize]) {
             let mut dummy_runs = generate_test_runs(run_lens);
-            update_runs_after_truncation(result, "…", &mut dummy_runs);
+            update_runs_after_truncation(result, "…", &mut dummy_runs, TruncateFrom::End);
             for (run, result_len) in dummy_runs.iter().zip(result_run_lens) {
                 assert_eq!(run.len, *result_len);
             }
@@ -732,6 +1062,46 @@ mod tests {
         // Runs res: Run0 { string: abcd, len: 4, ... }, Run1 { string: efgh, len:
         // 4, ... }, Run2 { string: …, len: 3, ... }
         perform_test("abcdefgh…", &[4, 4, 4], &[4, 4, 3]);
+    }
+
+    #[test]
+    fn test_truncate_start_middle_and_letter_spacing() {
+        let mut wrapper = build_wrapper();
+        let runs = generate_test_runs(&[12]);
+
+        let (start_result, start_runs) = wrapper.truncate_line_from(
+            "abcdefghijkl".into(),
+            px(60.),
+            "…",
+            &runs,
+            TruncateFrom::Start,
+        );
+        assert!(start_result.starts_with('…'));
+        assert!(start_result.ends_with("kl"));
+        assert_eq!(
+            start_runs.iter().map(|run| run.len).sum::<usize>(),
+            start_result.len()
+        );
+
+        let (mid_result, mid_runs) = wrapper.truncate_line_from(
+            "abcdefghijkl".into(),
+            px(60.),
+            "…",
+            &runs,
+            TruncateFrom::Middle,
+        );
+        assert!(mid_result.contains('…'));
+        assert!(mid_result.starts_with('a'));
+        assert!(mid_result.ends_with('l'));
+        assert_eq!(
+            mid_runs.iter().map(|run| run.len).sum::<usize>(),
+            mid_result.len()
+        );
+
+        let normal_width = wrapper.width_for_text("TEST…");
+        wrapper.set_letter_spacing(Some(px(2.0)));
+        let wide_width = wrapper.width_for_text("TEST…");
+        assert!(wide_width > normal_width);
     }
 
     #[test]
