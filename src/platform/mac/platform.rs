@@ -63,10 +63,7 @@ use std::{
     },
 };
 use strum::IntoEnumIterator;
-use util::{
-    ResultExt,
-    command::{new_smol_command, new_std_command},
-};
+use util::{ResultExt, new_std_command};
 
 #[allow(non_upper_case_globals)]
 const NSUTF8StringEncoding: NSUInteger = 4;
@@ -1058,7 +1055,7 @@ impl Platform for MacPlatform {
             .lock()
             .background_executor
             .spawn(async move {
-                if let Some(mut child) = new_smol_command("open")
+                if let Some(mut child) = smol::process::Command::new("open")
                     .arg("--")
                     .arg(path)
                     .spawn()

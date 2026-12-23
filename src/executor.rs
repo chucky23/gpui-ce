@@ -19,7 +19,7 @@ use std::{
     thread::{self, ThreadId},
     time::{Duration, Instant},
 };
-use util::TryFutureExt;
+use util::TryFutureExtBacktrace;
 use waker_fn::waker_fn;
 
 #[cfg(any(test, feature = "test-support"))]
@@ -138,7 +138,7 @@ where
     pub fn detach_and_log_err(self, cx: &App) {
         let location = core::panic::Location::caller();
         cx.foreground_executor()
-            .spawn(self.log_tracked_err(*location))
+            .spawn(self.log_tracked_err_with_backtrace(*location))
             .detach();
     }
 }

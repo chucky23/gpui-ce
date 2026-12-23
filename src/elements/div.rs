@@ -794,7 +794,11 @@ pub trait InteractiveElement: Sized {
         C: TryInto<KeyContext, Error = E>,
         E: Debug,
     {
-        if let Some(key_context) = key_context.try_into().log_err() {
+        if let Some(key_context) = key_context
+            .try_into()
+            .map_err(|error| format!("{error:?}"))
+            .log_err()
+        {
             self.interactivity().key_context = Some(key_context);
         }
         self
