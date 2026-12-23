@@ -79,7 +79,11 @@ impl PlatformDisplay for MacDisplay {
             "AppKit returned a null from CGDisplayCreateUUIDFromDisplayID"
         );
 
-        let bytes = unsafe { CFUUIDGetUUIDBytes(cfuuid) };
+        let bytes = unsafe {
+            let bytes = CFUUIDGetUUIDBytes(cfuuid);
+            core_foundation::base::CFRelease(cfuuid as _);
+            bytes
+        };
         Ok(Uuid::from_bytes([
             bytes.byte0,
             bytes.byte1,

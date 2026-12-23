@@ -16,18 +16,19 @@ use core_graphics::display::CGDirectDisplayID;
 use ctor::ctor;
 use futures::channel::oneshot;
 use objc2::{
-    class, msg_send,
-    rc::autoreleasepool,
+    MainThreadMarker, class, msg_send,
+    rc::{Retained, autoreleasepool},
     runtime::{AnyClass, AnyObject, AnyProtocol, Bool, ClassBuilder, Sel},
     sel,
 };
 #[allow(deprecated)]
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
-    NSAlertStyle, NSAppKitVersionNumber, NSAppKitVersionNumber12_0, NSAutoresizingMaskOptions,
-    NSBackingStoreType, NSEventModifierFlags, NSModalResponse, NSViewLayerContentsRedrawPolicy,
-    NSVisualEffectMaterial, NSVisualEffectState, NSWindowButton, NSWindowCollectionBehavior,
-    NSWindowOcclusionState, NSWindowOrderingMode, NSWindowStyleMask, NSWindowTitleVisibility,
+    NSAlert, NSAlertStyle, NSAppKitVersionNumber, NSAppKitVersionNumber12_0,
+    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSEventModifierFlags, NSModalResponse,
+    NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
+    NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
+    NSWindowStyleMask, NSWindowTitleVisibility,
 };
 use objc2_foundation::{
     NSInteger, NSNotFound, NSOperatingSystemVersion, NSPoint, NSProcessInfo, NSRange, NSRect,
@@ -45,7 +46,10 @@ use std::{
     path::PathBuf,
     ptr::{self, NonNull},
     rc::Rc,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use util::ResultExt;
@@ -159,6 +163,14 @@ unsafe fn build_classes() {
                 handle_view_event as extern "C" fn(&'static AnyObject, Sel, Id),
             );
             decl.add_method(
+                sel!(rightMouseDragged:),
+                handle_view_event as extern "C" fn(&'static AnyObject, Sel, Id),
+            );
+            decl.add_method(
+                sel!(otherMouseDragged:),
+                handle_view_event as extern "C" fn(&'static AnyObject, Sel, Id),
+            );
+            decl.add_method(
                 sel!(scrollWheel:),
                 handle_view_event as extern "C" fn(&'static AnyObject, Sel, Id),
             );
@@ -251,6 +263,11 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(acceptsFirstMouse:),
                 accepts_first_mouse as extern "C" fn(&'static AnyObject, Sel, Id) -> Bool,
+            );
+            decl.add_method(
+                sel!(_opaqueRectForWindowMoveWhenInTitlebar),
+                opaque_rect_for_window_move_when_in_titlebar
+                    as extern "C" fn(&'static AnyObject, Sel) -> NSRect,
             );
 
             decl.add_method(
@@ -413,6 +430,10 @@ unsafe fn build_window_class(name: &'static CStr, superclass: &AnyClass) -> *con
             window_will_exit_fullscreen as extern "C" fn(&'static AnyObject, Sel, Id),
         );
         decl.add_method(
+            sel!(windowDidExitFullScreen:),
+            window_did_exit_fullscreen as extern "C" fn(&'static AnyObject, Sel, Id),
+        );
+        decl.add_method(
             sel!(windowDidMove:),
             window_did_move as extern "C" fn(&'static AnyObject, Sel, Id),
         );
@@ -458,6 +479,10 @@ unsafe fn build_window_class(name: &'static CStr, superclass: &AnyClass) -> *con
             sel!(concludeDragOperation:),
             conclude_drag_operation as extern "C" fn(&'static AnyObject, Sel, Id),
         );
+        decl.add_method(
+            sel!(draggingEnded:),
+            dragging_exited as extern "C" fn(&'static AnyObject, Sel, Id),
+        );
 
         decl.add_method(
             sel!(addTitlebarAccessoryViewController:),
@@ -493,6 +518,19 @@ unsafe fn build_window_class(name: &'static CStr, superclass: &AnyClass) -> *con
     }
 }
 
+struct TrafficLightFrames {
+    titlebar: NSRect,
+    close: NSRect,
+    minimize: NSRect,
+    zoom: NSRect,
+}
+
+struct TrafficLightButtons {
+    close: Retained<NSButton>,
+    minimize: Retained<NSButton>,
+    zoom: Retained<NSButton>,
+}
+
 struct MacWindowState {
     handle: AnyWindowHandle,
     executor: ForegroundExecutor,
@@ -516,6 +554,7 @@ struct MacWindowState {
     last_key_equivalent: Option<KeyDownEvent>,
     synthetic_drag_counter: usize,
     traffic_light_position: Option<Point<Pixels>>,
+    traffic_light_frames: Option<TrafficLightFrames>,
     transparent_titlebar: bool,
     previous_modifiers_changed_event: Option<PlatformInput>,
     keystroke_for_do_command: Option<Keystroke>,
@@ -523,6 +562,7 @@ struct MacWindowState {
     external_files_dragged: bool,
     // Whether the next left-mouse click is also the focusing click.
     first_mouse: bool,
+    app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
@@ -530,6 +570,7 @@ struct MacWindowState {
     select_previous_tab_callback: Option<Box<dyn FnMut()>>,
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
+    closed: Arc<AtomicBool>,
     /// Такт DisplayLink, переданный последнему запросу кадра из `step`. Повтор показа,
     /// отложенного из-за неготового drawable, относится к этому же такту.
     #[cfg(feature = "frame-trace")]
@@ -547,54 +588,121 @@ struct MacWindowState {
 }
 
 impl MacWindowState {
-    fn move_traffic_light(&self) {
+    fn move_traffic_light(&mut self) {
         if let Some(traffic_light_position) = self.traffic_light_position {
             if self.is_fullscreen() {
-                // Moving traffic lights while fullscreen doesn't work,
-                // see https://github.com/zed-industries/zed/issues/4712
+                self.restore_traffic_light();
                 return;
             }
 
-            let titlebar_height = self.titlebar_height();
-
-            unsafe {
-                let close_button: Id = msg_send![
-                    self.native_window,
-                    standardWindowButton: NSWindowButton::CloseButton
-                ];
-                let min_button: Id = msg_send![
-                    self.native_window,
-                    standardWindowButton: NSWindowButton::MiniaturizeButton
-                ];
-                let zoom_button: Id = msg_send![
-                    self.native_window,
-                    standardWindowButton: NSWindowButton::ZoomButton
-                ];
-
-                let mut close_button_frame: NSRect = msg_send![close_button, frame];
-                let mut min_button_frame: NSRect = msg_send![min_button, frame];
-                let mut zoom_button_frame: NSRect = msg_send![zoom_button, frame];
-                let mut origin = point(
-                    traffic_light_position.x,
-                    titlebar_height
-                        - traffic_light_position.y
-                        - px(close_button_frame.size.height as f32),
-                );
-                let button_spacing =
-                    px((min_button_frame.origin.x - close_button_frame.origin.x) as f32);
-
-                close_button_frame.origin = NSPoint::new(origin.x.into(), origin.y.into());
-                let _: () = msg_send![close_button, setFrame: close_button_frame];
-                origin.x += button_spacing;
-
-                min_button_frame.origin = NSPoint::new(origin.x.into(), origin.y.into());
-                let _: () = msg_send![min_button, setFrame: min_button_frame];
-                origin.x += button_spacing;
-
-                zoom_button_frame.origin = NSPoint::new(origin.x.into(), origin.y.into());
-                let _: () = msg_send![zoom_button, setFrame: zoom_button_frame];
-                origin.x += button_spacing;
+            if self.traffic_light_frames.is_none() {
+                self.traffic_light_frames = self.capture_traffic_light_frames();
             }
+
+            let window_height = Pixels::from(self.native_window().frame().size.height);
+            if self.traffic_light_frames.is_some() {
+                // AppKit может пересоздавать стандартные кнопки заголовка,
+                // поэтому запрашиваем живые view при каждой перестановке.
+                let Some(buttons) = self.traffic_light_buttons() else {
+                    return;
+                };
+                let Some(titlebar_container) = Self::titlebar_container(&buttons.close) else {
+                    return;
+                };
+
+                let close_frame = buttons.close.frame();
+                let minimize_frame = buttons.minimize.frame();
+                let button_width = Pixels::from(close_frame.size.width);
+                let button_height = Pixels::from(close_frame.size.height);
+                let button_padding = Pixels::from(
+                    minimize_frame.origin.x - close_frame.origin.x - close_frame.size.width,
+                );
+                let container_height =
+                    button_height + traffic_light_position.y + traffic_light_position.y;
+
+                let mut titlebar_frame = titlebar_container.frame();
+                titlebar_frame.size.height = container_height.to_f64();
+                titlebar_frame.origin.y = (window_height - container_height).to_f64();
+
+                let minimize_x = traffic_light_position.x + button_width + button_padding;
+                let zoom_x = minimize_x + button_width + button_padding;
+
+                titlebar_container.setFrame(titlebar_frame);
+                buttons.close.setFrameOrigin(NSPoint::new(
+                    traffic_light_position.x.to_f64(),
+                    traffic_light_position.y.to_f64(),
+                ));
+                buttons.minimize.setFrameOrigin(NSPoint::new(
+                    minimize_x.to_f64(),
+                    traffic_light_position.y.to_f64(),
+                ));
+                buttons.zoom.setFrameOrigin(NSPoint::new(
+                    zoom_x.to_f64(),
+                    traffic_light_position.y.to_f64(),
+                ));
+
+                titlebar_container.updateTrackingAreas();
+                buttons.close.updateTrackingAreas();
+                buttons.minimize.updateTrackingAreas();
+                buttons.zoom.updateTrackingAreas();
+            }
+        }
+    }
+
+    fn capture_traffic_light_frames(&self) -> Option<TrafficLightFrames> {
+        let buttons = self.traffic_light_buttons()?;
+        let titlebar_container = Self::titlebar_container(&buttons.close)?;
+
+        Some(TrafficLightFrames {
+            titlebar: titlebar_container.frame(),
+            close: buttons.close.frame(),
+            minimize: buttons.minimize.frame(),
+            zoom: buttons.zoom.frame(),
+        })
+    }
+
+    fn native_window(&self) -> &NSWindow {
+        // SAFETY: `MacWindow::open` инициализирует `self.native_window` экземпляром
+        // `GPUIWindow` (`NSWindow`) или `GPUIPanel` (`NSPanel`, наследник `NSWindow`).
+        unsafe { &*self.native_window.cast::<NSWindow>() }
+    }
+
+    fn traffic_light_buttons(&self) -> Option<TrafficLightButtons> {
+        let window = self.native_window();
+        Some(TrafficLightButtons {
+            close: window.standardWindowButton(NSWindowButton::CloseButton)?,
+            minimize: window.standardWindowButton(NSWindowButton::MiniaturizeButton)?,
+            zoom: window.standardWindowButton(NSWindowButton::ZoomButton)?,
+        })
+    }
+
+    fn titlebar_container(close_button: &NSButton) -> Option<Retained<NSView>> {
+        // SAFETY: `close_button` получен от `standardWindowButton(_:)`; `superview()`
+        // возвращает удержанный `Option<Retained<NSView>>`.
+        unsafe {
+            let button_container = close_button.superview()?;
+            button_container.superview()
+        }
+    }
+
+    fn restore_traffic_light(&mut self) {
+        if let Some(frames) = self.traffic_light_frames.take() {
+            let Some(buttons) = self.traffic_light_buttons() else {
+                return;
+            };
+            let Some(titlebar_container) = Self::titlebar_container(&buttons.close) else {
+                return;
+            };
+
+            buttons.close.setFrame(frames.close);
+            buttons.minimize.setFrame(frames.minimize);
+            buttons.zoom.setFrame(frames.zoom);
+            titlebar_container.setFrame(frames.titlebar);
+
+            titlebar_container.updateTrackingAreas();
+            buttons.close.updateTrackingAreas();
+            buttons.minimize.updateTrackingAreas();
+            buttons.zoom.updateTrackingAreas();
         }
     }
 
@@ -713,14 +821,6 @@ impl MacWindowState {
         get_scale_factor(self.native_window)
     }
 
-    fn titlebar_height(&self) -> Pixels {
-        unsafe {
-            let frame: NSRect = msg_send![self.native_window, frame];
-            let content_layout_rect: NSRect = msg_send![self.native_window, contentLayoutRect];
-            px((frame.size.height - content_layout_rect.size.height) as f32)
-        }
-    }
-
     fn window_bounds(&self) -> WindowBounds {
         if self.is_fullscreen() {
             WindowBounds::Fullscreen(self.fullscreen_restore_bounds)
@@ -742,6 +842,7 @@ impl MacWindow {
             titlebar,
             kind,
             is_movable,
+            app_owns_titlebar_drag,
             is_resizable,
             is_minimizable,
             focus,
@@ -874,6 +975,7 @@ impl MacWindow {
                 traffic_light_position: titlebar
                     .as_ref()
                     .and_then(|titlebar| titlebar.traffic_light_position),
+                traffic_light_frames: None,
                 transparent_titlebar: titlebar
                     .as_ref()
                     .is_none_or(|titlebar| titlebar.appears_transparent),
@@ -882,6 +984,7 @@ impl MacWindow {
                 do_command_handled: None,
                 external_files_dragged: false,
                 first_mouse: false,
+                app_owns_titlebar_drag,
                 fullscreen_restore_bounds: Bounds::default(),
                 move_tab_to_new_window_callback: None,
                 merge_all_windows_callback: None,
@@ -889,6 +992,7 @@ impl MacWindow {
                 select_previous_tab_callback: None,
                 toggle_tab_bar_callback: None,
                 activated_least_once: false,
+                closed: Arc::new(AtomicBool::new(false)),
                 #[cfg(feature = "frame-trace")]
                 last_requested_trace_display_tick: None,
                 #[cfg(not(feature = "macos-blade"))]
@@ -1160,6 +1264,16 @@ impl Drop for MacWindow {
     }
 }
 
+/// Выполняет `f`, только если окно ещё не закрыто.
+///
+/// Нужен для отложенных задач на главном потоке, обращающихся к `native_window`:
+/// отправка сообщений освобождённому окну AppKit приводит к падению.
+fn if_window_not_closed(closed: Arc<AtomicBool>, f: impl FnOnce()) {
+    if !closed.load(Ordering::Acquire) {
+        f();
+    }
+}
+
 impl PlatformWindow for MacWindow {
     fn bounds(&self) -> Bounds<Pixels> {
         self.0.as_ref().lock().bounds()
@@ -1180,15 +1294,16 @@ impl PlatformWindow for MacWindow {
     fn resize(&mut self, size: Size<Pixels>) {
         let this = self.0.lock();
         let window = this.native_window;
+        let closed = this.closed.clone();
         this.executor
             .spawn(async move {
-                unsafe {
+                if_window_not_closed(closed, || unsafe {
                     let content_size = NSSize {
                         width: size.width.0 as f64,
                         height: size.height.0 as f64,
                     };
                     let _: () = msg_send![window, setContentSize: content_size];
-                }
+                });
             })
             .detach();
     }
@@ -1253,6 +1368,12 @@ impl PlatformWindow for MacWindow {
                 let _: () = msg_send![native_window, setTabbingIdentifier: NIL];
             }
         }
+    }
+
+    fn set_traffic_light_position(&self, position: Point<Pixels>) {
+        let mut state = self.0.lock();
+        state.traffic_light_position = Some(position);
+        state.move_traffic_light();
     }
 
     fn scale_factor(&self) -> f32 {
@@ -1342,83 +1463,93 @@ impl PlatformWindow for MacWindow {
         detail: Option<&str>,
         answers: &[PromptButton],
     ) -> Option<oneshot::Receiver<usize>> {
-        let latest_non_cancel_label = answers
+        // Первая кнопка NSAlert сохраняет Return, а Cancel сохраняет Escape, но начальный
+        // фокус клавиатуры по умолчанию попадает на Cancel, делая среднюю кнопку диалогов
+        // вроде «Save / Don't Save / Cancel» недоступной с клавиатуры. Переводим фокус
+        // на последнюю не-Cancel кнопку с индексом > 0.
+        let initial_focus_ix = answers
             .iter()
             .enumerate()
             .rev()
             .find(|(_, label)| !label.is_cancel())
-            .filter(|&(label_index, _)| label_index > 0);
+            .map(|(ix, _)| ix)
+            .filter(|&ix| ix > 0);
 
-        unsafe {
-            let alert: Id = msg_send![class!(NSAlert), alloc];
-            let alert: Id = msg_send![alert, init];
-            let alert_style = match level {
-                PromptLevel::Info => NSAlertStyle::Informational,
-                PromptLevel::Warning => NSAlertStyle::Warning,
-                PromptLevel::Critical => NSAlertStyle::Critical,
-            };
-            let _: () = msg_send![alert, setAlertStyle: alert_style];
-            let msg_str = ns_string(msg);
-            let _: () = msg_send![alert, setMessageText: &*msg_str];
-            if let Some(detail) = detail {
-                let detail_str = ns_string(detail);
-                let _: () = msg_send![alert, setInformativeText: &*detail_str];
-            }
+        let mtm =
+            MainThreadMarker::new().expect("MacWindow::prompt must be called on the main thread");
+        let alert = NSAlert::new(mtm);
+        alert.setAlertStyle(match level {
+            PromptLevel::Critical => NSAlertStyle::Critical,
+            PromptLevel::Warning => NSAlertStyle::Warning,
+            PromptLevel::Info => NSAlertStyle::Informational,
+        });
+        let message = NSString::from_str(msg);
+        alert.setMessageText(message.as_ref());
 
-            for (ix, answer) in answers
-                .iter()
-                .enumerate()
-                .filter(|&(ix, _)| Some(ix) != latest_non_cancel_label.map(|(ix, _)| ix))
-            {
-                let label = ns_string(answer.label());
-                let button: Id = msg_send![alert, addButtonWithTitle: &*label];
-                let _: () = msg_send![button, setTag: ix as NSInteger];
-
-                if answer.is_cancel() {
-                    // Bind Escape Key to Cancel Button
-                    if let Some(key) = std::char::from_u32(super::events::ESCAPE_KEY as u32) {
-                        let key_str = ns_string(&key.to_string());
-                        let _: () = msg_send![button, setKeyEquivalent: &*key_str];
-                    }
-                }
-            }
-            if let Some((ix, answer)) = latest_non_cancel_label {
-                let label = ns_string(answer.label());
-                let button: Id = msg_send![alert, addButtonWithTitle: &*label];
-                let _: () = msg_send![button, setTag: ix as NSInteger];
-            }
-
-            let (done_tx, done_rx) = oneshot::channel();
-            let done_tx = Cell::new(Some(done_tx));
-            let block = RcBlock::new(move |answer: NSModalResponse| {
-                if let Some(done_tx) = done_tx.take() {
-                    let _ = done_tx.send(answer.try_into().unwrap());
-                }
-            });
-            let native_window = self.0.lock().native_window;
-            let executor = self.0.lock().executor.clone();
-            executor
-                .spawn(async move {
-                    let _: () = msg_send![
-                        alert,
-                        beginSheetModalForWindow: native_window,
-                        completionHandler: &*block
-                    ];
-                })
-                .detach();
-
-            Some(done_rx)
+        if let Some(detail) = detail {
+            let detail_text = NSString::from_str(detail);
+            alert.setInformativeText(detail_text.as_ref());
         }
+
+        let mut initial_focus_button: Option<Retained<NSButton>> = None;
+        for (ix, answer) in answers.iter().enumerate() {
+            let title = NSString::from_str(answer.label());
+            let button = alert.addButtonWithTitle(&title);
+            button.setTag(ix as NSInteger);
+
+            if answer.is_cancel() {
+                if let Some(key) = core::char::from_u32(super::events::ESCAPE_KEY as u32) {
+                    let key = NSString::from_str(&key.to_string());
+                    button.setKeyEquivalent(&key);
+                }
+            } else if Some(ix) == initial_focus_ix {
+                initial_focus_button = Some(button);
+            }
+        }
+
+        if let Some(button) = initial_focus_button {
+            alert.window().setInitialFirstResponder(Some(&button));
+        }
+
+        let (done_tx, done_rx) = oneshot::channel();
+        let done_tx = Cell::new(Some(done_tx));
+
+        let block = RcBlock::new(move |answer: NSModalResponse| {
+            if let Some(done_tx) = done_tx.take()
+                && let Ok(index) = answer.try_into()
+            {
+                done_tx.send(index).ok();
+            }
+        });
+
+        let lock = self.0.lock();
+        let native_window = lock.native_window;
+        let closed = lock.closed.clone();
+        let executor = lock.executor.clone();
+        executor
+            .spawn(async move {
+                if_window_not_closed(closed, move || {
+                    // SAFETY: `native_window` указывает на живой `NSWindow`/`NSPanel`, пока
+                    // флаг `closed` не выставлен в `close_window`.
+                    let sheet_window: &NSWindow = unsafe { &*native_window.cast::<NSWindow>() };
+                    alert.beginSheetModalForWindow_completionHandler(sheet_window, Some(&block));
+                });
+            })
+            .detach();
+
+        Some(done_rx)
     }
 
     fn activate(&self) {
-        let window = self.0.lock().native_window;
-        let executor = self.0.lock().executor.clone();
+        let lock = self.0.lock();
+        let window = lock.native_window;
+        let closed = lock.closed.clone();
+        let executor = lock.executor.clone();
         executor
             .spawn(async move {
-                unsafe {
+                if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, makeKeyAndOrderFront: NIL];
-                }
+                });
             })
             .detach();
     }
@@ -1539,12 +1670,13 @@ impl PlatformWindow for MacWindow {
     fn show_character_palette(&self) {
         let this = self.0.lock();
         let window = this.native_window;
+        let closed = this.closed.clone();
         this.executor
             .spawn(async move {
-                unsafe {
+                if_window_not_closed(closed, || unsafe {
                     let app: Id = msg_send![class!(NSApplication), sharedApplication];
                     let _: () = msg_send![app, orderFrontCharacterPalette: window];
-                }
+                });
             })
             .detach();
     }
@@ -1559,11 +1691,12 @@ impl PlatformWindow for MacWindow {
     fn zoom(&self) {
         let this = self.0.lock();
         let window = this.native_window;
+        let closed = this.closed.clone();
         this.executor
             .spawn(async move {
-                unsafe {
+                if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, zoom: NIL];
-                }
+                });
             })
             .detach();
     }
@@ -1571,11 +1704,12 @@ impl PlatformWindow for MacWindow {
     fn toggle_fullscreen(&self) {
         let this = self.0.lock();
         let window = this.native_window;
+        let closed = this.closed.clone();
         this.executor
             .spawn(async move {
-                unsafe {
+                if_window_not_closed(closed, || unsafe {
                     let _: () = msg_send![window, toggleFullScreen: NIL];
-                }
+                });
             })
             .detach();
     }
@@ -1840,9 +1974,10 @@ impl PlatformWindow for MacWindow {
     fn titlebar_double_click(&self) {
         let this = self.0.lock();
         let window = this.native_window;
+        let closed = this.closed.clone();
         this.executor
             .spawn(async move {
-                unsafe {
+                if_window_not_closed(closed, || unsafe {
                     let defaults: Id = msg_send![class!(NSUserDefaults), standardUserDefaults];
                     let domain = ns_string("NSGlobalDomain");
                     let key = ns_string("AppleActionOnDoubleClick");
@@ -1879,7 +2014,7 @@ impl PlatformWindow for MacWindow {
                             let _: () = msg_send![window, zoom: NIL];
                         }
                     }
-                }
+                });
             })
             .detach();
     }
@@ -2132,7 +2267,8 @@ extern "C" fn handle_key_event(this: &AnyObject, native_event: Id, key_equivalen
             if is_composing
                 || (key_down_event.keystroke.key_char.is_none()
                     && !key_down_event.keystroke.modifiers.control
-                    && !key_down_event.keystroke.modifiers.function)
+                    && !key_down_event.keystroke.modifiers.function
+                    && !key_down_event.keystroke.modifiers.platform)
             {
                 {
                     let mut lock = window_state.as_ref().lock();
@@ -2362,6 +2498,7 @@ extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: Id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
     lock.fullscreen_restore_bounds = lock.bounds();
+    lock.restore_traffic_light();
 
     let min_version = NSOperatingSystemVersion {
         majorVersion: 15,
@@ -2391,6 +2528,11 @@ extern "C" fn window_will_exit_fullscreen(this: &AnyObject, _: Sel, _: Id) {
             let _: () = msg_send![lock.native_window, setTitlebarAppearsTransparent: Bool::YES];
         }
     }
+}
+
+extern "C" fn window_did_exit_fullscreen(this: &AnyObject, _: Sel, _: Id) {
+    let window_state = unsafe { get_window_state(this) };
+    window_state.as_ref().lock().move_traffic_light();
 }
 
 pub(crate) fn is_macos_version_at_least(version: NSOperatingSystemVersion) -> bool {
@@ -2443,10 +2585,12 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: I
     let is_active: bool = unsafe { msg_send![lock.native_window, isKeyWindow] };
 
     if selector == sel!(windowDidBecomeKey:) && !is_active {
+        let native_window = lock.native_window;
+        drop(lock);
         unsafe {
-            let _: () = msg_send![lock.native_window, resignKeyWindow];
-            return;
+            let _: () = msg_send![native_window, resignKeyWindow];
         }
+        return;
     }
 
     let executor = lock.executor.clone();
@@ -2513,6 +2657,7 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
         let close_callback = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
+            lock.closed.store(true, Ordering::Release);
             lock.close_callback.take()
         };
 
@@ -2838,12 +2983,17 @@ extern "C" fn do_command_by_selector(this: &AnyObject, _: Sel, _: Sel) {
 extern "C" fn view_did_change_effective_appearance(this: &AnyObject, _: Sel) {
     unsafe {
         let state = get_window_state(this);
-        let mut lock = state.as_ref().lock();
-        if let Some(mut callback) = lock.appearance_changed_callback.take() {
-            drop(lock);
+        let appearance_changed_callback = {
+            let mut lock = state.as_ref().lock();
+            lock.appearance_changed_callback.take()
+        };
+        if let Some(mut callback) = appearance_changed_callback {
             callback();
             state.lock().appearance_changed_callback = Some(callback);
         }
+
+        // AppKit может заново разложить стандартные кнопки заголовка при смене темы.
+        state.lock().move_traffic_light();
     }
 }
 
@@ -2852,6 +3002,17 @@ extern "C" fn accepts_first_mouse(this: &AnyObject, _: Sel, _: Id) -> Bool {
     let mut lock = window_state.as_ref().lock();
     lock.first_mouse = true;
     Bool::YES
+}
+
+extern "C" fn opaque_rect_for_window_move_when_in_titlebar(this: &AnyObject, _: Sel) -> NSRect {
+    let zero_rect = NSRect::new(NSPoint::new(0., 0.), NSSize::new(0., 0.));
+    let window_state = unsafe { get_window_state(this) };
+    let app_owns_titlebar_drag = window_state.as_ref().lock().app_owns_titlebar_drag;
+    if app_owns_titlebar_drag {
+        unsafe { msg_send![this, bounds] }
+    } else {
+        zero_rect
+    }
 }
 
 extern "C" fn character_index_for_point(this: &AnyObject, _: Sel, position: NSPoint) -> NSUInteger {
@@ -2875,11 +3036,9 @@ extern "C" fn dragging_entered(this: &AnyObject, _: Sel, dragging_info: Id) -> N
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
     let paths = external_paths_from_event(dragging_info);
-    if let Some(event) =
-        paths.map(|paths| PlatformInput::FileDrop(FileDropEvent::Entered { position, paths }))
-        && send_new_event(&window_state, event)
+    if let Some(event) = paths.map(|paths| FileDropEvent::Entered { position, paths })
+        && send_file_drop_event(window_state, event)
     {
-        window_state.lock().external_files_dragged = true;
         return NSDragOperationCopy;
     }
     NSDragOperationNone
@@ -2888,10 +3047,7 @@ extern "C" fn dragging_entered(this: &AnyObject, _: Sel, dragging_info: Id) -> N
 extern "C" fn dragging_updated(this: &AnyObject, _: Sel, dragging_info: Id) -> NSDragOperation {
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    if send_new_event(
-        &window_state,
-        PlatformInput::FileDrop(FileDropEvent::Pending { position }),
-    ) {
+    if send_file_drop_event(window_state, FileDropEvent::Pending { position }) {
         NSDragOperationCopy
     } else {
         NSDragOperationNone
@@ -2900,21 +3056,13 @@ extern "C" fn dragging_updated(this: &AnyObject, _: Sel, dragging_info: Id) -> N
 
 extern "C" fn dragging_exited(this: &AnyObject, _: Sel, _: Id) {
     let window_state = unsafe { get_window_state(this) };
-    send_new_event(
-        &window_state,
-        PlatformInput::FileDrop(FileDropEvent::Exited),
-    );
-    window_state.lock().external_files_dragged = false;
+    send_file_drop_event(window_state, FileDropEvent::Exited);
 }
 
 extern "C" fn perform_drag_operation(this: &AnyObject, _: Sel, dragging_info: Id) -> Bool {
     let window_state = unsafe { get_window_state(this) };
     let position = drag_event_position(&window_state, dragging_info);
-    send_new_event(
-        &window_state,
-        PlatformInput::FileDrop(FileDropEvent::Submit { position }),
-    )
-    .to_objc()
+    send_file_drop_event(window_state, FileDropEvent::Submit { position }).to_objc()
 }
 
 fn external_paths_from_event(dragging_info: Id) -> Option<ExternalPaths> {
@@ -2940,10 +3088,7 @@ fn external_paths_from_event(dragging_info: Id) -> Option<ExternalPaths> {
 
 extern "C" fn conclude_drag_operation(this: &AnyObject, _: Sel, _: Id) {
     let window_state = unsafe { get_window_state(this) };
-    send_new_event(
-        &window_state,
-        PlatformInput::FileDrop(FileDropEvent::Exited),
-    );
+    send_file_drop_event(window_state, FileDropEvent::Exited);
 }
 
 async fn synthetic_drag(
@@ -2989,13 +3134,30 @@ async fn synthetic_drag(
     }
 }
 
-fn send_new_event(window_state_lock: &Mutex<MacWindowState>, e: PlatformInput) -> bool {
-    let window_state = window_state_lock.lock().event_callback.take();
-    if let Some(mut callback) = window_state {
-        callback(e);
-        window_state_lock.lock().event_callback = Some(callback);
+fn send_file_drop_event(
+    window_state: Arc<Mutex<MacWindowState>>,
+    file_drop_event: FileDropEvent,
+) -> bool {
+    let external_files_dragged = match file_drop_event {
+        FileDropEvent::Entered { .. } => Some(true),
+        FileDropEvent::Exited => Some(false),
+        _ => None,
+    };
+
+    let mut lock = window_state.lock();
+    if let Some(mut callback) = lock.event_callback.take() {
+        drop(lock);
+        callback(PlatformInput::FileDrop(file_drop_event));
+        let mut lock = window_state.lock();
+        lock.event_callback = Some(callback);
+        if let Some(external_files_dragged) = external_files_dragged {
+            lock.external_files_dragged = external_files_dragged;
+        }
         true
     } else {
+        if let Some(false) = external_files_dragged {
+            lock.external_files_dragged = false;
+        }
         false
     }
 }

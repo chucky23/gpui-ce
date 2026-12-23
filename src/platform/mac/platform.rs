@@ -32,10 +32,12 @@ use objc2::{
 };
 use objc2_app_kit::{
     NSApplicationActivationPolicy, NSControlStateValueOn, NSEventModifierFlags, NSModalResponse,
-    NSModalResponseOK, NSPasteboardTypePNG, NSPasteboardTypeRTF, NSPasteboardTypeRTFD,
-    NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSModalResponseOK, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+    NSPasteboardTypeRTFD, NSPasteboardTypeString, NSPasteboardTypeTIFF,
 };
-use objc2_foundation::{NSCopying, NSInteger, NSProcessInfo, NSRange, NSString, NSUInteger};
+use objc2_foundation::{
+    NSCopying, NSData, NSInteger, NSProcessInfo, NSRange, NSString, NSUInteger,
+};
 use parking_lot::Mutex;
 use ptr::null_mut;
 use semver::Version;
@@ -241,7 +243,7 @@ pub(crate) struct MacPlatformState {
     headless: bool,
     #[cfg(feature = "testing-hooks")]
     activation_policy: crate::testing_hooks::MacActivationPolicy,
-    pasteboard: Id,
+    pasteboard: Retained<NSPasteboard>,
     text_hash_pasteboard_type: Retained<NSString>,
     metadata_pasteboard_type: Retained<NSString>,
     reopen: Option<Box<dyn FnMut()>>,
@@ -309,7 +311,7 @@ impl MacPlatform {
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             renderer_context: renderer::Context::default(),
-            pasteboard: unsafe { msg_send![class!(NSPasteboard), generalPasteboard] },
+            pasteboard: NSPasteboard::generalPasteboard(),
             text_hash_pasteboard_type: ns_string("zed-text-hash"),
             metadata_pasteboard_type: ns_string("zed-metadata"),
             reopen: None,
@@ -327,17 +329,8 @@ impl MacPlatform {
         }))
     }
 
-    unsafe fn read_from_pasteboard(&self, pasteboard: Id, kind: &NSString) -> Option<&[u8]> {
-        unsafe {
-            let data: Id = msg_send![pasteboard, dataForType: kind];
-            if data == NIL {
-                None
-            } else {
-                let bytes: *const c_void = msg_send![data, bytes];
-                let length: NSUInteger = msg_send![data, length];
-                Some(slice::from_raw_parts(bytes.cast::<u8>(), length))
-            }
-        }
+    fn read_from_pasteboard(&self, pasteboard: &NSPasteboard, kind: &NSString) -> Option<Vec<u8>> {
+        pasteboard.dataForType(kind).map(|data| data.to_vec())
     }
 
     unsafe fn create_menu_bar(
@@ -634,18 +627,23 @@ impl Platform for MacPlatform {
         }
     }
 
-    fn restart(&self, _binary_path: Option<PathBuf>) {
+    fn restart(&self, binary_path: Option<PathBuf>) {
         use std::os::unix::process::CommandExt as _;
 
         let app_pid = std::process::id().to_string();
-        let app_path = self
-            .app_path()
-            .ok()
-            // When the app is not bundled, `app_path` returns the
-            // directory containing the executable. Disregard this
-            // and get the path to the executable itself.
-            .and_then(|path| (path.extension()?.to_str()? == "app").then_some(path))
-            .unwrap_or_else(|| std::env::current_exe().unwrap());
+        let Some(app_path) = binary_path
+            .or_else(|| {
+                self.app_path()
+                    .ok()
+                    // When the app is not bundled, `app_path` returns the
+                    // directory containing the executable. Disregard this
+                    // and get the path to the executable itself.
+                    .and_then(|path| (path.extension()?.to_str()? == "app").then_some(path))
+            })
+            .or_else(|| std::env::current_exe().log_err())
+        else {
+            return;
+        };
 
         // Wait until this process has exited and then re-open this path.
         let script = r#"
@@ -990,6 +988,7 @@ impl Platform for MacPlatform {
             .background_executor
             .spawn(async move {
                 if let Some(mut child) = new_smol_command("open")
+                    .arg("--")
                     .arg(path)
                     .spawn()
                     .context("invoking open command")
@@ -1177,7 +1176,7 @@ impl Platform for MacPlatform {
                     None => {
                         // Writing an empty list of entries just clears the clipboard.
                         let state = self.0.lock();
-                        let _: NSInteger = msg_send![state.pasteboard, clearContents];
+                        state.pasteboard.clearContents();
                     }
                 }
             } else {
@@ -1201,7 +1200,7 @@ impl Platform for MacPlatform {
                 };
 
                 let state = self.0.lock();
-                let _: NSInteger = msg_send![state.pasteboard, clearContents];
+                state.pasteboard.clearContents();
 
                 // Only set rich text clipboard types if we actually have 1+ images to include.
                 if any_images {
@@ -1211,7 +1210,7 @@ impl Platform for MacPlatform {
                     );
                     if rtfd_data != NIL {
                         let _: bool = msg_send![
-                            state.pasteboard,
+                            &*state.pasteboard,
                             setData: rtfd_data,
                             forType: NSPasteboardTypeRTFD
                         ];
@@ -1223,7 +1222,7 @@ impl Platform for MacPlatform {
                     );
                     if rtf_data != NIL {
                         let _: bool = msg_send![
-                            state.pasteboard,
+                            &*state.pasteboard,
                             setData: rtf_data,
                             forType: NSPasteboardTypeRTF
                         ];
@@ -1232,7 +1231,7 @@ impl Platform for MacPlatform {
 
                 let plain_text = attributed_string.string();
                 let _: bool = msg_send![
-                    state.pasteboard,
+                    &*state.pasteboard,
                     setString: plain_text,
                     forType: NSPasteboardTypeString
                 ];
@@ -1242,37 +1241,22 @@ impl Platform for MacPlatform {
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         let state = self.0.lock();
-        let pasteboard = state.pasteboard;
+        let pasteboard = &state.pasteboard;
 
         // First, see if it's a string.
-        unsafe {
-            let types: Id = msg_send![pasteboard, types];
-            let string_type = ns_string("public.utf8-plain-text");
+        let string_type = ns_string("public.utf8-plain-text");
+        let has_string = pasteboard
+            .types()
+            .is_some_and(|types| types.iter().any(|kind| kind.isEqualToString(&string_type)));
+        if has_string {
+            let text_bytes = self.read_from_pasteboard(pasteboard, &string_type)?;
+            return Some(self.read_string_from_clipboard(&state, &text_bytes));
+        }
 
-            let has_string: bool = msg_send![types, containsObject: &*string_type];
-            if has_string {
-                let data: Id = msg_send![pasteboard, dataForType: &*string_type];
-                if data == NIL {
-                    return None;
-                }
-                let raw_bytes: *const c_void = msg_send![data, bytes];
-                if raw_bytes.is_null() {
-                    // https://developer.apple.com/documentation/foundation/nsdata/1410616-bytes?language=objc
-                    // "If the length of the NSData object is 0, this property returns nil."
-                    return Some(self.read_string_from_clipboard(&state, &[]));
-                } else {
-                    let len: NSUInteger = msg_send![data, length];
-                    let bytes = slice::from_raw_parts(raw_bytes.cast::<u8>(), len);
-
-                    return Some(self.read_string_from_clipboard(&state, bytes));
-                }
-            }
-
-            // If it wasn't a string, try the various supported image types.
-            for format in ImageFormat::iter() {
-                if let Some(item) = try_clipboard_image(pasteboard, format) {
-                    return Some(item);
-                }
+        // If it wasn't a string, try the various supported image types.
+        for format in ImageFormat::iter() {
+            if let Some(item) = self.try_clipboard_image(pasteboard, format) {
+                return Some(item);
             }
         }
 
@@ -1387,117 +1371,84 @@ impl Platform for MacPlatform {
 }
 
 impl MacPlatform {
-    unsafe fn read_string_from_clipboard(
+    fn read_string_from_clipboard(
         &self,
         state: &MacPlatformState,
         text_bytes: &[u8],
     ) -> ClipboardItem {
-        unsafe {
-            let text = String::from_utf8_lossy(text_bytes).to_string();
-            let metadata = self
-                .read_from_pasteboard(state.pasteboard, &state.text_hash_pasteboard_type)
-                .and_then(|hash_bytes| {
-                    let hash_bytes = hash_bytes.try_into().ok()?;
-                    let hash = u64::from_be_bytes(hash_bytes);
-                    let metadata = self
-                        .read_from_pasteboard(state.pasteboard, &state.metadata_pasteboard_type)?;
+        let text = String::from_utf8_lossy(text_bytes).to_string();
+        let metadata = self
+            .read_from_pasteboard(&state.pasteboard, &state.text_hash_pasteboard_type)
+            .and_then(|hash_bytes| {
+                let hash_bytes = hash_bytes.as_slice().try_into().ok()?;
+                let hash = u64::from_be_bytes(hash_bytes);
+                let metadata =
+                    self.read_from_pasteboard(&state.pasteboard, &state.metadata_pasteboard_type)?;
 
-                    if hash == ClipboardString::text_hash(&text) {
-                        String::from_utf8(metadata.to_vec()).ok()
-                    } else {
-                        None
-                    }
-                });
+                if hash == ClipboardString::text_hash(&text) {
+                    String::from_utf8(metadata).ok()
+                } else {
+                    None
+                }
+            });
 
-            ClipboardItem {
-                entries: vec![ClipboardEntry::String(ClipboardString { text, metadata })],
-            }
+        ClipboardItem {
+            entries: vec![ClipboardEntry::String(ClipboardString { text, metadata })],
         }
     }
 
-    unsafe fn write_plaintext_to_clipboard(&self, string: &ClipboardString) {
-        unsafe {
-            let state = self.0.lock();
-            let _: NSInteger = msg_send![state.pasteboard, clearContents];
+    fn write_plaintext_to_clipboard(&self, string: &ClipboardString) {
+        let state = self.0.lock();
+        state.pasteboard.clearContents();
 
-            let text_bytes: Id = msg_send![
-                class!(NSData),
-                dataWithBytes: string.text.as_ptr() as *const c_void,
-                length: string.text.len()
-            ];
-            let _: bool = msg_send![
-                state.pasteboard,
-                setData: text_bytes,
-                forType: NSPasteboardTypeString
-            ];
+        let text_bytes = NSData::with_bytes(string.text.as_bytes());
+        state
+            .pasteboard
+            .setData_forType(Some(&text_bytes), unsafe { NSPasteboardTypeString });
 
-            if let Some(metadata) = string.metadata.as_ref() {
-                let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();
-                let hash_bytes: Id = msg_send![
-                    class!(NSData),
-                    dataWithBytes: hash_bytes.as_ptr() as *const c_void,
-                    length: hash_bytes.len()
-                ];
-                let _: bool = msg_send![
-                    state.pasteboard,
-                    setData: hash_bytes,
-                    forType: &*state.text_hash_pasteboard_type
-                ];
+        if let Some(metadata) = string.metadata.as_ref() {
+            let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();
+            let hash_bytes = NSData::with_bytes(&hash_bytes);
+            state
+                .pasteboard
+                .setData_forType(Some(&hash_bytes), &state.text_hash_pasteboard_type);
 
-                let metadata_bytes: Id = msg_send![
-                    class!(NSData),
-                    dataWithBytes: metadata.as_ptr() as *const c_void,
-                    length: metadata.len()
-                ];
-                let _: bool = msg_send![
-                    state.pasteboard,
-                    setData: metadata_bytes,
-                    forType: &*state.metadata_pasteboard_type
-                ];
-            }
+            let metadata_bytes = NSData::with_bytes(metadata.as_bytes());
+            state
+                .pasteboard
+                .setData_forType(Some(&metadata_bytes), &state.metadata_pasteboard_type);
         }
     }
 
-    unsafe fn write_image_to_clipboard(&self, image: &Image) {
-        unsafe {
-            let state = self.0.lock();
-            let _: NSInteger = msg_send![state.pasteboard, clearContents];
+    fn write_image_to_clipboard(&self, image: &Image) {
+        let state = self.0.lock();
+        state.pasteboard.clearContents();
 
-            let bytes: Id = msg_send![
-                class!(NSData),
-                dataWithBytes: image.bytes.as_ptr() as *const c_void,
-                length: image.bytes.len()
-            ];
-            let ut_type: UTType = image.format.into();
-            let _: bool = msg_send![
-                state.pasteboard,
-                setData: bytes,
-                forType: ut_type.as_ns_string()
-            ];
-        }
+        let bytes = NSData::with_bytes(&image.bytes);
+        let ut_type: UTType = image.format.into();
+        state
+            .pasteboard
+            .setData_forType(Some(&bytes), ut_type.as_ns_string());
     }
-}
 
-fn try_clipboard_image(pasteboard: Id, format: ImageFormat) -> Option<ClipboardItem> {
-    let ut_type: UTType = format.into();
-
-    unsafe {
-        let types: Id = msg_send![pasteboard, types];
-        let contains: bool = msg_send![types, containsObject: ut_type.as_ns_string()];
+    fn try_clipboard_image(
+        &self,
+        pasteboard: &NSPasteboard,
+        format: ImageFormat,
+    ) -> Option<ClipboardItem> {
+        let ut_type: UTType = format.into();
+        let contains = pasteboard.types().is_some_and(|types| {
+            types
+                .iter()
+                .any(|kind| kind.isEqualToString(ut_type.as_ns_string()))
+        });
         if contains {
-            let data: Id = msg_send![pasteboard, dataForType: ut_type.as_ns_string()];
-            if data == NIL {
-                None
-            } else {
-                let raw_bytes: *const c_void = msg_send![data, bytes];
-                let len: NSUInteger = msg_send![data, length];
-                let bytes = Vec::from(slice::from_raw_parts(raw_bytes.cast::<u8>(), len));
-                let id = hash(&bytes);
+            let bytes = self.read_from_pasteboard(pasteboard, ut_type.as_ns_string())?;
+            let id = hash(&bytes);
 
-                Some(ClipboardItem {
-                    entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
-                })
-            }
+            Some(ClipboardItem {
+                entries: vec![ClipboardEntry::Image(Image { format, bytes, id })],
+            })
         } else {
             None
         }
@@ -1837,8 +1788,14 @@ mod tests {
 
     #[test]
     fn test_clipboard() {
-        let platform = build_platform();
+        // Создаём платформу внутри отдельного autoreleasepool, чтобы убедиться,
+        // что `NSPasteboard` удерживается (`Retained`) после дренирования пула.
+        let platform = autoreleasepool(|_| build_platform());
         assert_eq!(platform.read_from_clipboard(), None);
+
+        let empty = ClipboardItem::new_string(String::new());
+        platform.write_to_clipboard(empty.clone());
+        assert_eq!(platform.read_from_clipboard(), Some(empty));
 
         let item = ClipboardItem::new_string("1".to_string());
         platform.write_to_clipboard(item.clone());
@@ -1853,18 +1810,12 @@ mod tests {
         assert_eq!(platform.read_from_clipboard(), Some(item));
 
         let text_from_other_app = "text from other app";
-        unsafe {
-            let bytes: Id = msg_send![
-                class!(NSData),
-                dataWithBytes: text_from_other_app.as_ptr() as *const c_void,
-                length: text_from_other_app.len()
-            ];
-            let _: bool = msg_send![
-                platform.0.lock().pasteboard,
-                setData: bytes,
-                forType: NSPasteboardTypeString
-            ];
-        }
+        let bytes = NSData::with_bytes(text_from_other_app.as_bytes());
+        platform
+            .0
+            .lock()
+            .pasteboard
+            .setData_forType(Some(&bytes), unsafe { NSPasteboardTypeString });
         assert_eq!(
             platform.read_from_clipboard(),
             Some(ClipboardItem::new_string(text_from_other_app.to_string()))
@@ -1873,8 +1824,7 @@ mod tests {
 
     fn build_platform() -> MacPlatform {
         let platform = MacPlatform::new(false);
-        platform.0.lock().pasteboard =
-            unsafe { msg_send![class!(NSPasteboard), pasteboardWithUniqueName] };
+        platform.0.lock().pasteboard = NSPasteboard::pasteboardWithUniqueName();
         platform
     }
 }

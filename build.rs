@@ -9,6 +9,7 @@ use std::env;
 fn main() {
     let target = env::var("CARGO_CFG_TARGET_OS");
     println!("cargo::rustc-check-cfg=cfg(gles)");
+    println!("cargo::rustc-check-cfg=cfg(runtime_shaders)");
 
     #[cfg(any(
         not(any(target_os = "macos", target_os = "windows")),
@@ -69,11 +70,23 @@ mod macos {
         {
             let header_path = generate_shader_bindings();
 
-            #[cfg(feature = "runtime_shaders")]
-            emit_stitched_shaders(&header_path);
-            #[cfg(not(feature = "runtime_shaders"))]
-            compile_metal_shaders(&header_path);
+            if cfg!(feature = "runtime_shaders") || !metal_toolchain_available() {
+                println!("cargo::rustc-cfg=runtime_shaders");
+                emit_stitched_shaders(&header_path);
+            } else {
+                compile_metal_shaders(&header_path);
+            }
         }
+    }
+
+    #[cfg(not(feature = "macos-blade"))]
+    fn metal_toolchain_available() -> bool {
+        std::process::Command::new("xcrun")
+            .args(["--sdk", "macosx", "metal", "-version"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .is_ok_and(|status| status.success())
     }
 
     fn generate_dispatch_bindings() {
@@ -172,7 +185,7 @@ mod macos {
 
     /// To enable runtime compilation, we need to "stitch" the shaders file with the generated header
     /// so that it is self-contained.
-    #[cfg(feature = "runtime_shaders")]
+    #[cfg(not(feature = "macos-blade"))]
     fn emit_stitched_shaders(header_path: &Path) {
         use std::str::FromStr;
         fn stitch_header(header: &Path, shader_path: &Path) -> std::io::Result<PathBuf> {
@@ -190,7 +203,7 @@ mod macos {
         println!("cargo:rerun-if-changed={shader_source_path}");
     }
 
-    #[cfg(not(feature = "runtime_shaders"))]
+    #[cfg(not(feature = "macos-blade"))]
     fn compile_metal_shaders(header_path: &Path) {
         use std::process::{self, Command};
         let shader_path = "./src/platform/mac/shaders.metal";

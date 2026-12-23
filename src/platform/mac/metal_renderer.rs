@@ -11,7 +11,7 @@ use crate::{
 use anyhow::Result;
 use block2::RcBlock;
 use derive_more::{Deref, DerefMut};
-#[cfg(not(feature = "runtime_shaders"))]
+#[cfg(not(any(feature = "runtime_shaders", runtime_shaders)))]
 use dispatch2::DispatchData;
 use objc2::{
     class, msg_send,
@@ -27,7 +27,7 @@ use objc2_core_video::{
 use objc2_foundation::{NSPoint, NSRange, NSRect, NSSize, NSString};
 #[cfg(feature = "testing-hooks")]
 use objc2_metal::MTLCommandBufferStatus;
-#[cfg(feature = "runtime_shaders")]
+#[cfg(any(feature = "runtime_shaders", runtime_shaders))]
 use objc2_metal::MTLCompileOptions;
 use objc2_metal::{
     MTLBlendFactor, MTLBlendOperation, MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer,
@@ -324,9 +324,9 @@ fn frame_trace_presentation_event(
 // Exported to metal
 pub(crate) type PointF = crate::Point<f32>;
 
-#[cfg(not(feature = "runtime_shaders"))]
+#[cfg(not(any(feature = "runtime_shaders", runtime_shaders)))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
-#[cfg(feature = "runtime_shaders")]
+#[cfg(any(feature = "runtime_shaders", runtime_shaders))]
 const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitched_shaders.metal"));
 // Use 4x MSAA, all devices support it.
 // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
@@ -867,14 +867,14 @@ impl MetalRenderer {
                     | CAAutoresizingMask::LayerHeightSizable
             ];
         }
-        #[cfg(feature = "runtime_shaders")]
+        #[cfg(any(feature = "runtime_shaders", runtime_shaders))]
         let library = device
             .newLibraryWithSource_options_error(
                 &NSString::from_str(SHADERS_SOURCE_FILE),
                 Some(&MTLCompileOptions::new()),
             )
             .expect("error building metal library");
-        #[cfg(not(feature = "runtime_shaders"))]
+        #[cfg(not(any(feature = "runtime_shaders", runtime_shaders)))]
         let library = device
             .newLibraryWithData_error(&DispatchData::from_static_bytes(SHADERS_METALLIB))
             .expect("error building metal library");
