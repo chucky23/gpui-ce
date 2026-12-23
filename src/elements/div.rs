@@ -2204,8 +2204,9 @@ impl Interactivity {
                                             }
 
                                             self.paint_keyboard_listeners(window, cx);
-                                            let semantic = if let Some(node) =
-                                                self.semantic_node.take()
+                                            let semantic = if window
+                                                .should_build_accessibility_tree()
+                                                && let Some(node) = self.semantic_node.take()
                                                 && style.display != Display::None
                                             {
                                                 window.begin_semantic_element(

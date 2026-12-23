@@ -3,16 +3,7 @@
 
 use crate::{Bounds, EntityId, HitboxId, Pixels, Size};
 
-/// macOS application activation policy used when launching an `Application`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum MacActivationPolicy {
-    /// Standard desktop application policy (`NSApplicationActivationPolicyRegular`).
-    #[default]
-    Regular,
-    /// Non-activating background policy (`NSApplicationActivationPolicyProhibited`):
-    /// no Dock icon, no Cmd+Tab entry, and no foreground focus stealing.
-    Prohibited,
-}
+pub use crate::MacActivationPolicy;
 
 /// Snapshot of a single semantic or selector-annotated node from the last rendered frame.
 #[derive(Debug, Clone)]
@@ -194,6 +185,7 @@ pub fn testing_current_activation_policy() -> MacActivationPolicy {
     };
     match policy {
         NSApplicationActivationPolicy::Prohibited => MacActivationPolicy::Prohibited,
+        NSApplicationActivationPolicy::Accessory => MacActivationPolicy::Accessory,
         _ => MacActivationPolicy::Regular,
     }
 }

@@ -6,10 +6,11 @@ use super::{
 };
 use crate::{
     Action, AnyWindowHandle, BackgroundExecutor, ClipboardEntry, ClipboardItem, ClipboardString,
-    CursorStyle, ForegroundExecutor, Image, ImageFormat, KeyContext, Keymap, MacDispatcher,
-    MacDisplay, MacWindow, Menu, MenuItem, OsMenu, OwnedMenu, PathPromptOptions, Platform,
-    PlatformDisplay, PlatformKeyboardLayout, PlatformKeyboardMapper, PlatformTextSystem,
-    PlatformWindow, Result, SystemMenuType, Task, WindowAppearance, WindowParams, hash,
+    CursorStyle, ExternalPaths, ForegroundExecutor, HapticFeedbackStyle, Image, ImageFormat,
+    KeyContext, Keymap, MacActivationPolicy, MacDispatcher, MacDisplay, MacWindow, Menu, MenuItem,
+    OsMenu, OwnedMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
+    PlatformKeyboardMapper, PlatformTextSystem, PlatformWindow, Result, SystemMenuType, Task,
+    WindowAppearance, WindowParams, hash,
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
@@ -30,10 +31,16 @@ use objc2::{
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Sel},
     sel,
 };
+#[allow(deprecated)]
+use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
-    NSApplicationActivationPolicy, NSControlStateValueOn, NSEventModifierFlags, NSModalResponse,
-    NSModalResponseOK, NSPasteboard, NSPasteboardTypePNG, NSPasteboardTypeRTF,
+    NSAppearance, NSAppearanceNameAqua, NSAppearanceNameDarkAqua, NSAppearanceNameVibrantDark,
+    NSAppearanceNameVibrantLight, NSApplicationActivationPolicy, NSControlStateValueOn,
+    NSEventModifierFlags, NSHapticFeedbackManager, NSHapticFeedbackPattern,
+    NSHapticFeedbackPerformanceTime, NSHapticFeedbackPerformer, NSModalResponse, NSModalResponseOK,
+    NSPasteboard, NSPasteboardNameFind, NSPasteboardTypePNG, NSPasteboardTypeRTF,
     NSPasteboardTypeRTFD, NSPasteboardTypeString, NSPasteboardTypeTIFF,
+    NSWorkspaceDidWakeNotification,
 };
 use objc2_foundation::{
     NSCopying, NSData, NSInteger, NSProcessInfo, NSRange, NSString, NSUInteger,
@@ -150,6 +157,10 @@ unsafe fn build_classes() {
                 sel!(onKeyboardLayoutChange:),
                 on_keyboard_layout_change as extern "C" fn(&'static mut AnyObject, Sel, Id),
             );
+            decl.add_method(
+                sel!(onSystemWake:),
+                on_system_wake as extern "C" fn(&'static mut AnyObject, Sel, Id),
+            );
 
             decl.register()
         }
@@ -233,6 +244,49 @@ extern "C" fn trace_send_event(this: &mut AnyObject, _: Sel, native_event: Id) {
     }
 }
 
+struct MenuActionEntry {
+    action: Box<dyn Action>,
+    disabled: bool,
+}
+
+struct MacHaptics {
+    supported: bool,
+}
+
+impl MacHaptics {
+    fn new(headless: bool) -> Self {
+        Self {
+            supported: !headless,
+        }
+    }
+
+    fn supported(&self) -> bool {
+        self.supported
+    }
+
+    fn play(&self, style: HapticFeedbackStyle) {
+        if !self.supported {
+            return;
+        }
+        let pattern = match style {
+            HapticFeedbackStyle::Generic => NSHapticFeedbackPattern::Generic,
+            HapticFeedbackStyle::Alignment => NSHapticFeedbackPattern::Alignment,
+            HapticFeedbackStyle::LevelChange => NSHapticFeedbackPattern::LevelChange,
+        };
+        let performer = NSHapticFeedbackManager::defaultPerformer();
+        performer
+            .performFeedbackPattern_performanceTime(pattern, NSHapticFeedbackPerformanceTime::Now);
+    }
+}
+
+fn to_ns_activation_policy(policy: MacActivationPolicy) -> NSApplicationActivationPolicy {
+    match policy {
+        MacActivationPolicy::Regular => NSApplicationActivationPolicy::Regular,
+        MacActivationPolicy::Accessory => NSApplicationActivationPolicy::Accessory,
+        MacActivationPolicy::Prohibited => NSApplicationActivationPolicy::Prohibited,
+    }
+}
+
 pub(crate) struct MacPlatform(Mutex<MacPlatformState>);
 
 pub(crate) struct MacPlatformState {
@@ -241,18 +295,21 @@ pub(crate) struct MacPlatformState {
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
     headless: bool,
-    #[cfg(feature = "testing-hooks")]
-    activation_policy: crate::testing_hooks::MacActivationPolicy,
+    activation_policy: Option<MacActivationPolicy>,
     pasteboard: Retained<NSPasteboard>,
+    find_pasteboard: Retained<NSPasteboard>,
     text_hash_pasteboard_type: Retained<NSString>,
     metadata_pasteboard_type: Retained<NSString>,
+    haptics: MacHaptics,
     reopen: Option<Box<dyn FnMut()>>,
     on_keyboard_layout_change: Option<Box<dyn FnMut()>>,
+    on_system_wake: Option<Box<dyn FnMut()>>,
+    system_wake_observer_registered: bool,
     quit: Option<Box<dyn FnMut()>>,
     menu_command: Option<Box<dyn FnMut(&dyn Action)>>,
     validate_menu_command: Option<Box<dyn FnMut(&dyn Action) -> bool>>,
     will_open_menu: Option<Box<dyn FnMut()>>,
-    menu_actions: Vec<Box<dyn Action>>,
+    menu_actions: Vec<MenuActionEntry>,
     open_urls: Option<Box<dyn FnMut(Vec<String>)>>,
     finish_launching: Option<Box<dyn FnOnce()>>,
     dock_menu: Option<Id>,
@@ -268,26 +325,16 @@ impl Default for MacPlatform {
 
 impl MacPlatform {
     pub(crate) fn new(headless: bool) -> Self {
-        #[cfg(feature = "testing-hooks")]
-        {
-            Self::new_with_activation_policy(
-                headless,
-                crate::testing_hooks::MacActivationPolicy::Regular,
-            )
-        }
-        #[cfg(not(feature = "testing-hooks"))]
-        {
-            Self::build_platform(headless)
-        }
+        Self::build_platform(headless)
     }
 
     #[cfg(feature = "testing-hooks")]
     pub(crate) fn new_with_activation_policy(
         headless: bool,
-        activation_policy: crate::testing_hooks::MacActivationPolicy,
+        activation_policy: MacActivationPolicy,
     ) -> Self {
         let platform = Self::build_platform(headless);
-        platform.0.lock().activation_policy = activation_policy;
+        platform.0.lock().activation_policy = Some(activation_policy);
         platform
     }
 
@@ -303,17 +350,20 @@ impl MacPlatform {
         let keyboard_layout = MacKeyboardLayout::new();
         let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
 
+        let find_pasteboard = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameFind) };
+
         Self(Mutex::new(MacPlatformState {
             headless,
-            #[cfg(feature = "testing-hooks")]
-            activation_policy: crate::testing_hooks::MacActivationPolicy::Regular,
+            activation_policy: None,
             text_system,
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             renderer_context: renderer::Context::default(),
             pasteboard: NSPasteboard::generalPasteboard(),
+            find_pasteboard,
             text_hash_pasteboard_type: ns_string("zed-text-hash"),
             metadata_pasteboard_type: ns_string("zed-metadata"),
+            haptics: MacHaptics::new(headless),
             reopen: None,
             quit: None,
             menu_command: None,
@@ -324,6 +374,8 @@ impl MacPlatform {
             finish_launching: None,
             dock_menu: None,
             on_keyboard_layout_change: None,
+            on_system_wake: None,
+            system_wake_observer_registered: false,
             menus: None,
             keyboard_mapper,
         }))
@@ -337,7 +389,7 @@ impl MacPlatform {
         &self,
         menus: &Vec<Menu>,
         delegate: Id,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut Vec<MenuActionEntry>,
         keymap: &Keymap,
     ) -> Id {
         unsafe {
@@ -377,7 +429,7 @@ impl MacPlatform {
         &self,
         menu_items: Vec<MenuItem>,
         delegate: Id,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut Vec<MenuActionEntry>,
         keymap: &Keymap,
     ) -> Id {
         unsafe {
@@ -395,7 +447,7 @@ impl MacPlatform {
     unsafe fn create_menu_item(
         item: &MenuItem,
         delegate: Id,
-        actions: &mut Vec<Box<dyn Action>>,
+        actions: &mut Vec<MenuActionEntry>,
         keymap: &Keymap,
     ) -> Id {
         static DEFAULT_CONTEXT: OnceLock<Vec<KeyContext>> = OnceLock::new();
@@ -408,6 +460,7 @@ impl MacPlatform {
                     action,
                     os_action,
                     checked,
+                    disabled,
                 } => {
                     // Note that this is intentionally using earlier bindings, whereas typically
                     // later ones take display precedence. See the discussion on
@@ -506,10 +559,14 @@ impl MacPlatform {
                     if *checked {
                         let _: () = msg_send![item, setState: NSControlStateValueOn];
                     }
+                    let _: () = msg_send![item, setEnabled: (!*disabled).to_objc()];
 
                     let tag = actions.len() as NSInteger;
                     let _: () = msg_send![item, setTag: tag];
-                    actions.push(action.boxed_clone());
+                    actions.push(MenuActionEntry {
+                        action: action.boxed_clone(),
+                        disabled: *disabled,
+                    });
                     item
                 }
                 MenuItem::Submenu(Menu { name, items }) => {
@@ -1010,6 +1067,63 @@ impl Platform for MacPlatform {
         self.0.lock().on_keyboard_layout_change = Some(callback);
     }
 
+    fn set_mac_activation_policy(&self, policy: MacActivationPolicy) {
+        self.0.lock().activation_policy = Some(policy);
+    }
+
+    fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        unsafe {
+            let app: Id = msg_send![APP_CLASS, sharedApplication];
+            match appearance {
+                None => {
+                    let _: () = msg_send![app, setAppearance: NIL];
+                }
+                Some(appearance) => {
+                    let name = match appearance {
+                        WindowAppearance::Light => NSAppearanceNameAqua,
+                        WindowAppearance::Dark => NSAppearanceNameDarkAqua,
+                        WindowAppearance::VibrantLight => NSAppearanceNameVibrantLight,
+                        WindowAppearance::VibrantDark => NSAppearanceNameVibrantDark,
+                    };
+                    let ns_appearance = NSAppearance::appearanceNamed(name);
+                    let ptr: Id = ns_appearance
+                        .as_ref()
+                        .map_or(NIL, |appearance| Retained::as_ptr(appearance) as Id);
+                    let _: () = msg_send![app, setAppearance: ptr];
+                }
+            }
+        }
+    }
+
+    fn on_system_wake(&self, callback: Box<dyn FnMut()>) {
+        let should_register = {
+            let mut state = self.0.lock();
+            state.on_system_wake = Some(callback);
+            !state.system_wake_observer_registered
+        };
+        if should_register {
+            unsafe {
+                let app: Id = msg_send![APP_CLASS, sharedApplication];
+                let delegate: Id = msg_send![app, delegate];
+                if !delegate.is_null() {
+                    let mut state = self.0.lock();
+                    if !state.system_wake_observer_registered {
+                        register_system_wake_observer(delegate);
+                        state.system_wake_observer_registered = true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn supports_haptic_feedback(&self) -> bool {
+        self.0.lock().haptics.supported()
+    }
+
+    fn play_haptic_feedback(&self, style: HapticFeedbackStyle) {
+        self.0.lock().haptics.play(style);
+    }
+
     fn on_app_menu_action(&self, callback: Box<dyn FnMut(&dyn Action)>) {
         self.0.lock().menu_command = Some(callback);
     }
@@ -1098,50 +1212,16 @@ impl Platform for MacPlatform {
         unsafe {
             if style == CursorStyle::None {
                 let _: () = msg_send![class!(NSCursor), setHiddenUntilMouseMoves: Bool::YES];
+                super::window::set_active_window_cursor_style(style);
                 return;
             }
 
-            let new_cursor: Id = match style {
-                CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
-                CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
-                CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
-                CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
-                CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],
-                CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
-                CursorStyle::ResizeLeftRight => msg_send![class!(NSCursor), resizeLeftRightCursor],
-                CursorStyle::ResizeUpDown => msg_send![class!(NSCursor), resizeUpDownCursor],
-                CursorStyle::ResizeLeft => msg_send![class!(NSCursor), resizeLeftCursor],
-                CursorStyle::ResizeRight => msg_send![class!(NSCursor), resizeRightCursor],
-                CursorStyle::ResizeColumn => msg_send![class!(NSCursor), resizeLeftRightCursor],
-                CursorStyle::ResizeRow => msg_send![class!(NSCursor), resizeUpDownCursor],
-                CursorStyle::ResizeUp => msg_send![class!(NSCursor), resizeUpCursor],
-                CursorStyle::ResizeDown => msg_send![class!(NSCursor), resizeDownCursor],
-
-                // Undocumented, private class methods:
-                // https://stackoverflow.com/questions/27242353/cocoa-predefined-resize-mouse-cursor
-                CursorStyle::ResizeUpLeftDownRight => {
-                    msg_send![class!(NSCursor), _windowResizeNorthWestSouthEastCursor]
-                }
-                CursorStyle::ResizeUpRightDownLeft => {
-                    msg_send![class!(NSCursor), _windowResizeNorthEastSouthWestCursor]
-                }
-
-                CursorStyle::IBeamCursorForVerticalLayout => {
-                    msg_send![class!(NSCursor), IBeamCursorForVerticalLayout]
-                }
-                CursorStyle::OperationNotAllowed => {
-                    msg_send![class!(NSCursor), operationNotAllowedCursor]
-                }
-                CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
-                CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
-                CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
-                CursorStyle::None => unreachable!(),
-            };
-
+            let new_cursor = super::window::ns_cursor_for_style(style);
             let old_cursor: Id = msg_send![class!(NSCursor), currentCursor];
-            if new_cursor != old_cursor {
+            if new_cursor != NIL && new_cursor != old_cursor {
                 let _: () = msg_send![new_cursor, set];
             }
+            super::window::set_active_window_cursor_style(style);
         }
     }
 
@@ -1156,110 +1236,23 @@ impl Platform for MacPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        use crate::ClipboardEntry;
+        let state = self.0.lock();
+        self.write_to_pasteboard(&state, &state.pasteboard, item);
+    }
 
-        unsafe {
-            // We only want to use NSAttributedString if there are multiple entries to write.
-            if item.entries.len() <= 1 {
-                match item.entries.first() {
-                    Some(entry) => match entry {
-                        ClipboardEntry::String(string) => {
-                            self.write_plaintext_to_clipboard(string);
-                        }
-                        ClipboardEntry::Image(image) => {
-                            self.write_image_to_clipboard(image);
-                        }
-                        ClipboardEntry::ExternalPaths(_) => {}
-                    },
-                    None => {
-                        // Writing an empty list of entries just clears the clipboard.
-                        let state = self.0.lock();
-                        state.pasteboard.clearContents();
-                    }
-                }
-            } else {
-                let any_images = false;
-                let attributed_string = {
-                    let empty = ns_string("");
-                    let buf = NSMutableAttributedString::alloc(NIL).init_attributed_string(&empty);
-
-                    for entry in item.entries {
-                        if let ClipboardEntry::String(ClipboardString { text, metadata: _ }) = entry
-                        {
-                            let ns_text = ns_string(&text);
-                            let to_append =
-                                NSAttributedString::alloc(NIL).init_attributed_string(&ns_text);
-
-                            buf.appendAttributedString_(to_append);
-                        }
-                    }
-
-                    buf
-                };
-
-                let state = self.0.lock();
-                state.pasteboard.clearContents();
-
-                // Only set rich text clipboard types if we actually have 1+ images to include.
-                if any_images {
-                    let rtfd_data = attributed_string.RTFDFromRange_documentAttributes_(
-                        NSRange::new(0, attributed_string.length()),
-                        NIL,
-                    );
-                    if rtfd_data != NIL {
-                        let _: bool = msg_send![
-                            &*state.pasteboard,
-                            setData: rtfd_data,
-                            forType: NSPasteboardTypeRTFD
-                        ];
-                    }
-
-                    let rtf_data = attributed_string.RTFFromRange_documentAttributes_(
-                        NSRange::new(0, attributed_string.length()),
-                        NIL,
-                    );
-                    if rtf_data != NIL {
-                        let _: bool = msg_send![
-                            &*state.pasteboard,
-                            setData: rtf_data,
-                            forType: NSPasteboardTypeRTF
-                        ];
-                    }
-                }
-
-                let plain_text = attributed_string.string();
-                let _: bool = msg_send![
-                    &*state.pasteboard,
-                    setString: plain_text,
-                    forType: NSPasteboardTypeString
-                ];
-            }
-        }
+    fn write_to_find_pasteboard(&self, item: ClipboardItem) {
+        let state = self.0.lock();
+        self.write_to_pasteboard(&state, &state.find_pasteboard, item);
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         let state = self.0.lock();
-        let pasteboard = &state.pasteboard;
+        self.read_item_from_pasteboard(&state, &state.pasteboard)
+    }
 
-        // First, see if it's a string.
-        let string_type = ns_string("public.utf8-plain-text");
-        let has_string = pasteboard
-            .types()
-            .is_some_and(|types| types.iter().any(|kind| kind.isEqualToString(&string_type)));
-        if has_string {
-            let text_bytes = self.read_from_pasteboard(pasteboard, &string_type)?;
-            return Some(self.read_string_from_clipboard(&state, &text_bytes));
-        }
-
-        // If it wasn't a string, try the various supported image types.
-        for format in ImageFormat::iter() {
-            if let Some(item) = self.try_clipboard_image(pasteboard, format) {
-                return Some(item);
-            }
-        }
-
-        // If it wasn't a string or a supported image type, give up.
-        None
+    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
+        let state = self.0.lock();
+        self.read_item_from_pasteboard(&state, &state.find_pasteboard)
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -1369,19 +1362,164 @@ impl Platform for MacPlatform {
 }
 
 impl MacPlatform {
-    fn read_string_from_clipboard(
+    fn write_to_pasteboard(
         &self,
         state: &MacPlatformState,
-        text_bytes: &[u8],
-    ) -> ClipboardItem {
-        let text = String::from_utf8_lossy(text_bytes).to_string();
+        pasteboard: &NSPasteboard,
+        item: ClipboardItem,
+    ) {
+        use crate::ClipboardEntry;
+
+        unsafe {
+            // We only want to use NSAttributedString if there are multiple entries to write.
+            if item.entries.len() <= 1 {
+                match item.entries.first() {
+                    Some(entry) => match entry {
+                        ClipboardEntry::String(string) => {
+                            self.write_plaintext_to_pasteboard(state, pasteboard, string);
+                        }
+                        ClipboardEntry::Image(image) => {
+                            self.write_image_to_pasteboard(pasteboard, image);
+                        }
+                        ClipboardEntry::ExternalPaths(_) => {}
+                    },
+                    None => {
+                        // Writing an empty list of entries just clears the clipboard.
+                        pasteboard.clearContents();
+                    }
+                }
+            } else {
+                let any_images = false;
+                let attributed_string = {
+                    let empty = ns_string("");
+                    let buf = NSMutableAttributedString::alloc(NIL).init_attributed_string(&empty);
+
+                    for entry in item.entries {
+                        if let ClipboardEntry::String(ClipboardString { text, metadata: _ }) = entry
+                        {
+                            let ns_text = ns_string(&text);
+                            let to_append =
+                                NSAttributedString::alloc(NIL).init_attributed_string(&ns_text);
+
+                            buf.appendAttributedString_(to_append);
+                        }
+                    }
+
+                    buf
+                };
+
+                pasteboard.clearContents();
+
+                // Only set rich text clipboard types if we actually have 1+ images to include.
+                if any_images {
+                    let rtfd_data = attributed_string.RTFDFromRange_documentAttributes_(
+                        NSRange::new(0, attributed_string.length()),
+                        NIL,
+                    );
+                    if rtfd_data != NIL {
+                        let _: bool = msg_send![
+                            pasteboard,
+                            setData: rtfd_data,
+                            forType: NSPasteboardTypeRTFD
+                        ];
+                    }
+
+                    let rtf_data = attributed_string.RTFFromRange_documentAttributes_(
+                        NSRange::new(0, attributed_string.length()),
+                        NIL,
+                    );
+                    if rtf_data != NIL {
+                        let _: bool = msg_send![
+                            pasteboard,
+                            setData: rtf_data,
+                            forType: NSPasteboardTypeRTF
+                        ];
+                    }
+                }
+
+                let plain_text = attributed_string.string();
+                let _: bool = msg_send![
+                    pasteboard,
+                    setString: plain_text,
+                    forType: NSPasteboardTypeString
+                ];
+            }
+        }
+    }
+
+    fn read_item_from_pasteboard(
+        &self,
+        state: &MacPlatformState,
+        pasteboard: &NSPasteboard,
+    ) -> Option<ClipboardItem> {
+        #[allow(deprecated)]
+        let filenames: Id =
+            unsafe { msg_send![pasteboard, propertyListForType: NSFilenamesPboardType] };
+        if filenames != NIL {
+            let count: NSUInteger = unsafe { msg_send![filenames, count] };
+            if count > 0 {
+                let mut paths = smallvec::SmallVec::new();
+                for index in 0..count {
+                    let file: Id = unsafe { msg_send![filenames, objectAtIndex: index] };
+                    let c_str: *const c_char = unsafe { msg_send![file, UTF8String] };
+                    if !c_str.is_null() {
+                        let path = unsafe { CStr::from_ptr(c_str) }
+                            .to_string_lossy()
+                            .into_owned();
+                        paths.push(PathBuf::from(path));
+                    }
+                }
+                if !paths.is_empty() {
+                    let mut entries = vec![ClipboardEntry::ExternalPaths(ExternalPaths(paths))];
+                    if let Some(string_entry) =
+                        self.read_string_entry_from_pasteboard(state, pasteboard)
+                    {
+                        entries.push(string_entry);
+                    }
+                    return Some(ClipboardItem { entries });
+                }
+            }
+        }
+
+        // First, see if it's a string.
+        if let Some(string_entry) = self.read_string_entry_from_pasteboard(state, pasteboard) {
+            return Some(ClipboardItem {
+                entries: vec![string_entry],
+            });
+        }
+
+        // If it wasn't a string, try the various supported image types.
+        for format in ImageFormat::iter() {
+            if let Some(item) = self.try_clipboard_image(pasteboard, format) {
+                return Some(item);
+            }
+        }
+
+        // If it wasn't a string or a supported image type, give up.
+        None
+    }
+
+    fn read_string_entry_from_pasteboard(
+        &self,
+        state: &MacPlatformState,
+        pasteboard: &NSPasteboard,
+    ) -> Option<ClipboardEntry> {
+        let string_type = ns_string("public.utf8-plain-text");
+        let has_string = pasteboard
+            .types()
+            .is_some_and(|types| types.iter().any(|kind| kind.isEqualToString(&string_type)));
+        if !has_string {
+            return None;
+        }
+        let text_bytes = self.read_from_pasteboard(pasteboard, &string_type)?;
+        let text = String::from_utf8_lossy(&text_bytes).to_string();
         let metadata = self
-            .read_from_pasteboard(&state.pasteboard, &state.text_hash_pasteboard_type)
+            .read_from_pasteboard(pasteboard, &state.text_hash_pasteboard_type)
             .and_then(|hash_bytes| {
                 let hash_bytes = hash_bytes.as_slice().try_into().ok()?;
                 let hash = u64::from_be_bytes(hash_bytes);
                 let metadata =
-                    self.read_from_pasteboard(&state.pasteboard, &state.metadata_pasteboard_type)?;
+                    self.read_from_pasteboard(pasteboard, &state.metadata_pasteboard_type)?;
 
                 if hash == ClipboardString::text_hash(&text) {
                     String::from_utf8(metadata).ok()
@@ -1390,43 +1528,36 @@ impl MacPlatform {
                 }
             });
 
-        ClipboardItem {
-            entries: vec![ClipboardEntry::String(ClipboardString { text, metadata })],
-        }
+        Some(ClipboardEntry::String(ClipboardString { text, metadata }))
     }
 
-    fn write_plaintext_to_clipboard(&self, string: &ClipboardString) {
-        let state = self.0.lock();
-        state.pasteboard.clearContents();
+    fn write_plaintext_to_pasteboard(
+        &self,
+        state: &MacPlatformState,
+        pasteboard: &NSPasteboard,
+        string: &ClipboardString,
+    ) {
+        pasteboard.clearContents();
 
         let text_bytes = NSData::with_bytes(string.text.as_bytes());
-        state
-            .pasteboard
-            .setData_forType(Some(&text_bytes), unsafe { NSPasteboardTypeString });
+        pasteboard.setData_forType(Some(&text_bytes), unsafe { NSPasteboardTypeString });
 
         if let Some(metadata) = string.metadata.as_ref() {
             let hash_bytes = ClipboardString::text_hash(&string.text).to_be_bytes();
             let hash_bytes = NSData::with_bytes(&hash_bytes);
-            state
-                .pasteboard
-                .setData_forType(Some(&hash_bytes), &state.text_hash_pasteboard_type);
+            pasteboard.setData_forType(Some(&hash_bytes), &state.text_hash_pasteboard_type);
 
             let metadata_bytes = NSData::with_bytes(metadata.as_bytes());
-            state
-                .pasteboard
-                .setData_forType(Some(&metadata_bytes), &state.metadata_pasteboard_type);
+            pasteboard.setData_forType(Some(&metadata_bytes), &state.metadata_pasteboard_type);
         }
     }
 
-    fn write_image_to_clipboard(&self, image: &Image) {
-        let state = self.0.lock();
-        state.pasteboard.clearContents();
+    fn write_image_to_pasteboard(&self, pasteboard: &NSPasteboard, image: &Image) {
+        pasteboard.clearContents();
 
         let bytes = NSData::with_bytes(&image.bytes);
         let ut_type: UTType = image.format.into();
-        state
-            .pasteboard
-            .setData_forType(Some(&bytes), ut_type.as_ns_string());
+        pasteboard.setData_forType(Some(&bytes), ut_type.as_ns_string());
     }
 
     fn try_clipboard_image(
@@ -1470,7 +1601,21 @@ unsafe fn get_mac_platform(object: &mut AnyObject) -> &MacPlatform {
     }
 }
 
-extern "C" fn will_finish_launching(_this: &mut AnyObject, _: Sel, _: Id) {
+unsafe fn register_system_wake_observer(observer: Id) {
+    unsafe {
+        let workspace: Id = msg_send![class!(NSWorkspace), sharedWorkspace];
+        let workspace_center: Id = msg_send![workspace, notificationCenter];
+        let _: () = msg_send![
+            workspace_center,
+            addObserver: observer,
+            selector: sel!(onSystemWake:),
+            name: NSWorkspaceDidWakeNotification,
+            object: NIL
+        ];
+    }
+}
+
+extern "C" fn will_finish_launching(this: &mut AnyObject, _: Sel, _: Id) {
     unsafe {
         let user_defaults: Id = msg_send![class!(NSUserDefaults), standardUserDefaults];
 
@@ -1484,39 +1629,50 @@ extern "C" fn will_finish_launching(_this: &mut AnyObject, _: Sel, _: Id) {
             let false_value: Id = msg_send![class!(NSNumber), numberWithBool: Bool::NO];
             let _: () = msg_send![user_defaults, setObject: false_value, forKey: &*name];
         }
+
+        let platform = get_mac_platform(this);
+        if let Some(policy) = platform.0.lock().activation_policy {
+            let app: Id = msg_send![APP_CLASS, sharedApplication];
+            let _: bool = msg_send![app, setActivationPolicy: to_ns_activation_policy(policy)];
+        }
     }
 }
 
 extern "C" fn did_finish_launching(this: &mut AnyObject, _: Sel, _: Id) {
     unsafe {
-        let app: Id = msg_send![APP_CLASS, sharedApplication];
-        #[cfg(feature = "testing-hooks")]
-        let policy = {
-            let platform = get_mac_platform(this);
-            match platform.0.lock().activation_policy {
-                crate::testing_hooks::MacActivationPolicy::Regular => {
-                    NSApplicationActivationPolicy::Regular
-                }
-                crate::testing_hooks::MacActivationPolicy::Prohibited => {
-                    NSApplicationActivationPolicy::Prohibited
-                }
-            }
-        };
-        #[cfg(not(feature = "testing-hooks"))]
-        let policy = NSApplicationActivationPolicy::Regular;
-        let _: bool = msg_send![app, setActivationPolicy: policy];
+        let observer: Id = this as *mut AnyObject;
+        let platform = get_mac_platform(this);
+        if platform.0.lock().activation_policy.is_none() {
+            let app: Id = msg_send![APP_CLASS, sharedApplication];
+            let _: bool = msg_send![
+                app,
+                setActivationPolicy: NSApplicationActivationPolicy::Regular
+            ];
+        }
 
         let notification_center: Id = msg_send![class!(NSNotificationCenter), defaultCenter];
         let name = ns_string("NSTextInputContextKeyboardSelectionDidChangeNotification");
         let _: () = msg_send![
             notification_center,
-            addObserver: this as Id,
+            addObserver: observer,
             selector: sel!(onKeyboardLayoutChange:),
             name: &*name,
             object: NIL
         ];
 
-        let platform = get_mac_platform(this);
+        let should_register_wake = {
+            let mut state = platform.0.lock();
+            if state.on_system_wake.is_some() && !state.system_wake_observer_registered {
+                state.system_wake_observer_registered = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_register_wake {
+            register_system_wake_observer(observer);
+        }
+
         let callback = platform.0.lock().finish_launching.take();
         if let Some(callback) = callback {
             callback();
@@ -1562,6 +1718,26 @@ extern "C" fn on_keyboard_layout_change(this: &mut AnyObject, _: Sel, _: Id) {
     }
 }
 
+extern "C" fn on_system_wake(this: &mut AnyObject, _: Sel, _: Id) {
+    unsafe {
+        let platform_ptr: *mut c_void = *get_ivar(this, MAC_PLATFORM_IVAR);
+        if platform_ptr.is_null() {
+            return;
+        }
+        dispatch2::DispatchQueue::main().exec_async_f(platform_ptr, run_system_wake);
+    }
+
+    extern "C" fn run_system_wake(platform_ptr: *mut c_void) {
+        let platform = unsafe { &*(platform_ptr as *const MacPlatform) };
+        let mut lock = platform.0.lock();
+        if let Some(mut callback) = lock.on_system_wake.take() {
+            drop(lock);
+            callback();
+            platform.0.lock().on_system_wake.get_or_insert(callback);
+        }
+    }
+}
+
 extern "C" fn open_urls(this: &mut AnyObject, _: Sel, _: Id, urls: Id) {
     let urls = unsafe {
         let count: NSUInteger = msg_send![urls, count];
@@ -1596,8 +1772,10 @@ extern "C" fn handle_menu_item(this: &mut AnyObject, _: Sel, item: Id) {
         if let Some(mut callback) = lock.menu_command.take() {
             let tag: NSInteger = msg_send![item, tag];
             let index = tag as usize;
-            if let Some(action) = lock.menu_actions.get(index) {
-                let action = action.boxed_clone();
+            if let Some(entry) = lock.menu_actions.get(index)
+                && !entry.disabled
+            {
+                let action = entry.action.boxed_clone();
                 drop(lock);
                 callback(&*action);
             }
@@ -1614,8 +1792,12 @@ extern "C" fn validate_menu_item(this: &mut AnyObject, _: Sel, item: Id) -> Bool
         if let Some(mut callback) = lock.validate_menu_command.take() {
             let tag: NSInteger = msg_send![item, tag];
             let index = tag as usize;
-            if let Some(action) = lock.menu_actions.get(index) {
-                let action = action.boxed_clone();
+            if let Some(entry) = lock.menu_actions.get(index) {
+                if entry.disabled {
+                    lock.validate_menu_command.get_or_insert(callback);
+                    return Bool::NO;
+                }
+                let action = entry.action.boxed_clone();
                 drop(lock);
                 result = callback(action.as_ref());
             }
@@ -1818,11 +2000,18 @@ mod tests {
             platform.read_from_clipboard(),
             Some(ClipboardItem::new_string(text_from_other_app.to_string()))
         );
+
+        let find_item = ClipboardItem::new_string("needle".to_string());
+        platform.write_to_find_pasteboard(find_item.clone());
+        assert_eq!(platform.read_from_find_pasteboard(), Some(find_item));
     }
 
     fn build_platform() -> MacPlatform {
         let platform = MacPlatform::new(false);
-        platform.0.lock().pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        let mut state = platform.0.lock();
+        state.pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        state.find_pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        drop(state);
         platform
     }
 }

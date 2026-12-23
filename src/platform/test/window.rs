@@ -32,6 +32,7 @@ pub(crate) struct TestWindowState {
     input_handler: Option<PlatformInputHandler>,
     is_fullscreen: bool,
     is_active: bool,
+    visible: bool,
     mouse_position: Point<Pixels>,
     modifiers: Modifiers,
     capslock: Capslock,
@@ -85,6 +86,7 @@ impl TestWindow {
             input_handler: None,
             is_fullscreen: false,
             is_active: false,
+            visible: params.show,
             mouse_position: Point::default(),
             modifiers: Modifiers::default(),
             capslock: Capslock::default(),
@@ -92,6 +94,10 @@ impl TestWindow {
             appearance_override: None,
             accessibility_tree: None,
         })))
+    }
+
+    pub fn is_visible(&self) -> bool {
+        self.0.lock().visible
     }
 
     pub fn simulate_resize(&mut self, size: Size<Pixels>) {
@@ -323,6 +329,10 @@ impl PlatformWindow for TestWindow {
 
     fn is_hovered(&self) -> bool {
         false
+    }
+
+    fn set_visible(&self, visible: bool) {
+        self.0.lock().visible = visible;
     }
 
     fn set_title(&mut self, title: &str) {

@@ -111,9 +111,13 @@ impl AccessibilityTree {
         focused: Option<FocusId>,
         viewport: Rect,
         scale: f64,
+        title: Option<&str>,
     ) -> Option<TreeUpdate> {
         let root = NodeId(0);
         let mut root_node = Node::new(Role::Window);
+        if let Some(title) = title {
+            root_node.set_label(title);
+        }
         root_node.set_bounds(viewport);
         root_node.set_transform(Affine::scale(scale));
         let mut nodes = vec![(root, root_node)];
@@ -198,9 +202,12 @@ impl AccessibilityTree {
             return None;
         }
         let element = self.handlers.get(&request.target_node)?;
-        (element.node.supports_action(request.action)
-            || (request.action == Action::Focus && element.focus.is_some()))
-        .then(|| element.clone())
+        let supported = element.node.supports_action(request.action)
+            || (request.action == Action::Focus && element.focus.is_some())
+            || request.action == Action::Blur
+            || (request.action == Action::Click
+                && element.node.bounds().is_some_and(|rect| !rect.is_empty()));
+        supported.then(|| element.clone())
     }
 
     #[cfg(feature = "testing-hooks")]
@@ -273,14 +280,16 @@ mod tests {
         };
         let mut tree = AccessibilityTree::default();
         let original = tree
-            .update(&pair("Quiet interfaces"), None, Rect::ZERO, 1.)
+            .update(&pair("Quiet interfaces"), None, Rect::ZERO, 1., None)
             .unwrap();
         assert_ne!(original.nodes[1].0, original.nodes[2].0);
         assert!(
-            tree.update(&pair("Quiet interfaces"), None, Rect::ZERO, 1.)
+            tree.update(&pair("Quiet interfaces"), None, Rect::ZERO, 1., None)
                 .is_none()
         );
-        let changed = tree.update(&pair("Renamed"), None, Rect::ZERO, 1.).unwrap();
+        let changed = tree
+            .update(&pair("Renamed"), None, Rect::ZERO, 1., None)
+            .unwrap();
         assert_eq!(original.nodes[1].0, changed.nodes[1].0);
         assert_eq!(original.nodes[2].0, changed.nodes[2].0);
     }
@@ -327,14 +336,20 @@ mod tests {
             SemanticPaint::Exit,
             SemanticPaint::Exit,
         ];
-        let initial = tree.update(&original, None, Rect::ZERO, 2.0).unwrap();
+        let initial = tree
+            .update(&original, None, Rect::ZERO, 2.0, Some("Main Window"))
+            .unwrap();
         let group_id = initial.nodes[1].0;
         let button_id = initial.nodes[2].0;
+        assert_eq!(initial.nodes[0].1.label(), Some("Main Window"));
         assert_eq!(initial.nodes[0].1.children(), &[group_id]);
         assert_eq!(initial.nodes[1].1.children(), &[button_id]);
         assert_eq!(initial.nodes[0].1.transform(), Some(&Affine::scale(2.0)));
         assert!(tree.target(&click(button_id)).is_some());
-        assert!(tree.update(&original, None, Rect::ZERO, 2.0).is_none());
+        assert!(
+            tree.update(&original, None, Rect::ZERO, 2.0, Some("Main Window"))
+                .is_none()
+        );
 
         button.set_disabled();
         let disabled = [
@@ -343,7 +358,9 @@ mod tests {
             SemanticPaint::Exit,
             SemanticPaint::Exit,
         ];
-        let updated = tree.update(&disabled, None, Rect::ZERO, 2.0).unwrap();
+        let updated = tree
+            .update(&disabled, None, Rect::ZERO, 2.0, Some("Main Window"))
+            .unwrap();
         assert_eq!(updated.nodes[2].0, button_id);
         assert!(tree.target(&click(button_id)).is_none());
 
@@ -355,11 +372,13 @@ mod tests {
             SemanticPaint::Exit,
             SemanticPaint::Exit,
         ];
-        tree.update(&hidden, None, Rect::ZERO, 2.0);
+        tree.update(&hidden, None, Rect::ZERO, 2.0, Some("Main Window"));
         assert!(tree.target(&click(button_id)).is_none());
 
-        tree.update(&[], None, Rect::ZERO, 2.0);
-        let replaced = tree.update(&original, None, Rect::ZERO, 2.0).unwrap();
+        tree.update(&[], None, Rect::ZERO, 2.0, Some("Main Window"));
+        let replaced = tree
+            .update(&original, None, Rect::ZERO, 2.0, Some("Main Window"))
+            .unwrap();
         let new_id = replaced.nodes[2].0;
         assert_ne!(new_id, button_id);
         assert!(tree.target(&click(button_id)).is_none());

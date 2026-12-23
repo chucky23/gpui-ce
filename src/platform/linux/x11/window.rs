@@ -546,7 +546,7 @@ impl X11WindowState {
                 )?;
             }
 
-            if params.kind == WindowKind::Floating {
+            if matches!(params.kind, WindowKind::Floating | WindowKind::Dialog) {
                 if let Some(parent_window) = parent_window {
                     // WM_TRANSIENT_FOR hint indicating the main application window. For floating windows, we set
                     // a parent window (WM_TRANSIENT_FOR) such that the window manager knows where to

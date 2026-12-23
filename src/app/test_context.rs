@@ -1011,6 +1011,11 @@ impl VisualTestContext {
         self.simulate_window_resize(self.window, size)
     }
 
+    /// Returns whether this test window is currently visible.
+    pub fn is_window_visible(&self) -> bool {
+        self.cx.test_window(self.window).is_visible()
+    }
+
     /// Simulates a scroll wheel or trackpad scroll event on this window.
     pub fn simulate_scroll(
         &mut self,

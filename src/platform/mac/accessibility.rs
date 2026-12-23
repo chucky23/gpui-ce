@@ -10,18 +10,43 @@ use objc2::{
 };
 use objc2_foundation::NSPoint;
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ffi::{CStr, c_void},
     rc::{Rc, Weak},
 };
 
 type ActionCallback = Box<dyn FnMut(ActionRequest)>;
+type ActivateCallback = Box<dyn FnMut()>;
 
-struct InitialTree<'a>(&'a RefCell<Option<TreeUpdate>>);
+struct InitialTree<'a>(&'a MacAccessibility);
 
 impl ActivationHandler for InitialTree<'_> {
     fn request_initial_tree(&mut self) -> Option<TreeUpdate> {
-        self.0.borrow().clone()
+        let was_active = self.0.active.replace(true);
+        if !was_active {
+            // Запрашиваем перерисовку асинхронно, чтобы не вызывать `window.refresh()`
+            // внутри активного заимствования `adapter.borrow_mut()`.
+            let callback = Rc::downgrade(&self.0.on_activate);
+            self.0
+                .executor
+                .spawn(async move {
+                    if let Some(callback) = callback.upgrade()
+                        && let Some(handler) = callback.borrow_mut().as_mut()
+                    {
+                        handler();
+                    }
+                })
+                .detach();
+        }
+        Some(self.0.tree.borrow().clone().unwrap_or_else(|| {
+            let root = accesskit::NodeId(0);
+            TreeUpdate {
+                nodes: vec![(root, accesskit::Node::new(Role::Window))],
+                tree: Some(accesskit::Tree::new(root)),
+                tree_id: accesskit::TreeId::ROOT,
+                focus: root,
+            }
+        }))
     }
 }
 
@@ -50,6 +75,9 @@ impl ActionHandler for Actions {
 pub(super) struct MacAccessibility {
     adapter: RefCell<Adapter>,
     tree: RefCell<Option<TreeUpdate>>,
+    active: Cell<bool>,
+    on_activate: Rc<RefCell<Option<ActivateCallback>>>,
+    executor: ForegroundExecutor,
     // Clients sometimes read, append to and write back accessibilityChildren. Keep only weak
     // identities so a write cannot pin an AccessKit node as a native child after it is unmounted.
     issued_children: Retained<AnyObject>,
@@ -63,7 +91,7 @@ impl MacAccessibility {
         let callback = Rc::new(RefCell::new(None));
         let actions = Actions {
             callback: Rc::downgrade(&callback),
-            executor,
+            executor: executor.clone(),
         };
         let adapter = unsafe { Adapter::new(view, false, actions) };
         let issued_children = unsafe {
@@ -74,8 +102,19 @@ impl MacAccessibility {
             adapter: RefCell::new(adapter),
             issued_children,
             tree,
+            active: Cell::new(false),
+            on_activate: Rc::new(RefCell::new(None)),
+            executor,
             callback,
         })
+    }
+
+    pub(super) fn is_active(&self) -> bool {
+        self.active.get()
+    }
+
+    pub(super) fn on_activate(&self, handler: ActivateCallback) {
+        self.on_activate.replace(Some(handler));
     }
 
     pub(super) fn on_action(&self, handler: ActionCallback) {
@@ -178,7 +217,7 @@ extern "C" fn children(view: &AnyObject, _: Sel) -> Id {
         let semantic: Id = bridge
             .adapter
             .borrow_mut()
-            .view_children(&mut InitialTree(&bridge.tree))
+            .view_children(&mut InitialTree(bridge))
             .cast();
         let count: usize = msg_send![semantic, count];
         for index in 0..count {
@@ -224,7 +263,7 @@ extern "C" fn focus(view: &AnyObject, _: Sel) -> Id {
             let focused: Id = bridge
                 .adapter
                 .borrow_mut()
-                .focus(&mut InitialTree(&bridge.tree))
+                .focus(&mut InitialTree(bridge))
                 .cast();
             if !focused.is_null() {
                 return focused;
@@ -246,7 +285,7 @@ extern "C" fn hit_test(view: &AnyObject, _: Sel, point: NSPoint) -> Id {
                 .borrow_mut()
                 .hit_test(
                     accesskit_macos::NSPoint::new(point.x, point.y),
-                    &mut InitialTree(&bridge.tree),
+                    &mut InitialTree(bridge),
                 )
                 .cast();
         }

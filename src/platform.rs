@@ -99,9 +99,33 @@ pub(crate) fn current_platform(headless: bool) -> Rc<dyn Platform> {
     Rc::new(MacPlatform::new(headless))
 }
 
+/// The activation policy for a macOS application.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MacActivationPolicy {
+    /// The application is an ordinary app that appears in the Dock and may have a user interface.
+    #[default]
+    Regular,
+    /// The application doesn't appear in the Dock and doesn't have a menu bar,
+    /// but it may be activated programmatically or by clicking on one of its windows.
+    Accessory,
+    /// The application doesn't appear in the Dock and may not create windows or be activated.
+    Prohibited,
+}
+
+/// The style of haptic feedback to perform on platforms that support it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HapticFeedbackStyle {
+    /// A general haptic feedback pattern.
+    Generic,
+    /// A haptic feedback pattern for aligning an object.
+    Alignment,
+    /// A haptic feedback pattern for stepping between discrete levels.
+    LevelChange,
+}
+
 #[cfg(all(target_os = "macos", feature = "testing-hooks"))]
 pub(crate) fn current_platform_with_activation_policy(
-    policy: crate::testing_hooks::MacActivationPolicy,
+    policy: MacActivationPolicy,
 ) -> Rc<dyn Platform> {
     Rc::new(MacPlatform::new_with_activation_policy(false, policy))
 }
@@ -222,6 +246,18 @@ pub(crate) trait Platform: 'static {
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;
 
+    fn set_window_appearance(&self, _appearance: Option<WindowAppearance>) {}
+
+    fn set_mac_activation_policy(&self, _policy: MacActivationPolicy) {}
+
+    fn on_system_wake(&self, _callback: Box<dyn FnMut()>) {}
+
+    fn supports_haptic_feedback(&self) -> bool {
+        false
+    }
+
+    fn play_haptic_feedback(&self, _style: HapticFeedbackStyle) {}
+
     fn open_url(&self, url: &str);
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>);
     fn register_url_scheme(&self, url: &str) -> Task<Result<()>>;
@@ -273,9 +309,13 @@ pub(crate) trait Platform: 'static {
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn write_to_primary(&self, item: ClipboardItem);
     fn write_to_clipboard(&self, item: ClipboardItem);
+    #[cfg(target_os = "macos")]
+    fn write_to_find_pasteboard(&self, item: ClipboardItem);
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
     fn read_from_primary(&self) -> Option<ClipboardItem>;
     fn read_from_clipboard(&self) -> Option<ClipboardItem>;
+    #[cfg(target_os = "macos")]
+    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem>;
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>>;
     fn read_credentials(&self, url: &str) -> Task<Result<Option<(String, Vec<u8>)>>>;
@@ -388,6 +428,21 @@ pub enum ResizeEdge {
     Left,
     /// The top left corner
     TopLeft,
+}
+
+impl From<ResizeEdge> for CursorStyle {
+    fn from(edge: ResizeEdge) -> Self {
+        match edge {
+            ResizeEdge::Top => Self::ResizeUp,
+            ResizeEdge::Right => Self::ResizeRight,
+            ResizeEdge::Bottom => Self::ResizeDown,
+            ResizeEdge::Left => Self::ResizeLeft,
+            ResizeEdge::TopLeft => Self::ResizeUpLeft,
+            ResizeEdge::TopRight => Self::ResizeUpRight,
+            ResizeEdge::BottomLeft => Self::ResizeDownLeft,
+            ResizeEdge::BottomRight => Self::ResizeDownRight,
+        }
+    }
 }
 
 /// A type to describe the appearance of a window
@@ -505,18 +560,30 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn activate(&self);
     fn is_active(&self) -> bool;
     fn is_hovered(&self) -> bool;
+    fn set_visible(&self, _visible: bool) {}
+    fn request_attention(&self) {}
     fn set_title(&mut self, title: &str);
+    fn set_document_path(&self, _path: Option<&Path>) {}
+    fn play_system_bell(&self) {}
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance);
     fn minimize(&self);
     fn zoom(&self);
     fn toggle_fullscreen(&self);
     fn is_fullscreen(&self) -> bool;
+    fn toggle_simple_fullscreen(&self) {}
+    fn is_simple_fullscreen(&self) -> bool {
+        false
+    }
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>);
     /// Requests a frame without waiting for the platform's next display refresh callback.
     fn request_frame(&self) {}
     fn on_input(&self, callback: Box<dyn FnMut(PlatformInput) -> DispatchEventResult>);
     fn update_accessibility(&self, _tree: accesskit::TreeUpdate) {}
     fn on_accessibility_action(&self, _callback: Box<dyn FnMut(accesskit::ActionRequest)>) {}
+    fn is_accessibility_active(&self) -> bool {
+        false
+    }
+    fn on_accessibility_activate(&self, _callback: Box<dyn FnMut()>) {}
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_hover_status_change(&self, callback: Box<dyn FnMut(bool)>);
     fn on_resize(&self, callback: Box<dyn FnMut(Size<Pixels>, f32)>);
@@ -594,7 +661,7 @@ pub(crate) trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     }
     fn set_edited(&mut self, _edited: bool) {}
     fn show_character_palette(&self) {}
-    fn titlebar_double_click(&self) {}
+    fn titlebar_double_click(&self, _is_resizable: bool, _is_minimizable: bool) {}
     fn on_move_tab_to_new_window(&self, _callback: Box<dyn FnMut()>) {}
     fn on_merge_all_windows(&self, _callback: Box<dyn FnMut()>) {}
     fn on_select_previous_tab(&self, _callback: Box<dyn FnMut()>) {}
@@ -1432,6 +1499,9 @@ pub enum WindowKind {
     /// A floating window that appears on top of its parent window
     Floating,
 
+    /// A modal dialog window that appears on top of its parent window (on macOS presented as a sheet)
+    Dialog,
+
     /// A Wayland LayerShell window, used to draw overlays or backgrounds for applications such as
     /// docks, notifications or wallpapers.
     #[cfg(all(target_os = "linux", feature = "wayland"))]
@@ -1619,6 +1689,18 @@ pub enum CursorStyle {
     /// A resize cursor directing up and down
     /// corresponds to the CSS cursor value `ns-resize`
     ResizeUpDown,
+
+    /// A resize cursor for the upper-left corner (`nw-resize`)
+    ResizeUpLeft,
+
+    /// A resize cursor for the upper-right corner (`ne-resize`)
+    ResizeUpRight,
+
+    /// A resize cursor for the lower-left corner (`sw-resize`)
+    ResizeDownLeft,
+
+    /// A resize cursor for the lower-right corner (`se-resize`)
+    ResizeDownRight,
 
     /// A resize cursor directing up-left and down-right
     /// corresponds to the CSS cursor value `nesw-resize`

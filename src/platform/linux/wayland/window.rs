@@ -178,7 +178,7 @@ impl WaylandSurfaceState {
             .get_xdg_surface(&surface, &globals.qh, surface.id());
 
         let toplevel = xdg_surface.get_toplevel(&globals.qh, surface.id());
-        if params.kind == WindowKind::Floating {
+        if matches!(params.kind, WindowKind::Floating | WindowKind::Dialog) {
             toplevel.set_parent(parent.as_ref());
         }
 

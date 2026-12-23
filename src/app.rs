@@ -162,7 +162,7 @@ impl Application {
     pub fn testing_background() -> Self {
         #[cfg(target_os = "macos")]
         let platform = crate::platform::current_platform_with_activation_policy(
-            crate::testing_hooks::MacActivationPolicy::Prohibited,
+            crate::MacActivationPolicy::Prohibited,
         );
         #[cfg(not(target_os = "macos"))]
         let platform = current_platform(true);
@@ -172,6 +172,13 @@ impl Application {
             Arc::new(()),
             Arc::new(NullHttpClient),
         ))
+    }
+
+    /// Sets the macOS application activation policy before the app finishes launching.
+    #[cfg(target_os = "macos")]
+    pub fn with_activation_policy(self, policy: crate::MacActivationPolicy) -> Self {
+        self.0.borrow().platform.set_mac_activation_policy(policy);
+        self
     }
 
     /// Assign
@@ -235,6 +242,15 @@ impl Application {
                 callback(&mut app.borrow_mut());
             }
         }));
+        self
+    }
+
+    /// Invokes a handler when the system wakes from sleep.
+    pub fn on_system_wake<F>(&self, callback: F) -> &Self
+    where
+        F: 'static + FnMut(&mut App),
+    {
+        self.0.borrow().on_system_wake(callback).detach();
         self
     }
 
@@ -642,6 +658,8 @@ pub struct App {
     pub(crate) keystroke_observers: SubscriberSet<(), KeystrokeObserver>,
     pub(crate) keystroke_interceptors: SubscriberSet<(), KeystrokeObserver>,
     pub(crate) keyboard_layout_observers: SubscriberSet<(), Handler>,
+    pub(crate) system_wake_observers: SubscriberSet<(), Handler>,
+    system_wake_registered: std::cell::Cell<bool>,
     pub(crate) release_listeners: SubscriberSet<EntityId, ReleaseListener>,
     pub(crate) global_observers: SubscriberSet<TypeId, Handler>,
     pub(crate) quit_observers: SubscriberSet<(), QuitHandler>,
@@ -722,6 +740,8 @@ impl App {
                 keystroke_observers: SubscriberSet::new(),
                 keystroke_interceptors: SubscriberSet::new(),
                 keyboard_layout_observers: SubscriberSet::new(),
+                system_wake_observers: SubscriberSet::new(),
+                system_wake_registered: std::cell::Cell::new(false),
                 global_observers: SubscriberSet::new(),
                 quit_observers: SubscriberSet::new(),
                 restart_observers: SubscriberSet::new(),
@@ -829,6 +849,49 @@ impl App {
         );
         activate();
         subscription
+    }
+
+    /// Invokes a handler when the system wakes from sleep.
+    pub fn on_system_wake<F>(&self, mut callback: F) -> Subscription
+    where
+        F: 'static + FnMut(&mut App),
+    {
+        if !self.system_wake_registered.replace(true) {
+            let app = self.this.clone();
+            self.platform.on_system_wake(Box::new(move || {
+                if let Some(app) = app.upgrade() {
+                    let cx = &mut app.borrow_mut();
+                    cx.system_wake_observers
+                        .clone()
+                        .retain(&(), move |callback| (callback)(cx));
+                }
+            }));
+        }
+        let (subscription, activate) = self.system_wake_observers.insert(
+            (),
+            Box::new(move |cx| {
+                callback(cx);
+                true
+            }),
+        );
+        activate();
+        subscription
+    }
+
+    /// Overrides the appearance for all windows in the application, or resets it to the
+    /// system default when `None` is passed.
+    pub fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        self.platform.set_window_appearance(appearance);
+    }
+
+    /// Returns whether the current platform supports haptic feedback.
+    pub fn supports_haptic_feedback(&self) -> bool {
+        self.platform.supports_haptic_feedback()
+    }
+
+    /// Plays haptic feedback using the given style if supported by the platform.
+    pub fn play_haptic_feedback(&self, style: crate::HapticFeedbackStyle) {
+        self.platform.play_haptic_feedback(style);
     }
 
     /// Gracefully quit the application via the platform's standard routine.
@@ -1131,6 +1194,12 @@ impl App {
         self.platform.write_to_clipboard(item)
     }
 
+    /// Writes data to the macOS find pasteboard (`Cmd+E`).
+    #[cfg(target_os = "macos")]
+    pub fn write_to_find_pasteboard(&self, item: ClipboardItem) {
+        self.platform.write_to_find_pasteboard(item)
+    }
+
     /// Reads data from the primary selection buffer.
     /// Only available on Linux.
     #[cfg(any(target_os = "linux", target_os = "freebsd"))]
@@ -1141,6 +1210,12 @@ impl App {
     /// Reads data from the platform clipboard.
     pub fn read_from_clipboard(&self) -> Option<ClipboardItem> {
         self.platform.read_from_clipboard()
+    }
+
+    /// Reads data from the macOS find pasteboard (`Cmd+E`).
+    #[cfg(target_os = "macos")]
+    pub fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
+        self.platform.read_from_find_pasteboard()
     }
 
     /// Writes credentials to the platform keychain.

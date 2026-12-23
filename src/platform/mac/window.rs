@@ -3,13 +3,13 @@ use super::{
     BoolExt, Id, MacDisplay, NIL, NSRangeExt, NSStringExt, get_ivar, ns_string, renderer, set_ivar,
 };
 use crate::{
-    AnyWindowHandle, Bounds, Capslock, ExternalPaths, FileDropEvent, ForegroundExecutor,
-    KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
-    SystemWindowTab, Timer, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowFrameSource, WindowKind, WindowParams, platform::PlatformInputHandler,
-    point, px, size,
+    AnyWindowHandle, Bounds, Capslock, CursorStyle, ExternalPaths, FileDropEvent,
+    ForegroundExecutor, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
+    PlatformInput, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
+    SharedString, Size, SystemWindowTab, Timer, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowControlArea, WindowFrameSource, WindowKind, WindowParams,
+    platform::PlatformInputHandler, point, px, size,
 };
 use block2::RcBlock;
 use core_graphics::display::CGDirectDisplayID;
@@ -24,8 +24,9 @@ use objc2::{
 #[allow(deprecated)]
 use objc2_app_kit::NSFilenamesPboardType;
 use objc2_app_kit::{
-    NSAlert, NSAlertStyle, NSAppKitVersionNumber, NSAppKitVersionNumber12_0,
-    NSAutoresizingMaskOptions, NSBackingStoreType, NSButton, NSEventModifierFlags, NSModalResponse,
+    NSAlert, NSAlertStyle, NSApplicationPresentationOptions, NSAutoresizingMaskOptions,
+    NSBackingStoreType, NSBeep, NSButton, NSCursorFrameResizeDirections,
+    NSCursorFrameResizePosition, NSEventModifierFlags, NSModalResponse, NSRequestUserAttentionType,
     NSView, NSViewLayerContentsRedrawPolicy, NSVisualEffectMaterial, NSVisualEffectState, NSWindow,
     NSWindowButton, NSWindowCollectionBehavior, NSWindowOcclusionState, NSWindowOrderingMode,
     NSWindowStyleMask, NSWindowTitleVisibility,
@@ -65,6 +66,8 @@ static mut IDLE_WAKE_TARGET_CLASS: *const AnyClass = ptr::null();
 #[allow(non_upper_case_globals)]
 const NSNormalWindowLevel: NSInteger = 0;
 #[allow(non_upper_case_globals)]
+const NSFloatingWindowLevel: NSInteger = 3;
+#[allow(non_upper_case_globals)]
 const NSPopUpWindowLevel: NSInteger = 101;
 #[allow(non_upper_case_globals)]
 const NSTrackingMouseEnteredAndExited: NSUInteger = 0x01;
@@ -87,17 +90,6 @@ pub enum UserTabbingPreference {
     Never,
     Always,
     InFullScreen,
-}
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    // Widely used private APIs; Apple uses them for their Terminal.app.
-    fn CGSMainConnectionID() -> Id;
-    fn CGSSetWindowBackgroundBlurRadius(
-        connection_id: Id,
-        window_id: NSInteger,
-        radius: i64,
-    ) -> i32;
 }
 
 #[ctor]
@@ -153,6 +145,10 @@ unsafe fn build_classes() {
             decl.add_method(
                 sel!(mouseMoved:),
                 handle_view_event as extern "C" fn(&'static AnyObject, Sel, Id),
+            );
+            decl.add_method(
+                sel!(resetCursorRects),
+                reset_cursor_rects as extern "C" fn(&'static AnyObject, Sel),
             );
             decl.add_method(
                 sel!(mouseExited:),
@@ -531,6 +527,238 @@ struct TrafficLightButtons {
     zoom: Retained<NSButton>,
 }
 
+struct SimpleFullscreenState {
+    frame: NSRect,
+    bounds: Bounds<Pixels>,
+    style_mask: NSWindowStyleMask,
+}
+
+enum SimpleFullscreenPlan {
+    Enter { screen_frame: NSRect },
+    Exit(SimpleFullscreenState),
+}
+
+struct SimpleFullscreenAppState {
+    window_count: usize,
+    saved_presentation_options: NSApplicationPresentationOptions,
+}
+
+static SIMPLE_FULLSCREEN_APP_STATE: Mutex<Option<SimpleFullscreenAppState>> = Mutex::new(None);
+
+unsafe fn push_simple_fullscreen_presentation_options() {
+    let mut app_state = SIMPLE_FULLSCREEN_APP_STATE.lock();
+    match app_state.as_mut() {
+        Some(app_state) => app_state.window_count += 1,
+        None => unsafe {
+            let app: Id = msg_send![class!(NSApplication), sharedApplication];
+            let saved_presentation_options: NSApplicationPresentationOptions =
+                msg_send![app, presentationOptions];
+            let options = NSApplicationPresentationOptions::AutoHideDock
+                | NSApplicationPresentationOptions::AutoHideMenuBar;
+            let _: () = msg_send![app, setPresentationOptions: options];
+            *app_state = Some(SimpleFullscreenAppState {
+                window_count: 1,
+                saved_presentation_options,
+            });
+        },
+    }
+}
+
+unsafe fn pop_simple_fullscreen_presentation_options() {
+    let mut app_state = SIMPLE_FULLSCREEN_APP_STATE.lock();
+    if let Some(state) = app_state.as_mut() {
+        state.window_count = state.window_count.saturating_sub(1);
+        if state.window_count == 0 {
+            unsafe {
+                let app: Id = msg_send![class!(NSApplication), sharedApplication];
+                let _: () =
+                    msg_send![app, setPresentationOptions: state.saved_presentation_options];
+            }
+            *app_state = None;
+        }
+    }
+}
+
+unsafe fn apply_simple_fullscreen_plan(
+    native_window: Id,
+    native_view: Id,
+    plan: SimpleFullscreenPlan,
+) {
+    unsafe {
+        match plan {
+            SimpleFullscreenPlan::Exit(saved) => {
+                pop_simple_fullscreen_presentation_options();
+                let _: () = msg_send![native_window, setStyleMask: saved.style_mask];
+                let _: () = msg_send![native_window, setFrame: saved.frame, display: Bool::YES];
+            }
+            SimpleFullscreenPlan::Enter { screen_frame } => {
+                push_simple_fullscreen_presentation_options();
+                let _: () = msg_send![native_window, setStyleMask: NSWindowStyleMask::Borderless];
+                let _: () = msg_send![native_window, setFrame: screen_frame, display: Bool::YES];
+            }
+        }
+        // Смена `styleMask` сбрасывает key window и first responder в AppKit.
+        let _: () = msg_send![native_window, makeKeyAndOrderFront: NIL];
+        let _: bool = msg_send![native_window, makeFirstResponder: native_view];
+    }
+}
+
+fn directional_resize_spec(
+    style: CursorStyle,
+) -> Option<(NSCursorFrameResizePosition, NSCursorFrameResizeDirections)> {
+    match style {
+        CursorStyle::ResizeUpLeft => Some((
+            NSCursorFrameResizePosition::TopLeft,
+            NSCursorFrameResizeDirections::Outward,
+        )),
+        CursorStyle::ResizeUpRight => Some((
+            NSCursorFrameResizePosition::TopRight,
+            NSCursorFrameResizeDirections::Outward,
+        )),
+        CursorStyle::ResizeDownLeft => Some((
+            NSCursorFrameResizePosition::BottomLeft,
+            NSCursorFrameResizeDirections::Outward,
+        )),
+        CursorStyle::ResizeDownRight => Some((
+            NSCursorFrameResizePosition::BottomRight,
+            NSCursorFrameResizeDirections::Outward,
+        )),
+        CursorStyle::ResizeUpLeftDownRight => Some((
+            NSCursorFrameResizePosition::TopLeft,
+            NSCursorFrameResizeDirections::All,
+        )),
+        CursorStyle::ResizeUpRightDownLeft => Some((
+            NSCursorFrameResizePosition::TopRight,
+            NSCursorFrameResizeDirections::All,
+        )),
+        _ => None,
+    }
+}
+
+unsafe fn directional_resize_cursor(
+    position: NSCursorFrameResizePosition,
+    directions: NSCursorFrameResizeDirections,
+) -> Id {
+    let responds: Bool = unsafe {
+        msg_send![
+            class!(NSCursor),
+            respondsToSelector: sel!(frameResizeCursorFromPosition:inDirections:)
+        ]
+    };
+    if responds.as_bool() {
+        unsafe {
+            msg_send![
+                class!(NSCursor),
+                frameResizeCursorFromPosition: position,
+                inDirections: directions
+            ]
+        }
+    } else {
+        let nw_se = matches!(
+            position,
+            NSCursorFrameResizePosition::TopLeft | NSCursorFrameResizePosition::BottomRight
+        );
+        if nw_se {
+            unsafe { msg_send![class!(NSCursor), _windowResizeNorthWestSouthEastCursor] }
+        } else {
+            unsafe { msg_send![class!(NSCursor), _windowResizeNorthEastSouthWestCursor] }
+        }
+    }
+}
+
+pub(super) unsafe fn ns_cursor_for_style(style: CursorStyle) -> Id {
+    if let Some((position, directions)) = directional_resize_spec(style) {
+        return unsafe { directional_resize_cursor(position, directions) };
+    }
+    unsafe {
+        match style {
+            CursorStyle::Arrow => msg_send![class!(NSCursor), arrowCursor],
+            CursorStyle::IBeam => msg_send![class!(NSCursor), IBeamCursor],
+            CursorStyle::Crosshair => msg_send![class!(NSCursor), crosshairCursor],
+            CursorStyle::ClosedHand => msg_send![class!(NSCursor), closedHandCursor],
+            CursorStyle::OpenHand => msg_send![class!(NSCursor), openHandCursor],
+            CursorStyle::PointingHand => msg_send![class!(NSCursor), pointingHandCursor],
+            CursorStyle::ResizeLeftRight => msg_send![class!(NSCursor), resizeLeftRightCursor],
+            CursorStyle::ResizeUpDown => msg_send![class!(NSCursor), resizeUpDownCursor],
+            CursorStyle::ResizeLeft => msg_send![class!(NSCursor), resizeLeftCursor],
+            CursorStyle::ResizeRight => msg_send![class!(NSCursor), resizeRightCursor],
+            CursorStyle::ResizeColumn => msg_send![class!(NSCursor), resizeLeftRightCursor],
+            CursorStyle::ResizeRow => msg_send![class!(NSCursor), resizeUpDownCursor],
+            CursorStyle::ResizeUp => msg_send![class!(NSCursor), resizeUpCursor],
+            CursorStyle::ResizeDown => msg_send![class!(NSCursor), resizeDownCursor],
+            CursorStyle::IBeamCursorForVerticalLayout => {
+                msg_send![class!(NSCursor), IBeamCursorForVerticalLayout]
+            }
+            CursorStyle::OperationNotAllowed => {
+                msg_send![class!(NSCursor), operationNotAllowedCursor]
+            }
+            CursorStyle::DragLink => msg_send![class!(NSCursor), dragLinkCursor],
+            CursorStyle::DragCopy => msg_send![class!(NSCursor), dragCopyCursor],
+            CursorStyle::ContextualMenu => msg_send![class!(NSCursor), contextualMenuCursor],
+            CursorStyle::ResizeUpLeft
+            | CursorStyle::ResizeUpRight
+            | CursorStyle::ResizeDownLeft
+            | CursorStyle::ResizeDownRight
+            | CursorStyle::ResizeUpLeftDownRight
+            | CursorStyle::ResizeUpRightDownLeft => unreachable!(),
+            CursorStyle::None => NIL,
+        }
+    }
+}
+
+unsafe fn is_gpui_window(window: Id) -> bool {
+    unsafe {
+        let is_window: bool = msg_send![window, isKindOfClass: WINDOW_CLASS];
+        let is_panel: bool = msg_send![window, isKindOfClass: PANEL_CLASS];
+        is_window || is_panel
+    }
+}
+
+pub(super) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
+    unsafe {
+        let app: Id = msg_send![class!(NSApplication), sharedApplication];
+        let key_window: Id = msg_send![app, keyWindow];
+        let main_window: Id = msg_send![app, mainWindow];
+        let active_window = if !key_window.is_null() && is_gpui_window(key_window) {
+            Some(key_window)
+        } else if !main_window.is_null() && is_gpui_window(main_window) {
+            Some(main_window)
+        } else {
+            None
+        };
+
+        let Some(active_window) = active_window else {
+            return;
+        };
+
+        let window_state = get_window_state(&*active_window);
+        let mut window_state = window_state.lock();
+        if window_state.cursor_style != style {
+            window_state.cursor_style = style;
+            let _: () = msg_send![
+                window_state.native_window,
+                invalidateCursorRectsForView: window_state.native_view.as_ptr()
+            ];
+        }
+    }
+}
+
+extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
+        let window_state = get_window_state(this);
+        let cursor_style = window_state.lock().cursor_style;
+        if cursor_style == CursorStyle::None {
+            return;
+        }
+        let cursor = ns_cursor_for_style(cursor_style);
+        if cursor != NIL {
+            let bounds: NSRect = msg_send![this, bounds];
+            let _: () = msg_send![this, addCursorRect: bounds, cursor: cursor];
+        }
+    }
+}
+
 struct MacWindowState {
     handle: AnyWindowHandle,
     executor: ForegroundExecutor,
@@ -564,6 +792,9 @@ struct MacWindowState {
     first_mouse: bool,
     app_owns_titlebar_drag: bool,
     fullscreen_restore_bounds: Bounds<Pixels>,
+    simple_fullscreen_state: Option<SimpleFullscreenState>,
+    cursor_style: CursorStyle,
+    sheet_parent: Option<Id>,
     move_tab_to_new_window_callback: Option<Box<dyn FnMut()>>,
     merge_all_windows_callback: Option<Box<dyn FnMut()>>,
     select_next_tab_callback: Option<Box<dyn FnMut()>>,
@@ -771,6 +1002,28 @@ impl MacWindowState {
         }
     }
 
+    fn toggle_simple_fullscreen(&mut self) -> Option<SimpleFullscreenPlan> {
+        if self.is_fullscreen() {
+            return None;
+        }
+        if let Some(saved) = self.simple_fullscreen_state.take() {
+            Some(SimpleFullscreenPlan::Exit(saved))
+        } else {
+            let screen: Id = unsafe { msg_send![self.native_window, screen] };
+            if screen == NIL {
+                return None;
+            }
+            let screen_frame: NSRect = unsafe { msg_send![screen, frame] };
+            let bounds = self.bounds();
+            self.simple_fullscreen_state = Some(SimpleFullscreenState {
+                frame: unsafe { msg_send![self.native_window, frame] },
+                bounds,
+                style_mask: unsafe { msg_send![self.native_window, styleMask] },
+            });
+            Some(SimpleFullscreenPlan::Enter { screen_frame })
+        }
+    }
+
     fn bounds(&self) -> Bounds<Pixels> {
         let mut window_frame: NSRect = unsafe { msg_send![self.native_window, frame] };
         let screen: Id = unsafe { msg_send![self.native_window, screen] };
@@ -822,7 +1075,9 @@ impl MacWindowState {
     }
 
     fn window_bounds(&self) -> WindowBounds {
-        if self.is_fullscreen() {
+        if let Some(simple_fullscreen) = &self.simple_fullscreen_state {
+            WindowBounds::Fullscreen(simple_fullscreen.bounds)
+        } else if self.is_fullscreen() {
             WindowBounds::Fullscreen(self.fullscreen_restore_bounds)
         } else {
             WindowBounds::Windowed(self.bounds())
@@ -881,11 +1136,12 @@ impl MacWindow {
             }
 
             let native_window: Id = match kind {
-                WindowKind::Normal | WindowKind::Floating => msg_send![WINDOW_CLASS, alloc],
+                WindowKind::Normal => msg_send![WINDOW_CLASS, alloc],
                 WindowKind::PopUp => {
                     style_mask |= NSWindowStyleMask::NonactivatingPanel;
                     msg_send![PANEL_CLASS, alloc]
                 }
+                WindowKind::Floating | WindowKind::Dialog => msg_send![PANEL_CLASS, alloc],
             };
 
             let display = display_id
@@ -986,6 +1242,9 @@ impl MacWindow {
                 first_mouse: false,
                 app_owns_titlebar_drag,
                 fullscreen_restore_bounds: Bounds::default(),
+                simple_fullscreen_state: None,
+                cursor_style: CursorStyle::Arrow,
+                sheet_parent: None,
                 move_tab_to_new_window_callback: None,
                 merge_all_windows_callback: None,
                 select_next_tab_callback: None,
@@ -1079,9 +1338,17 @@ impl MacWindow {
             let _: () = msg_send![content_view, addSubview: autoreleased_view];
             let _: bool = msg_send![native_window, makeFirstResponder: native_view];
 
+            let app: Id = msg_send![class!(NSApplication), sharedApplication];
+            let main_window: Id = msg_send![app, mainWindow];
+            let mut sheet_parent = None;
+
             match kind {
                 WindowKind::Normal | WindowKind::Floating => {
-                    let _: () = msg_send![native_window, setLevel: NSNormalWindowLevel];
+                    if kind == WindowKind::Floating {
+                        let _: () = msg_send![native_window, setLevel: NSFloatingWindowLevel];
+                    } else {
+                        let _: () = msg_send![native_window, setLevel: NSNormalWindowLevel];
+                    }
                     let _: () = msg_send![native_window, setAcceptsMouseMovedEvents: Bool::YES];
 
                     if let Some(tabbing_identifier) = tabbing_identifier {
@@ -1120,10 +1387,23 @@ impl MacWindow {
                             | NSWindowCollectionBehavior::FullScreenAuxiliary
                     ];
                 }
+                WindowKind::Dialog => {
+                    if !main_window.is_null() {
+                        let parent = {
+                            let active_sheet: Id = msg_send![main_window, attachedSheet];
+                            if active_sheet.is_null() {
+                                main_window
+                            } else {
+                                active_sheet
+                            }
+                        };
+                        let _: () =
+                            msg_send![parent, beginSheet: native_window, completionHandler: NIL];
+                        sheet_parent = Some(parent);
+                    }
+                }
             }
 
-            let app: Id = msg_send![class!(NSApplication), sharedApplication];
-            let main_window: Id = msg_send![app, mainWindow];
             if allows_automatic_window_tabbing
                 && !main_window.is_null()
                 && main_window != native_window
@@ -1169,7 +1449,11 @@ impl MacWindow {
             // the window position might be incorrect if the main screen (the screen that contains the window that has focus)
             //  is different from the primary screen.
             let _: () = msg_send![native_window, setFrameTopLeftPoint: window_rect.origin];
-            window.0.lock().move_traffic_light();
+            {
+                let mut window_state = window.0.lock();
+                window_state.move_traffic_light();
+                window_state.sheet_parent = sheet_parent;
+            }
 
             window
         })
@@ -1247,6 +1531,8 @@ impl Drop for MacWindow {
         let mut this = self.0.lock();
         this.renderer.destroy();
         let window = this.native_window;
+        let sheet_parent = this.sheet_parent.take();
+        let simple_fullscreen_state = this.simple_fullscreen_state.take();
         this.frame_source.take();
         this.idle_wake_link.take();
         unsafe {
@@ -1256,6 +1542,12 @@ impl Drop for MacWindow {
         this.executor
             .spawn(async move {
                 unsafe {
+                    if simple_fullscreen_state.is_some() {
+                        pop_simple_fullscreen_presentation_options();
+                    }
+                    if let Some(parent) = sheet_parent {
+                        let _: () = msg_send![parent, endSheet: window];
+                    }
                     let _: () = msg_send![window, close];
                     let _: Id = msg_send![window, autorelease];
                 }
@@ -1586,6 +1878,57 @@ impl PlatformWindow for MacWindow {
 
     fn set_app_id(&mut self, _app_id: &str) {}
 
+    fn set_visible(&self, visible: bool) {
+        let lock = self.0.lock();
+        let window = lock.native_window;
+        let closed = lock.closed.clone();
+        let executor = lock.executor.clone();
+        executor
+            .spawn(async move {
+                if_window_not_closed(closed, || unsafe {
+                    if visible {
+                        let _: () = msg_send![window, orderFront: NIL];
+                    } else {
+                        let _: () = msg_send![window, orderOut: NIL];
+                    }
+                });
+            })
+            .detach();
+    }
+
+    fn request_attention(&self) {
+        if self.is_active() {
+            return;
+        }
+        let executor = self.0.lock().executor.clone();
+        executor
+            .spawn(async move {
+                unsafe {
+                    let app: Id = msg_send![class!(NSApplication), sharedApplication];
+                    let _: NSInteger = msg_send![
+                        app,
+                        requestUserAttention: NSRequestUserAttentionType::InformationalRequest
+                    ];
+                }
+            })
+            .detach();
+    }
+
+    fn set_document_path(&self, path: Option<&std::path::Path>) {
+        let window = self.0.lock().native_window;
+        unsafe {
+            let filename = path
+                .and_then(|path| path.to_str())
+                .map(ns_string)
+                .unwrap_or_else(|| ns_string(""));
+            let _: () = msg_send![window, setRepresentedFilename: &*filename];
+        }
+    }
+
+    fn play_system_bell(&self) {
+        NSBeep();
+    }
+
     fn set_background_appearance(&self, background_appearance: WindowBackgroundAppearance) {
         let mut this = self.0.as_ref().lock();
 
@@ -1605,47 +1948,30 @@ impl PlatformWindow for MacWindow {
             ];
             let _: () = msg_send![this.native_window, setBackgroundColor: background_color];
 
-            if NSAppKitVersionNumber < NSAppKitVersionNumber12_0 {
-                // Whether `-[NSVisualEffectView respondsToSelector:@selector(_updateProxyLayer)]`.
-                // On macOS Catalina/Big Sur `NSVisualEffectView` doesn’t own concrete sublayers
-                // but uses a `CAProxyLayer`. Use the legacy WindowServer API.
-                let blur_radius = if background_appearance == WindowBackgroundAppearance::Blurred {
-                    80
-                } else {
-                    0
-                };
-
-                let window_number: NSInteger = msg_send![this.native_window, windowNumber];
-                CGSSetWindowBackgroundBlurRadius(CGSMainConnectionID(), window_number, blur_radius);
-            } else {
-                // On newer macOS `NSVisualEffectView` manages the effect layer directly. Using it
-                // could have a better performance (it downsamples the backdrop) and more control
-                // over the effect layer.
-                if background_appearance != WindowBackgroundAppearance::Blurred {
-                    if let Some(blur_view) = this.blurred_view {
-                        let _: () = msg_send![blur_view, removeFromSuperview];
-                        this.blurred_view = None;
-                    }
-                } else if this.blurred_view.is_none() {
-                    let content_view: Id = msg_send![this.native_window, contentView];
-                    let frame: NSRect = msg_send![content_view, bounds];
-                    let blur_view: Id = msg_send![BLURRED_VIEW_CLASS, alloc];
-                    let blur_view: Id = msg_send![blur_view, initWithFrame: frame];
-                    let _: () = msg_send![
-                        blur_view,
-                        setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
-                            | NSAutoresizingMaskOptions::ViewHeightSizable
-                    ];
-
-                    let _: () = msg_send![
-                        content_view,
-                        addSubview: blur_view,
-                        positioned: NSWindowOrderingMode::Below,
-                        relativeTo: NIL
-                    ];
-                    let blur_view: Id = msg_send![blur_view, autorelease];
-                    this.blurred_view = Some(blur_view);
+            if background_appearance != WindowBackgroundAppearance::Blurred {
+                if let Some(blur_view) = this.blurred_view {
+                    let _: () = msg_send![blur_view, removeFromSuperview];
+                    this.blurred_view = None;
                 }
+            } else if this.blurred_view.is_none() {
+                let content_view: Id = msg_send![this.native_window, contentView];
+                let frame: NSRect = msg_send![content_view, bounds];
+                let blur_view: Id = msg_send![BLURRED_VIEW_CLASS, alloc];
+                let blur_view: Id = msg_send![blur_view, initWithFrame: frame];
+                let _: () = msg_send![
+                    blur_view,
+                    setAutoresizingMask: NSAutoresizingMaskOptions::ViewWidthSizable
+                        | NSAutoresizingMaskOptions::ViewHeightSizable
+                ];
+
+                let _: () = msg_send![
+                    content_view,
+                    addSubview: blur_view,
+                    positioned: NSWindowOrderingMode::Below,
+                    relativeTo: NIL
+                ];
+                let blur_view: Id = msg_send![blur_view, autorelease];
+                this.blurred_view = Some(blur_view);
             }
         }
     }
@@ -1718,6 +2044,27 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn toggle_simple_fullscreen(&self) {
+        let mut this = self.0.lock();
+        let Some(plan) = this.toggle_simple_fullscreen() else {
+            return;
+        };
+        let window = this.native_window;
+        let view = this.native_view.as_ptr();
+        let closed = this.closed.clone();
+        this.executor
+            .spawn(async move {
+                if_window_not_closed(closed, || unsafe {
+                    apply_simple_fullscreen_plan(window, view, plan);
+                });
+            })
+            .detach();
+    }
+
+    fn is_simple_fullscreen(&self) -> bool {
+        self.0.lock().simple_fullscreen_state.is_some()
+    }
+
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
         self.0.as_ref().lock().request_frame_callback = Some(callback);
     }
@@ -1738,6 +2085,14 @@ impl PlatformWindow for MacWindow {
 
     fn on_accessibility_action(&self, callback: Box<dyn FnMut(accesskit::ActionRequest)>) {
         self.1.on_action(callback);
+    }
+
+    fn is_accessibility_active(&self) -> bool {
+        self.1.is_active()
+    }
+
+    fn on_accessibility_activate(&self, callback: Box<dyn FnMut()>) {
+        self.1.on_activate(callback);
     }
 
     fn on_active_status_change(&self, callback: Box<dyn FnMut(bool)>) {
@@ -1965,7 +2320,7 @@ impl PlatformWindow for MacWindow {
             .detach()
     }
 
-    fn titlebar_double_click(&self) {
+    fn titlebar_double_click(&self, is_resizable: bool, is_minimizable: bool) {
         let this = self.0.lock();
         let window = this.native_window;
         let closed = this.closed.clone();
@@ -1995,17 +2350,25 @@ impl PlatformWindow for MacWindow {
                             // "Do Nothing" selected, so do no action
                         }
                         "Minimize" => {
-                            let _: () = msg_send![window, miniaturize: NIL];
+                            if is_minimizable {
+                                let _: () = msg_send![window, miniaturize: NIL];
+                            }
                         }
                         "Maximize" => {
-                            let _: () = msg_send![window, zoom: NIL];
+                            if is_resizable {
+                                let _: () = msg_send![window, zoom: NIL];
+                            }
                         }
                         "Fill" => {
                             // There is no documented API for "Fill" action, so we'll just zoom the window
-                            let _: () = msg_send![window, zoom: NIL];
+                            if is_resizable {
+                                let _: () = msg_send![window, zoom: NIL];
+                            }
                         }
                         _ => {
-                            let _: () = msg_send![window, zoom: NIL];
+                            if is_resizable {
+                                let _: () = msg_send![window, zoom: NIL];
+                            }
                         }
                     }
                 });
@@ -2647,12 +3010,19 @@ extern "C" fn window_should_close(this: &AnyObject, _: Sel, _: Id) -> Bool {
 
 extern "C" fn close_window(this: &AnyObject, _: Sel) {
     unsafe {
-        let close_callback = {
+        let (close_callback, simple_fullscreen_state) = {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             lock.closed.store(true, Ordering::Release);
-            lock.close_callback.take()
+            (
+                lock.close_callback.take(),
+                lock.simple_fullscreen_state.take(),
+            )
         };
+
+        if simple_fullscreen_state.is_some() {
+            pop_simple_fullscreen_presentation_options();
+        }
 
         if let Some(callback) = close_callback {
             callback();

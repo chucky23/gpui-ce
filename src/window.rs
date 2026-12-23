@@ -8,17 +8,18 @@ use crate::{
     FileDropEvent, FontId, FramePresentationSample, Global, GlobalElementId, GlyphId, GpuSpecs,
     Hsla, InputHandler, IsZero, KeyBinding, KeyContext, KeyDownEvent, KeyEvent, Keystroke,
     KeystrokeEvent, LayoutId, LineLayoutIndex, Modifiers, ModifiersChangedEvent, MonochromeSprite,
-    MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels, PlatformAtlas,
-    PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PolychromeSprite,
-    Priority, PromptButton, PromptLevel, Quad, RasterCacheHandle, RasterCacheStats,
-    RasterCompositorPresentationSample, RasterTileKey, RasterTileLookup, RasterTileRevision,
-    Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Replay, ResizeEdge,
-    SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y, ScaledPixels, Scene, Shadow,
-    SharedString, Size, StrikethroughStyle, Style, SubscriberSet, Subscription, SystemWindowTab,
-    SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task, TextStyle, TextStyleRefinement,
-    TransformationMatrix, Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControls, WindowDecorations, WindowOptions, WindowParams, WindowTextSystem,
-    point, prelude::*, px, rems, size, transparent_black,
+    MouseButton, MouseDownEvent, MouseEvent, MouseMoveEvent, MouseUpEvent, Path, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, RasterCacheHandle,
+    RasterCacheStats, RasterCompositorPresentationSample, RasterTileKey, RasterTileLookup,
+    RasterTileRevision, Render, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams,
+    Replay, ResizeEdge, SMOOTH_SVG_SCALE_FACTOR, SUBPIXEL_VARIANTS_X, SUBPIXEL_VARIANTS_Y,
+    ScaledPixels, Scene, Shadow, SharedString, Size, StrikethroughStyle, Style, SubscriberSet,
+    Subscription, SystemWindowTab, SystemWindowTabController, TabStopMap, TaffyLayoutEngine, Task,
+    TextStyle, TextStyleRefinement, TransformationMatrix, Underline, UnderlineStyle,
+    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControls, WindowDecorations,
+    WindowOptions, WindowParams, WindowTextSystem, point, prelude::*, px, rems, size,
+    transparent_black,
 };
 use anyhow::{Context as _, Result, anyhow};
 use collections::{FxHashMap, FxHashSet};
@@ -1041,6 +1042,9 @@ pub struct Window {
     pub(crate) pending_input_observers: SubscriberSet<(), AnyObserver>,
     prompt: Option<RenderablePromptHandle>,
     pub(crate) client_inset: Option<Pixels>,
+    title: Option<SharedString>,
+    is_resizable: bool,
+    is_minimizable: bool,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
     #[cfg(feature = "frame-trace")]
@@ -1185,6 +1189,9 @@ impl Window {
             tabbing_identifier,
         } = options;
 
+        let title = titlebar
+            .as_ref()
+            .and_then(|titlebar| titlebar.title.clone());
         let window_bounds = window_bounds.unwrap_or_else(|| default_bounds(display_id, cx));
         let mut platform_window = cx.platform.open_window(
             handle,
@@ -1395,6 +1402,16 @@ impl Window {
                     .log_err();
             })
         });
+        platform_window.on_accessibility_activate({
+            let mut cx = cx.to_async();
+            Box::new(move || {
+                handle
+                    .update(&mut cx, |_, window, _| {
+                        window.refresh();
+                    })
+                    .log_err();
+            })
+        });
         platform_window.on_input({
             let mut cx = cx.to_async();
             Box::new(move |event| {
@@ -1537,6 +1554,9 @@ impl Window {
             pending_input_observers: SubscriberSet::new(),
             prompt: None,
             client_inset: None,
+            title,
+            is_resizable,
+            is_minimizable,
             image_cache_stack: Vec::new(),
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
@@ -1869,7 +1889,49 @@ impl Window {
 
     /// Start a window resize operation (Wayland)
     pub fn start_window_resize(&self, edge: ResizeEdge) {
-        self.platform_window.start_window_resize(edge);
+        if self.is_resizable {
+            self.platform_window.start_window_resize(edge);
+        }
+    }
+
+    /// Returns whether this window can be resized by the user.
+    pub fn is_resizable(&self) -> bool {
+        self.is_resizable
+    }
+
+    /// Returns whether this window can be minimized by the user.
+    pub fn is_minimizable(&self) -> bool {
+        self.is_minimizable
+    }
+
+    /// Shows or hides the window.
+    pub fn set_visible(&self, visible: bool) {
+        self.platform_window.set_visible(visible);
+    }
+
+    /// Requests user attention for this window when it is not active.
+    pub fn request_attention(&self) {
+        self.platform_window.request_attention();
+    }
+
+    /// Toggles borderless simple fullscreen mode on macOS without creating a separate Space.
+    pub fn toggle_simple_fullscreen(&self) {
+        self.platform_window.toggle_simple_fullscreen();
+    }
+
+    /// Returns whether the window is currently in simple fullscreen mode.
+    pub fn is_simple_fullscreen(&self) -> bool {
+        self.platform_window.is_simple_fullscreen()
+    }
+
+    /// Sets the document path represented by the window (for example, the macOS titlebar proxy icon).
+    pub fn set_document_path(&self, path: Option<&std::path::Path>) {
+        self.platform_window.set_document_path(path);
+    }
+
+    /// Plays the platform's default alert sound.
+    pub fn play_system_bell(&self) {
+        self.platform_window.play_system_bell();
     }
 
     /// Return the `WindowBounds` to indicate that how a window should be opened
@@ -2219,6 +2281,7 @@ impl Window {
 
     /// Updates the window's title at the platform level.
     pub fn set_window_title(&mut self, title: &str) {
+        self.title = Some(SharedString::new(title));
         self.platform_window.set_title(title);
     }
 
@@ -2501,20 +2564,23 @@ impl Window {
         {
             self.testing_frame_id = self.testing_frame_id.wrapping_add(1);
         }
-        let viewport = self.viewport_size();
-        let scale = self.scale_factor() as f64;
-        if let Some(update) = self.accessibility.update(
-            &self.rendered_frame.semantic_paint,
-            self.rendered_frame.focus,
-            accesskit::Rect::new(
-                0.,
-                0.,
-                f64::from(viewport.width.0),
-                f64::from(viewport.height.0),
-            ),
-            scale,
-        ) {
-            self.platform_window.update_accessibility(update);
+        if self.should_build_accessibility_tree() {
+            let viewport = self.viewport_size();
+            let scale = self.scale_factor() as f64;
+            if let Some(update) = self.accessibility.update(
+                &self.rendered_frame.semantic_paint,
+                self.rendered_frame.focus,
+                accesskit::Rect::new(
+                    0.,
+                    0.,
+                    f64::from(viewport.width.0),
+                    f64::from(viewport.height.0),
+                ),
+                scale,
+                self.title.as_deref().map(|title| title.as_ref()),
+            ) {
+                self.platform_window.update_accessibility(update);
+            }
         }
         let current_focus_path = self.rendered_frame.focus_path();
         let current_window_active = self.rendered_frame.window_active;
@@ -5316,7 +5382,8 @@ impl Window {
     /// Perform titlebar double-click action.
     /// This is macOS specific.
     pub fn titlebar_double_click(&self) {
-        self.platform_window.titlebar_double_click();
+        self.platform_window
+            .titlebar_double_click(self.is_resizable, self.is_minimizable);
     }
 
     /// Gets the window's title at the platform level.
@@ -5558,22 +5625,88 @@ impl Window {
         self.modifiers = modifiers;
     }
 
+    pub(crate) fn should_build_accessibility_tree(&self) -> bool {
+        cfg!(any(
+            test,
+            feature = "test-support",
+            feature = "testing-hooks"
+        )) || self.platform_window.is_accessibility_active()
+    }
+
+    /// Dispatches an AccessKit action request against the window's accessibility tree.
+    pub fn perform_a11y_action(
+        &mut self,
+        target: accesskit::NodeId,
+        action: accesskit::Action,
+        data: Option<accesskit::ActionData>,
+        cx: &mut App,
+    ) {
+        let request = accesskit::ActionRequest {
+            action,
+            target_tree: accesskit::TreeId::ROOT,
+            target_node: target,
+            data,
+        };
+        self.handle_accessibility_action(&request, cx);
+    }
+
     pub(crate) fn handle_accessibility_action(
         &mut self,
         request: &accesskit::ActionRequest,
         cx: &mut App,
     ) -> bool {
-        let Some(element) = self.accessibility.target(request) else {
-            return false;
-        };
-        if request.action == accesskit::Action::Focus
-            && let Some(focus) = &element.focus
-        {
-            focus.focus(self);
-            return true;
-        }
-        if let Some(handler) = &element.action {
-            handler(request, self, cx);
+        if let Some(element) = self.accessibility.target(request) {
+            if request.action == accesskit::Action::Focus
+                && let Some(focus) = &element.focus
+            {
+                focus.focus(self);
+                return true;
+            }
+            if element.node.supports_action(request.action)
+                && let Some(handler) = &element.action
+            {
+                handler(request, self, cx);
+                return true;
+            }
+            match request.action {
+                accesskit::Action::Click => {
+                    if let Some(rect) = element.node.bounds()
+                        && !rect.is_empty()
+                    {
+                        let center = point(
+                            px(((rect.x0 + rect.x1) * 0.5) as f32),
+                            px(((rect.y0 + rect.y1) * 0.5) as f32),
+                        );
+                        self.dispatch_event(
+                            PlatformInput::MouseDown(MouseDownEvent {
+                                button: MouseButton::Left,
+                                position: center,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                                first_mouse: false,
+                            }),
+                            cx,
+                        );
+                        self.dispatch_event(
+                            PlatformInput::MouseUp(MouseUpEvent {
+                                button: MouseButton::Left,
+                                position: center,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                            }),
+                            cx,
+                        );
+                        return true;
+                    }
+                }
+                accesskit::Action::Blur => {
+                    self.blur();
+                    return true;
+                }
+                _ => {}
+            }
+        } else if request.action == accesskit::Action::Blur {
+            self.blur();
             return true;
         }
         false
@@ -7956,5 +8089,81 @@ mod tests {
             let _ = text_system;
         }
         cx.quit();
+    }
+
+    #[crate::test]
+    fn test_a11y_click_fallback_blur_and_window_title(cx: &mut TestAppContext) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct View {
+            focus: FocusHandle,
+            clicks: Arc<AtomicUsize>,
+        }
+
+        impl Render for View {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let clicks = self.clicks.clone();
+                let mut button = accesskit::Node::new(accesskit::Role::Button);
+                button.set_label("Run");
+                div().size_full().child(
+                    div()
+                        .id("run-btn")
+                        .w(px(80.))
+                        .h(px(40.))
+                        .track_focus(&self.focus)
+                        .accessibility(button)
+                        .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                            clicks.fetch_add(1, Ordering::SeqCst);
+                        }),
+                )
+            }
+        }
+
+        let clicks = Arc::new(AtomicUsize::new(0));
+        let (window, cx) = cx.add_window_view(|_, cx| View {
+            focus: cx.focus_handle(),
+            clicks: clicks.clone(),
+        });
+
+        assert!(cx.is_window_visible());
+        cx.update(|window, cx| {
+            assert!(window.is_resizable());
+            assert!(window.is_minimizable());
+            window.set_window_title("Inspector");
+            window.set_visible(false);
+            window.refresh();
+            let _ = cx;
+        });
+        assert!(!cx.is_window_visible());
+        cx.run_until_parked();
+
+        let button_id = cx.update(|window, _| {
+            let tree = window
+                .accessibility
+                .last_tree_update()
+                .expect("accessibility tree should be built in tests");
+            assert_eq!(tree.nodes[0].1.label(), Some("Inspector"));
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.label() == Some("Run"))
+                .expect("button node should exist")
+                .0
+        });
+
+        cx.update(|window, cx| {
+            window.perform_a11y_action(button_id, accesskit::Action::Focus, None, cx);
+            assert!(window.focused(cx).is_some());
+
+            window.perform_a11y_action(button_id, accesskit::Action::Click, None, cx);
+            assert_eq!(clicks.load(Ordering::SeqCst), 1);
+
+            window.perform_a11y_action(button_id, accesskit::Action::Blur, None, cx);
+            assert!(window.focused(cx).is_none());
+        });
+        let _ = window;
     }
 }
