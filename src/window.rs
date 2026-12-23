@@ -529,10 +529,37 @@ pub(crate) struct CursorStyleRequest {
     pub(crate) style: CursorStyle,
 }
 
-#[derive(Default, Eq, PartialEq)]
-pub(crate) struct HitTest {
-    pub(crate) ids: SmallVec<[HitboxId; 8]>,
-    pub(crate) hover_hitbox_count: usize,
+/// The result of a hit test at a given window position.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct HitTest {
+    /// Hitbox IDs containing the tested point, ordered from frontmost (highest z-order)
+    /// to backmost, stopping at the first [`HitboxBehavior::BlockMouse`] hitbox.
+    pub ids: SmallVec<[HitboxId; 8]>,
+    /// Number of leading entries in `ids` that receive hover and pointer events
+    /// (stopping at the first [`HitboxBehavior::BlockMouseExceptScroll`] hitbox).
+    pub hover_hitbox_count: usize,
+}
+
+impl HitTest {
+    /// Returns the frontmost slice of hitboxes that receive hover and pointer events.
+    pub fn hover_ids(&self) -> &[HitboxId] {
+        &self.ids[..self.hover_hitbox_count.min(self.ids.len())]
+    }
+
+    /// Returns whether `hitbox_id` is in the hoverable (non-occluded) prefix of this hit test.
+    pub fn is_hovered(&self, hitbox_id: HitboxId) -> bool {
+        self.hover_ids().contains(&hitbox_id)
+    }
+
+    /// Returns whether `hitbox_id` is present anywhere in this hit test (including scroll-through).
+    pub fn contains(&self, hitbox_id: HitboxId) -> bool {
+        self.ids.contains(&hitbox_id)
+    }
+
+    /// Returns the frontmost hitbox ID at the tested position, if any.
+    pub fn top_hitbox(&self) -> Option<HitboxId> {
+        self.ids.first().copied()
+    }
 }
 
 /// A type of window control area that corresponds to the platform window.
@@ -2504,6 +2531,42 @@ impl Window {
     /// The position of the mouse relative to the window.
     pub fn mouse_position(&self) -> Point<Pixels> {
         self.mouse_position
+    }
+
+    /// Performs a hit test against the most recently rendered frame at `position`.
+    pub fn hit_test(&self, position: Point<Pixels>) -> HitTest {
+        self.rendered_frame.hit_test(position)
+    }
+
+    /// Returns the current hit test at the last known mouse cursor position.
+    pub fn current_hit_test(&self) -> &HitTest {
+        &self.mouse_hit_test
+    }
+
+    /// Returns the rendered [`Hitbox`] entries at `position` in front-to-back order,
+    /// stopping at the first [`HitboxBehavior::BlockMouse`] hitbox.
+    pub fn hit_test_hitboxes(&self, position: Point<Pixels>) -> SmallVec<[Hitbox; 8]> {
+        let mut hitboxes = SmallVec::new();
+        for hitbox in self.rendered_frame.hitboxes.iter().rev() {
+            let bounds = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
+            if bounds.contains(&position) {
+                let blocks_mouse = hitbox.behavior == HitboxBehavior::BlockMouse;
+                hitboxes.push(hitbox.clone());
+                if blocks_mouse {
+                    break;
+                }
+            }
+        }
+        hitboxes
+    }
+
+    /// Returns the clipped bounds of a rendered hitbox by its [`HitboxId`], if present.
+    pub fn hitbox_bounds(&self, hitbox_id: HitboxId) -> Option<Bounds<Pixels>> {
+        self.rendered_frame
+            .hitboxes
+            .iter()
+            .find(|hitbox| hitbox.id == hitbox_id)
+            .map(|hitbox| hitbox.bounds.intersect(&hitbox.content_mask.bounds))
     }
 
     /// The current state of the keyboard's modifiers
