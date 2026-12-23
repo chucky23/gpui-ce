@@ -206,6 +206,20 @@ impl Application {
         self
     }
 
+    /// Enables an opt-in background heartbeat watchdog that records main-thread stalls
+    /// exceeding `config.threshold`. Disabled by default and never enabled automatically
+    /// in background test harnesses.
+    pub fn with_hang_watchdog(
+        self,
+        config: crate::HangWatchdogConfig,
+        on_hang: impl Fn(&crate::HangEvent) + Send + Sync + 'static,
+    ) -> Self {
+        let dispatcher = self.0.borrow().foreground_executor.dispatcher.clone();
+        let watchdog = crate::HangWatchdog::start(dispatcher, config, Some(Arc::new(on_hang)));
+        self.0.borrow_mut().hang_watchdog = Some(watchdog);
+        self
+    }
+
     /// Start the application. The provided callback will be called once the
     /// app is fully launched.
     pub fn run<F>(self, on_finish_launching: F)
@@ -695,6 +709,7 @@ pub struct App {
     pub(crate) cursor_hide_mode: CursorHideMode,
     pub(crate) synced_animation_epoch: std::time::Instant,
     pub(crate) reduce_motion: bool,
+    hang_watchdog: Option<crate::HangWatchdog>,
 }
 
 impl App {
@@ -774,6 +789,7 @@ impl App {
                 cursor_hide_mode: CursorHideMode::default(),
                 synced_animation_epoch: std::time::Instant::now(),
                 reduce_motion: false,
+                hang_watchdog: None,
 
                 #[cfg(any(test, feature = "test-support", debug_assertions))]
                 name: None,
@@ -925,6 +941,11 @@ impl App {
     /// Returns whether the platform mouse cursor is currently visible.
     pub fn is_cursor_visible(&self) -> bool {
         self.platform.is_cursor_visible()
+    }
+
+    /// Returns the active [`crate::HangWatchdog`], if enabled via [`Application::with_hang_watchdog`].
+    pub fn hang_watchdog(&self) -> Option<&crate::HangWatchdog> {
+        self.hang_watchdog.as_ref()
     }
 
     /// Returns whether reduced-motion mode is enabled for animations.

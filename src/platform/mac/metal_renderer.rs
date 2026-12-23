@@ -2194,6 +2194,7 @@ impl MetalRenderer {
             anyhow::bail!("invalid offscreen scale_factor: {scale_factor}");
         }
 
+        let _hang_guard = crate::HangWatchdog::pause_guard();
         let width_f = (f32::from(logical_size.width) * scale_factor).round();
         let height_f = (f32::from(logical_size.height) * scale_factor).round();
         if !width_f.is_finite() || !height_f.is_finite() || width_f <= 0.0 || height_f <= 0.0 {

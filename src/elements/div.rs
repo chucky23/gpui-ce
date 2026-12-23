@@ -3194,12 +3194,14 @@ impl Interactivity {
                             delta_y = delta.x;
                         }
                     }
-                    if !allow_concurrent_scroll && !delta_x.is_zero() && !delta_y.is_zero() {
-                        if delta_x.abs() > delta_y.abs() {
-                            delta_y = Pixels::ZERO;
-                        } else {
-                            delta_x = Pixels::ZERO;
+                    if !allow_concurrent_scroll && (!delta.x.is_zero() && !delta.y.is_zero()) {
+                        match window.resolve_ongoing_scroll_axis(event.touch_phase, delta) {
+                            Some(crate::ScrollAxis::Horizontal) => delta_y = Pixels::ZERO,
+                            Some(crate::ScrollAxis::Vertical) => delta_x = Pixels::ZERO,
+                            None => {}
                         }
+                    } else if !allow_concurrent_scroll {
+                        let _ = window.resolve_ongoing_scroll_axis(event.touch_phase, delta);
                     }
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
@@ -4191,5 +4193,86 @@ mod tests {
 
         assert!(!inner_dropped.get());
         assert!(outer_dropped.get());
+    }
+
+    #[crate::test]
+    fn ongoing_scroll_locks_dominant_axis_through_momentum_and_respects_concurrent(
+        cx: &mut TestAppContext,
+    ) {
+        use crate::{ScrollDelta, ScrollHandle, ScrollWheelEvent, TouchPhase};
+
+        struct ScrollView {
+            locked_handle: ScrollHandle,
+            concurrent_handle: ScrollHandle,
+        }
+
+        impl Render for ScrollView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .flex()
+                    .size(px(200.))
+                    .child(
+                        div()
+                            .id("locked-scroll")
+                            .size(px(100.))
+                            .overflow_scroll()
+                            .track_scroll(&self.locked_handle)
+                            .child(div().size(px(400.))),
+                    )
+                    .child({
+                        let mut concurrent = div()
+                            .id("concurrent-scroll")
+                            .size(px(100.))
+                            .overflow_scroll()
+                            .track_scroll(&self.concurrent_handle)
+                            .child(div().size(px(400.)));
+                        concurrent.style().allow_concurrent_scroll = Some(true);
+                        concurrent
+                    })
+            }
+        }
+
+        let locked_handle = ScrollHandle::new();
+        let concurrent_handle = ScrollHandle::new();
+        let locked_clone = locked_handle.clone();
+        let concurrent_clone = concurrent_handle.clone();
+        let window = cx.add_window(move |_, _| ScrollView {
+            locked_handle: locked_clone,
+            concurrent_handle: concurrent_clone,
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        // Начинаем вертикальный жест, затем даём сильный боковой дрейф + инерцию после Ended.
+        for (phase, dx, dy) in [
+            (TouchPhase::Started, -2., -20.),
+            (TouchPhase::Moved, -18., -6.),
+            (TouchPhase::Ended, 0., 0.),
+            (TouchPhase::Moved, -15., -4.),
+        ] {
+            cx.simulate_event(ScrollWheelEvent {
+                position: point(px(50.), px(50.)),
+                delta: ScrollDelta::Pixels(point(px(dx), px(dy))),
+                touch_phase: phase,
+                modifiers: Default::default(),
+            });
+        }
+        cx.run_until_parked();
+
+        let locked_offset = locked_handle.offset();
+        assert_eq!(locked_offset.x, px(0.), "vertical gesture must stay locked");
+        assert!(locked_offset.y < px(-20.));
+
+        // Контейнер с `allow_concurrent_scroll` продолжает принимать обе оси одновременно.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(150.), px(50.)),
+            delta: ScrollDelta::Pixels(point(px(-10.), px(-20.))),
+            touch_phase: TouchPhase::Started,
+            modifiers: Default::default(),
+        });
+        cx.run_until_parked();
+        let concurrent_offset = concurrent_handle.offset();
+        assert!(concurrent_offset.x < px(0.));
+        assert!(concurrent_offset.y < px(0.));
     }
 }

@@ -1027,6 +1027,89 @@ enum InputModality {
     Keyboard,
 }
 
+/// Dominant axis locked for an in-progress scroll gesture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollAxis {
+    /// Horizontal scrolling dominates the gesture.
+    Horizontal,
+    /// Vertical scrolling dominates the gesture.
+    Vertical,
+}
+
+#[derive(Debug, Default)]
+struct OngoingScroll {
+    locked_axis: Option<ScrollAxis>,
+    last_event_at: Option<Instant>,
+    ended_at: Option<Instant>,
+}
+
+impl OngoingScroll {
+    const MOMENTUM_GRACE: Duration = Duration::from_millis(150);
+    const DISCRETE_GESTURE_GAP: Duration = Duration::from_millis(250);
+
+    fn resolve_axis(
+        &mut self,
+        touch_phase: crate::TouchPhase,
+        delta: Point<Pixels>,
+        now: Instant,
+    ) -> Option<ScrollAxis> {
+        let abs_x = f32::from(delta.x).abs();
+        let abs_y = f32::from(delta.y).abs();
+
+        match touch_phase {
+            crate::TouchPhase::Started => {
+                self.locked_axis = None;
+                self.ended_at = None;
+            }
+            crate::TouchPhase::Moved => {
+                if let Some(ended_at) = self.ended_at
+                    && now.saturating_duration_since(ended_at) > Self::MOMENTUM_GRACE
+                {
+                    self.locked_axis = None;
+                    self.ended_at = None;
+                } else if let Some(last_at) = self.last_event_at
+                    && now.saturating_duration_since(last_at) > Self::DISCRETE_GESTURE_GAP
+                {
+                    self.locked_axis = None;
+                    self.ended_at = None;
+                }
+            }
+            crate::TouchPhase::Ended => {}
+        }
+
+        self.last_event_at = Some(now);
+
+        let axis = match self.locked_axis {
+            Some(locked) => Some(locked),
+            None if abs_x > f32::EPSILON || abs_y > f32::EPSILON => {
+                let chosen = if abs_x > abs_y {
+                    ScrollAxis::Horizontal
+                } else {
+                    ScrollAxis::Vertical
+                };
+                self.locked_axis = Some(chosen);
+                Some(chosen)
+            }
+            None => None,
+        };
+
+        if touch_phase == crate::TouchPhase::Ended {
+            if self.ended_at.is_some() {
+                // Второе `Ended` соответствует окончанию инерции (`momentumPhase`),
+                // поэтому блокировку оси можно снять сразу.
+                self.locked_axis = None;
+                self.ended_at = None;
+            } else {
+                // Первое `Ended` (отрыв пальцев) сохраняет ось на короткое окно,
+                // чтобы последующая инерция macOS не срывалась на другую ось.
+                self.ended_at = Some(now);
+            }
+        }
+
+        axis
+    }
+}
+
 /// Holds the state for a specific window.
 pub struct Window {
     accessibility: crate::accessibility::AccessibilityTree,
@@ -1069,6 +1152,7 @@ pub struct Window {
     mouse_position: Point<Pixels>,
     mouse_hit_test: HitTest,
     captured_hitbox: Option<HitboxId>,
+    ongoing_scroll: OngoingScroll,
     modifiers: Modifiers,
     capslock: Capslock,
     scale_factor: f32,
@@ -1582,6 +1666,7 @@ impl Window {
             mouse_position,
             mouse_hit_test: HitTest::default(),
             captured_hitbox: None,
+            ongoing_scroll: OngoingScroll::default(),
             modifiers,
             capslock,
             scale_factor,
@@ -2526,6 +2611,17 @@ impl Window {
     /// Returns the hitbox currently capturing the pointer, if any.
     pub fn captured_hitbox(&self) -> Option<HitboxId> {
         self.captured_hitbox
+    }
+
+    /// Resolves and locks the dominant [`ScrollAxis`] for an ongoing trackpad or wheel gesture,
+    /// preserving the locked axis across macOS momentum events.
+    pub fn resolve_ongoing_scroll_axis(
+        &mut self,
+        touch_phase: crate::TouchPhase,
+        delta: Point<Pixels>,
+    ) -> Option<ScrollAxis> {
+        self.ongoing_scroll
+            .resolve_axis(touch_phase, delta, Instant::now())
     }
 
     /// The position of the mouse relative to the window.

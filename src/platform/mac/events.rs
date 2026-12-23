@@ -204,9 +204,10 @@ impl PlatformInput {
                 }
             }
             NSEventType::ScrollWheel => window_height.map(|window_height| {
-                let phase = match native_event.phase() {
-                    NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
-                    NSEventPhase::Ended => TouchPhase::Ended,
+                let phase = match (native_event.phase(), native_event.momentumPhase()) {
+                    (NSEventPhase::MayBegin | NSEventPhase::Began, _) => TouchPhase::Started,
+                    (NSEventPhase::Ended | NSEventPhase::Cancelled, _)
+                    | (_, NSEventPhase::Ended | NSEventPhase::Cancelled) => TouchPhase::Ended,
                     _ => TouchPhase::Moved,
                 };
 
