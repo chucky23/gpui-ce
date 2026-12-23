@@ -251,6 +251,14 @@ pub struct Style {
     /// Box shadow of the element
     pub box_shadow: Vec<BoxShadow>,
 
+    /// Outer ring around the element, painted without affecting layout.
+    #[refineable]
+    pub ring: RingStyle,
+
+    /// Inset ring inside the element bounds, painted without affecting layout.
+    #[refineable]
+    pub inset_ring: RingStyle,
+
     /// The text style of this element
     pub text: TextStyleRefinement,
 
@@ -296,6 +304,26 @@ impl StyleRefinement {
     /// The grid location of this element
     pub fn grid_location_mut(&mut self) -> &mut GridLocation {
         self.grid_location.get_or_insert_default()
+    }
+}
+
+/// Style configuration for an outer or inset Tailwind-style ring rendered as a hollow quad
+/// without affecting flexbox layout.
+#[derive(Refineable, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RingStyle {
+    /// Stroke width of the ring.
+    pub width: AbsoluteLength,
+    /// Stroke color of the ring.
+    pub color: Option<Hsla>,
+    /// Offset from the element bounds (outward for outer rings, inward for inset rings).
+    pub offset: AbsoluteLength,
+}
+
+impl RingStyle {
+    fn is_visible(&self, rem_size: Pixels) -> bool {
+        self.color.is_some_and(|color| !color.is_transparent())
+            && self.width.to_pixels(rem_size) > px(0.)
     }
 }
 
@@ -740,6 +768,80 @@ impl Style {
             ));
         }
 
+        // Кольца рисуются полым border-only квадом после `continuation`, не меняя раскладку
+        // и не заливая внутреннюю область элемента (в отличие от `BoxShadow` с `blur = 0`).
+        if self.inset_ring.is_visible(rem_size) {
+            let width = self.inset_ring.width.to_pixels(rem_size);
+            let offset = self.inset_ring.offset.to_pixels(rem_size);
+            let color = self.inset_ring.color.unwrap_or_default();
+            let inset_bounds = Bounds {
+                origin: point(bounds.origin.x + offset, bounds.origin.y + offset),
+                size: size(
+                    (bounds.size.width - offset * 2.).max(px(0.)),
+                    (bounds.size.height - offset * 2.).max(px(0.)),
+                ),
+            };
+            if !inset_bounds.is_empty() {
+                let inset_radii = Corners {
+                    top_left: (corner_radii.top_left - offset).max(px(0.)),
+                    top_right: (corner_radii.top_right - offset).max(px(0.)),
+                    bottom_right: (corner_radii.bottom_right - offset).max(px(0.)),
+                    bottom_left: (corner_radii.bottom_left - offset).max(px(0.)),
+                }
+                .clamp_radii_for_quad_size(inset_bounds.size);
+                let mut background = color;
+                background.a = 0.;
+                window.paint_quad(quad(
+                    inset_bounds,
+                    inset_radii,
+                    background,
+                    Edges::all(width),
+                    color,
+                    BorderStyle::Solid,
+                ));
+            }
+        }
+
+        if self.ring.is_visible(rem_size) {
+            let width = self.ring.width.to_pixels(rem_size);
+            let offset = self.ring.offset.to_pixels(rem_size);
+            let color = self.ring.color.unwrap_or_default();
+            let expansion = offset + width;
+            let ring_bounds = Bounds {
+                origin: point(bounds.origin.x - expansion, bounds.origin.y - expansion),
+                size: size(
+                    (bounds.size.width + expansion * 2.).max(px(0.)),
+                    (bounds.size.height + expansion * 2.).max(px(0.)),
+                ),
+            };
+            if !ring_bounds.is_empty() {
+                let adjust_radius = |radius: Pixels| {
+                    if radius > px(0.) {
+                        (radius + expansion).max(px(0.))
+                    } else {
+                        px(0.)
+                    }
+                };
+                let ring_radii = Corners {
+                    top_left: adjust_radius(corner_radii.top_left),
+                    top_right: adjust_radius(corner_radii.top_right),
+                    bottom_right: adjust_radius(corner_radii.bottom_right),
+                    bottom_left: adjust_radius(corner_radii.bottom_left),
+                }
+                .clamp_radii_for_quad_size(ring_bounds.size);
+                let mut background = color;
+                background.a = 0.;
+                window.paint_quad(quad(
+                    ring_bounds,
+                    ring_radii,
+                    background,
+                    Edges::all(width),
+                    color,
+                    BorderStyle::Solid,
+                ));
+            }
+        }
+
         #[cfg(debug_assertions)]
         if self.debug_below {
             cx.remove_global::<DebugBelow>();
@@ -791,6 +893,8 @@ impl Default for Style {
             border_style: BorderStyle::default(),
             corner_radii: Corners::default(),
             box_shadow: Default::default(),
+            ring: RingStyle::default(),
+            inset_ring: RingStyle::default(),
             text: TextStyleRefinement::default(),
             mouse_cursor: None,
             opacity: None,
@@ -1509,5 +1613,73 @@ mod tests {
                 )
             ]
         );
+    }
+
+    #[test]
+    fn ring_style_refinement_preserves_independent_fields() {
+        let mut base = Style::default();
+        let mut first = StyleRefinement::default();
+        first.ring.width = Some(px(2.).into());
+        first.ring.offset = Some(px(1.).into());
+        first.ring.color = Some(blue());
+        base.refine(&first);
+
+        let mut override_color = StyleRefinement::default();
+        override_color.ring.color = Some(red());
+        base.refine(&override_color);
+
+        assert_eq!(base.ring.width, AbsoluteLength::Pixels(px(2.)));
+        assert_eq!(base.ring.offset, AbsoluteLength::Pixels(px(1.)));
+        assert_eq!(base.ring.color, Some(red()));
+    }
+
+    #[crate::test]
+    fn ring_and_inset_ring_paint_hollow_quads_without_layout_shift(cx: &mut crate::TestAppContext) {
+        use crate::{
+            Context, InteractiveElement, IntoElement, ParentElement, Render, Styled,
+            VisualTestContext, Window, div,
+        };
+
+        struct RingView;
+        impl Render for RingView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div().size(px(200.)).p(px(20.)).child(
+                    div()
+                        .id("ringed")
+                        .size(px(80.))
+                        .overflow_hidden()
+                        .rounded(px(4.))
+                        .ring_2()
+                        .ring_offset_1()
+                        .ring_color(blue())
+                        .inset_ring_1()
+                        .inset_ring_offset_1()
+                        .inset_ring_color(red()),
+                )
+            }
+        }
+
+        let window = cx.add_window(|_, _| RingView);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        cx.update(|window, _cx| {
+            let scale = window.scale_factor();
+            let quads = &window.rendered_frame.scene.quads;
+            let has_outer_ring = quads.iter().any(|quad| {
+                quad.border_color == blue()
+                    && quad.background.solid.a == 0.
+                    && quad.border_widths.top == crate::ScaledPixels(2. * scale)
+                    && quad.bounds.size.width == crate::ScaledPixels(86. * scale)
+            });
+            let has_inset_ring = quads.iter().any(|quad| {
+                quad.border_color == red()
+                    && quad.background.solid.a == 0.
+                    && quad.border_widths.top == crate::ScaledPixels(1. * scale)
+                    && quad.bounds.size.width == crate::ScaledPixels(78. * scale)
+            });
+            assert!(has_outer_ring, "outer ring quad missing: {quads:?}");
+            assert!(has_inset_ring, "inset ring quad missing: {quads:?}");
+        });
     }
 }

@@ -456,6 +456,144 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Sets the outer ring width of this element to `0px`.
+    fn ring_0(mut self) -> Self {
+        self.style().ring.width = Some(px(0.).into());
+        self
+    }
+
+    /// Sets the outer ring width of this element to `1px`.
+    fn ring_1(mut self) -> Self {
+        self.style().ring.width = Some(px(1.).into());
+        self
+    }
+
+    /// Sets the outer ring width of this element to `2px`.
+    fn ring_2(mut self) -> Self {
+        self.style().ring.width = Some(px(2.).into());
+        self
+    }
+
+    /// Sets the outer ring width of this element to `4px`.
+    fn ring_4(mut self) -> Self {
+        self.style().ring.width = Some(px(4.).into());
+        self
+    }
+
+    /// Sets the outer ring width of this element to `8px`.
+    fn ring_8(mut self) -> Self {
+        self.style().ring.width = Some(px(8.).into());
+        self
+    }
+
+    /// Sets the outer ring width of this element to a custom length.
+    fn ring(mut self, width: impl Into<AbsoluteLength>) -> Self {
+        self.style().ring.width = Some(width.into());
+        self
+    }
+
+    /// Sets the outer ring color of this element.
+    fn ring_color(mut self, color: impl Into<Hsla>) -> Self {
+        self.style().ring.color = Some(color.into());
+        self
+    }
+
+    /// Sets the outer ring offset of this element to `0px`.
+    fn ring_offset_0(mut self) -> Self {
+        self.style().ring.offset = Some(px(0.).into());
+        self
+    }
+
+    /// Sets the outer ring offset of this element to `1px`.
+    fn ring_offset_1(mut self) -> Self {
+        self.style().ring.offset = Some(px(1.).into());
+        self
+    }
+
+    /// Sets the outer ring offset of this element to `2px`.
+    fn ring_offset_2(mut self) -> Self {
+        self.style().ring.offset = Some(px(2.).into());
+        self
+    }
+
+    /// Sets the outer ring offset of this element to `4px`.
+    fn ring_offset_4(mut self) -> Self {
+        self.style().ring.offset = Some(px(4.).into());
+        self
+    }
+
+    /// Sets the outer ring offset of this element to a custom length.
+    fn ring_offset(mut self, offset: impl Into<AbsoluteLength>) -> Self {
+        self.style().ring.offset = Some(offset.into());
+        self
+    }
+
+    /// Sets the inset ring width of this element to `0px`.
+    fn inset_ring_0(mut self) -> Self {
+        self.style().inset_ring.width = Some(px(0.).into());
+        self
+    }
+
+    /// Sets the inset ring width of this element to `1px`.
+    fn inset_ring_1(mut self) -> Self {
+        self.style().inset_ring.width = Some(px(1.).into());
+        self
+    }
+
+    /// Sets the inset ring width of this element to `2px`.
+    fn inset_ring_2(mut self) -> Self {
+        self.style().inset_ring.width = Some(px(2.).into());
+        self
+    }
+
+    /// Sets the inset ring width of this element to `4px`.
+    fn inset_ring_4(mut self) -> Self {
+        self.style().inset_ring.width = Some(px(4.).into());
+        self
+    }
+
+    /// Sets the inset ring width of this element to `8px`.
+    fn inset_ring_8(mut self) -> Self {
+        self.style().inset_ring.width = Some(px(8.).into());
+        self
+    }
+
+    /// Sets the inset ring width of this element to a custom length.
+    fn inset_ring(mut self, width: impl Into<AbsoluteLength>) -> Self {
+        self.style().inset_ring.width = Some(width.into());
+        self
+    }
+
+    /// Sets the inset ring color of this element.
+    fn inset_ring_color(mut self, color: impl Into<Hsla>) -> Self {
+        self.style().inset_ring.color = Some(color.into());
+        self
+    }
+
+    /// Sets the inset ring offset of this element to `0px`.
+    fn inset_ring_offset_0(mut self) -> Self {
+        self.style().inset_ring.offset = Some(px(0.).into());
+        self
+    }
+
+    /// Sets the inset ring offset of this element to `1px`.
+    fn inset_ring_offset_1(mut self) -> Self {
+        self.style().inset_ring.offset = Some(px(1.).into());
+        self
+    }
+
+    /// Sets the inset ring offset of this element to `2px`.
+    fn inset_ring_offset_2(mut self) -> Self {
+        self.style().inset_ring.offset = Some(px(2.).into());
+        self
+    }
+
+    /// Sets the inset ring offset of this element to a custom length.
+    fn inset_ring_offset(mut self, offset: impl Into<AbsoluteLength>) -> Self {
+        self.style().inset_ring.offset = Some(offset.into());
+        self
+    }
+
     /// Returns a mutable reference to the text style that has been configured on this element.
     fn text_style(&mut self) -> &mut Option<TextStyleRefinement> {
         let style: &mut StyleRefinement = self.style();
