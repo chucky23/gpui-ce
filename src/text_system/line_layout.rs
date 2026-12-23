@@ -186,7 +186,7 @@ impl LineLayout {
             if width > wrap_width && boundary > last_boundary {
                 // When used line_clamp, we should limit the number of lines.
                 if let Some(max_lines) = max_lines
-                    && boundaries.len() >= max_lines - 1
+                    && boundaries.len() >= max_lines.saturating_sub(1)
                 {
                     break;
                 }
@@ -566,15 +566,7 @@ impl LineLayoutCache {
                 .layout_line(&text, font_size, runs);
 
             if let Some(force_width) = force_width {
-                let mut glyph_pos = 0;
-                for run in layout.runs.iter_mut() {
-                    for glyph in run.glyphs.iter_mut() {
-                        if (glyph.position.x - glyph_pos * force_width).abs() > px(1.) {
-                            glyph.position.x = glyph_pos * force_width;
-                        }
-                        glyph_pos += 1;
-                    }
-                }
+                apply_force_width_to_layout(&mut layout, force_width);
             }
 
             let key = Arc::new(CacheKey {
@@ -668,5 +660,108 @@ impl<'a> Borrow<dyn AsCacheKeyRef + 'a> for Arc<CacheKey> {
 impl AsCacheKeyRef for CacheKeyRef<'_> {
     fn as_cache_key_ref(&self) -> CacheKeyRef<'_> {
         *self
+    }
+}
+
+// Комбинирующие знаки (диакритика в тайском, арабском и др.) имеют x-координату базового
+// символа, поэтому цикл force_width не должен смещать счётчик ячеек на них.
+fn apply_force_width_to_layout(layout: &mut LineLayout, force_width: Pixels) {
+    let mut glyph_pos: usize = 0;
+    let mut last_base_shaped_x = px(f32::NEG_INFINITY);
+    let mut last_base_actual_x = px(0.);
+
+    for run in layout.runs.iter_mut() {
+        for glyph in run.glyphs.iter_mut() {
+            let shaped_x = glyph.position.x;
+
+            if shaped_x > last_base_shaped_x + force_width * 0.5 {
+                let forced_x = glyph_pos * force_width;
+                if (shaped_x - forced_x).abs() > px(1.) {
+                    glyph.position.x = forced_x;
+                }
+                last_base_shaped_x = shaped_x;
+                last_base_actual_x = glyph.position.x;
+                glyph_pos += 1;
+            } else {
+                glyph.position.x = last_base_actual_x + (shaped_x - last_base_shaped_x);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{GlyphId, point};
+
+    #[test]
+    fn test_force_width_keeps_combining_marks_on_base_cell() {
+        let mut layout = LineLayout {
+            font_size: px(14.),
+            width: px(20.),
+            ascent: px(12.),
+            descent: px(-2.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: vec![
+                    ShapedGlyph {
+                        id: GlyphId(1),
+                        position: point(px(0.), px(0.)),
+                        index: 0,
+                        is_emoji: false,
+                    },
+                    ShapedGlyph {
+                        id: GlyphId(2),
+                        position: point(px(0.5), px(0.)),
+                        index: 1,
+                        is_emoji: false,
+                    },
+                    ShapedGlyph {
+                        id: GlyphId(3),
+                        position: point(px(12.), px(0.)),
+                        index: 3,
+                        is_emoji: false,
+                    },
+                ],
+            }],
+            len: 4,
+        };
+
+        apply_force_width_to_layout(&mut layout, px(10.));
+
+        assert_eq!(layout.runs[0].glyphs[0].position.x, px(0.));
+        assert_eq!(layout.runs[0].glyphs[1].position.x, px(0.5));
+        assert_eq!(layout.runs[0].glyphs[2].position.x, px(10.));
+    }
+
+    #[test]
+    fn test_compute_wrap_boundaries_max_lines_zero_does_not_underflow() {
+        let layout = LineLayout {
+            font_size: px(14.),
+            width: px(30.),
+            ascent: px(12.),
+            descent: px(-2.),
+            runs: vec![ShapedRun {
+                font_id: FontId(0),
+                glyphs: vec![
+                    ShapedGlyph {
+                        id: GlyphId(1),
+                        position: point(px(0.), px(0.)),
+                        index: 0,
+                        is_emoji: false,
+                    },
+                    ShapedGlyph {
+                        id: GlyphId(2),
+                        position: point(px(15.), px(0.)),
+                        index: 1,
+                        is_emoji: false,
+                    },
+                ],
+            }],
+            len: 2,
+        };
+
+        let boundaries = layout.compute_wrap_boundaries("ab", px(10.), Some(0));
+        assert!(boundaries.is_empty());
     }
 }

@@ -1,4 +1,9 @@
-use std::{fs, path::Path, sync::Arc};
+use std::{
+    fs,
+    hash::{Hash as _, Hasher as _},
+    path::Path,
+    sync::Arc,
+};
 
 use crate::{
     App, Asset, Bounds, Element, GlobalElementId, Hitbox, InspectorElementId, InteractiveElement,
@@ -14,6 +19,8 @@ pub struct Svg {
     transformation: Option<Transformation>,
     path: Option<SharedString>,
     external_path: Option<SharedString>,
+    data: Option<Arc<[u8]>>,
+    data_path: Option<SharedString>,
 }
 
 /// Create a new SVG element.
@@ -24,6 +31,8 @@ pub fn svg() -> Svg {
         transformation: None,
         path: None,
         external_path: None,
+        data: None,
+        data_path: None,
     }
 }
 
@@ -37,6 +46,17 @@ impl Svg {
     /// Set the path to the SVG file for this element.
     pub fn external_path(mut self, path: impl Into<SharedString>) -> Self {
         self.external_path = Some(path.into());
+        self
+    }
+
+    /// Set the SVG content directly from raw bytes.
+    pub fn data(mut self, data: &[u8]) -> Self {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        data.hash(&mut hasher);
+        let hash = hasher.finish();
+        let path = SharedString::from(format!("__binary_svg__{hash}"));
+        self.data = Some(Arc::from(data));
+        self.data_path = Some(path);
         self
     }
 
@@ -117,35 +137,28 @@ impl Element for Svg {
             window,
             cx,
             |style, window, cx| {
-                if let Some((path, color)) = self.path.as_ref().zip(style.text.color) {
-                    let transformation = self
-                        .transformation
-                        .as_ref()
-                        .map(|transformation| {
-                            transformation.into_matrix(bounds.center(), window.scale_factor())
-                        })
-                        .unwrap_or_default();
+                let Some(color) = style.text.color else {
+                    return;
+                };
+                let transformation = self
+                    .transformation
+                    .as_ref()
+                    .map(|transformation| {
+                        transformation.into_matrix(bounds.center(), window.scale_factor())
+                    })
+                    .unwrap_or_default();
 
+                if let Some((data, path)) = self.data.as_ref().zip(self.data_path.as_ref()) {
                     window
-                        .paint_svg(bounds, path.clone(), None, transformation, color, cx)
+                        .paint_svg(bounds, path.clone(), Some(data), transformation, color, cx)
                         .log_err();
-                } else if let Some((path, color)) =
-                    self.external_path.as_ref().zip(style.text.color)
-                {
+                } else if let Some(path) = self.external_path.as_ref() {
                     let Some(bytes) = window
                         .use_asset::<SvgAsset>(path, cx)
                         .and_then(|asset| asset.log_err())
                     else {
                         return;
                     };
-
-                    let transformation = self
-                        .transformation
-                        .as_ref()
-                        .map(|transformation| {
-                            transformation.into_matrix(bounds.center(), window.scale_factor())
-                        })
-                        .unwrap_or_default();
 
                     window
                         .paint_svg(
@@ -156,6 +169,10 @@ impl Element for Svg {
                             color,
                             cx,
                         )
+                        .log_err();
+                } else if let Some(path) = self.path.as_ref() {
+                    window
+                        .paint_svg(bounds, path.clone(), None, transformation, color, cx)
                         .log_err();
                 }
             },

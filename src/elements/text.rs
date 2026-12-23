@@ -354,6 +354,7 @@ struct TextLayoutInner {
     lines: SmallVec<[WrappedLine; 1]>,
     line_height: Pixels,
     wrap_width: Option<Pixels>,
+    truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     text_style: TextStyle,
     rem_size: Pixels,
@@ -472,25 +473,50 @@ impl TextLayout {
                     };
 
                 if let Some(text_layout) = element_state.measurement.borrow().as_ref()
-                    && text_layout.size.is_some()
+                    && let Some(size) = text_layout.size
                     && text_layout.text_style == text_style
                     && text_layout.rem_size == rem_size
                     && text_layout.runs == runs
                     && (wrap_width.is_none() || wrap_width == text_layout.wrap_width)
+                    && truncate_width.is_none()
+                    && text_layout.truncate_width.is_none()
                 {
-                    return text_layout.size.unwrap();
+                    return size;
                 }
 
                 element_state.raster_paint_cache.borrow_mut().clear();
 
                 let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
                 let (text, runs) = if let Some(truncate_width) = truncate_width {
-                    line_wrapper.truncate_line(
-                        text.clone(),
-                        truncate_width,
-                        &truncation_suffix,
-                        &runs,
-                    )
+                    if let Some(max_lines) = text_style.line_clamp
+                        && let Some(wrap_width) = wrap_width
+                    {
+                        line_wrapper.truncate_wrapped_line(
+                            text.clone(),
+                            wrap_width,
+                            max_lines,
+                            &truncation_suffix,
+                            &runs,
+                        )
+                    } else if let Some(unclipped) = window
+                        .text_system()
+                        .shape_text(text.clone(), font_size, &runs, None, None)
+                        .log_err()
+                        && unclipped
+                            .iter()
+                            .all(|line| line.size(line_height).width <= truncate_width)
+                    {
+                        // Посимвольная сумма без кернинга завышает ширину; если сформированная
+                        // строка помещается в доступную ширину, усечение не требуется.
+                        (text.clone(), Cow::Borrowed(&*runs))
+                    } else {
+                        line_wrapper.truncate_line(
+                            text.clone(),
+                            truncate_width,
+                            &truncation_suffix,
+                            &runs,
+                        )
+                    }
                 } else {
                     (text.clone(), Cow::Borrowed(&*runs))
                 };
@@ -515,6 +541,7 @@ impl TextLayout {
                             len: 0,
                             line_height,
                             wrap_width,
+                            truncate_width,
                             size: Some(Size::default()),
                             text_style: text_style.clone(),
                             rem_size,
@@ -538,6 +565,7 @@ impl TextLayout {
                         len,
                         line_height,
                         wrap_width,
+                        truncate_width,
                         size: Some(size),
                         text_style: text_style.clone(),
                         rem_size,

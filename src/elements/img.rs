@@ -8,7 +8,7 @@ use anyhow::{Context as _, Result};
 
 use futures::{AsyncReadExt, Future};
 use image::{
-    AnimationDecoder, DynamicImage, Frame, ImageError, ImageFormat, Rgba,
+    AnimationDecoder, ImageError, ImageFormat, Rgba,
     codecs::{gif::GifDecoder, webp::WebPDecoder},
 };
 use smallvec::SmallVec;
@@ -28,6 +28,37 @@ use super::{Stateful, StatefulInteractiveElement};
 
 /// The delay before showing the loading state.
 pub const LOADING_DELAY: Duration = Duration::from_millis(200);
+
+const MIN_FRAME_DELAY: Duration = Duration::from_millis(1);
+
+fn advance_animation(
+    mut frame_index: usize,
+    elapsed: Duration,
+    frame_count: usize,
+    frame_delay: impl Fn(usize) -> Duration,
+) -> (usize, Duration) {
+    if frame_count == 0 {
+        return (0, elapsed);
+    }
+
+    let delay = |index| frame_delay(index).max(MIN_FRAME_DELAY);
+    frame_index %= frame_count;
+
+    let cycle_nanos = (0..frame_count)
+        .map(|index| delay(index).as_nanos())
+        .sum::<u128>();
+    let remainder_nanos = elapsed.as_nanos() % cycle_nanos;
+    let mut remaining = Duration::new(
+        (remainder_nanos / 1_000_000_000) as u64,
+        (remainder_nanos % 1_000_000_000) as u32,
+    );
+
+    while remaining >= delay(frame_index) {
+        remaining -= delay(frame_index);
+        frame_index = (frame_index + 1) % frame_count;
+    }
+    (frame_index, remaining)
+}
 
 /// A type alias to the resource loader that the `img()` element uses.
 ///
@@ -293,7 +324,7 @@ impl Element for Img {
                 })
             });
 
-            let frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
+            let mut frame_index = state.as_ref().map(|state| state.frame_index).unwrap_or(0);
 
             let layout_id = self.interactivity.request_layout(
                 global_id,
@@ -311,34 +342,45 @@ impl Element for Img {
                         cx,
                     ) {
                         Some(Ok(data)) => {
+                            let frame_count = data.frame_count();
+                            let max_frame_index = frame_count.saturating_sub(1);
                             if let Some(state) = &mut state {
-                                let frame_count = data.frame_count();
-                                if frame_count > 1 {
-                                    let current_time = Instant::now();
+                                state.frame_index = state.frame_index.min(max_frame_index);
+                                if frame_count > 1 && window.is_window_active() {
+                                    let current_time = cx.background_executor().now();
                                     if let Some(last_frame_time) = state.last_frame_time {
-                                        let elapsed = current_time - last_frame_time;
-                                        let frame_duration =
-                                            Duration::from(data.delay(state.frame_index));
-
-                                        if elapsed >= frame_duration {
-                                            state.frame_index =
-                                                (state.frame_index + 1) % frame_count;
-                                            state.last_frame_time =
-                                                Some(current_time - (elapsed - frame_duration));
-                                        }
+                                        let elapsed =
+                                            current_time.saturating_duration_since(last_frame_time);
+                                        let (next_frame_index, remainder) = advance_animation(
+                                            state.frame_index,
+                                            elapsed,
+                                            frame_count,
+                                            |index| Duration::from(data.delay(index)),
+                                        );
+                                        state.frame_index = next_frame_index;
+                                        state.last_frame_time = Some(current_time - remainder);
                                     } else {
                                         state.last_frame_time = Some(current_time);
                                     }
+                                } else {
+                                    state.last_frame_time = None;
                                 }
+                                frame_index = state.frame_index;
                                 state.started_loading = None;
+                            } else {
+                                frame_index = frame_index.min(max_frame_index);
                             }
 
                             let image_size = data.render_size(frame_index);
-                            style.aspect_ratio = Some(image_size.width / image_size.height);
+                            if style.aspect_ratio.is_none() && image_size.height.0 > 0.0 {
+                                style.aspect_ratio = Some(image_size.width / image_size.height);
+                            }
 
                             if let Length::Auto = style.size.width {
                                 style.size.width = match style.size.height {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
+                                    Length::Definite(DefiniteLength::Absolute(abs_length))
+                                        if image_size.height.0 > 0.0 =>
+                                    {
                                         let height_px = abs_length.to_pixels(window.rem_size());
                                         Length::Definite(
                                             px(image_size.width.0 * height_px.0
@@ -352,7 +394,9 @@ impl Element for Img {
 
                             if let Length::Auto = style.size.height {
                                 style.size.height = match style.size.width {
-                                    Length::Definite(DefiniteLength::Absolute(abs_length)) => {
+                                    Length::Definite(DefiniteLength::Absolute(abs_length))
+                                        if image_size.width.0 > 0.0 =>
+                                    {
                                         let width_px = abs_length.to_pixels(window.rem_size());
                                         Length::Definite(
                                             px(image_size.height.0 * width_px.0
@@ -364,7 +408,10 @@ impl Element for Img {
                                 };
                             }
 
-                            if global_id.is_some() && data.frame_count() > 1 {
+                            if global_id.is_some()
+                                && data.frame_count() > 1
+                                && window.is_window_active()
+                            {
                                 window.request_animation_frame();
                             }
                         }
@@ -381,7 +428,9 @@ impl Element for Img {
                         None => {
                             if let Some(state) = &mut state {
                                 if let Some((started_loading, _)) = state.started_loading {
-                                    if started_loading.elapsed() > LOADING_DELAY
+                                    let now = cx.background_executor().now();
+                                    if now.saturating_duration_since(started_loading)
+                                        >= LOADING_DELAY
                                         && let Some(loading) = self.style.loading.as_ref()
                                     {
                                         let mut element = loading();
@@ -397,7 +446,8 @@ impl Element for Img {
                                         })
                                         .ok();
                                     });
-                                    state.started_loading = Some((Instant::now(), task));
+                                    state.started_loading =
+                                        Some((cx.background_executor().now(), task));
                                 }
                             }
                         }
@@ -465,21 +515,21 @@ impl Element for Img {
                     window,
                     cx,
                 ) {
+                    if data.frame_count() == 0 {
+                        return;
+                    }
                     let new_bounds = self
                         .style
                         .object_fit
                         .get_bounds(bounds, data.size(layout_state.frame_index));
-                    let frame = match self.style.object_fit {
-                        ObjectFit::Cover => bounds,
-                        _ => new_bounds,
-                    };
+                    let visible = bounds.intersect(&new_bounds);
                     let corner_radii = style
                         .corner_radii
                         .to_pixels(window.rem_size())
-                        .clamp_radii_for_quad_size(frame.size);
+                        .clamp_radii_for_quad_size(visible.size);
                     window
                         .paint_image_in_frame(
-                            frame,
+                            bounds,
                             new_bounds,
                             corner_radii,
                             data,
@@ -644,12 +694,23 @@ impl Asset for ImageAssetLoader {
                         let mut frames = SmallVec::new();
 
                         for frame in decoder.into_frames() {
-                            let mut frame = frame?;
-                            // Convert from RGBA to BGRA.
-                            for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                                pixel.swap(0, 2);
+                            match frame {
+                                Ok(mut frame) => {
+                                    // Convert from RGBA to BGRA.
+                                    for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+                                        pixel.swap(0, 2);
+                                    }
+                                    frames.push(frame);
+                                }
+                                Err(err) => {
+                                    log::debug!("Skipping GIF frame due to decode error: {err}");
+                                }
                             }
-                            frames.push(frame);
+                        }
+                        if frames.is_empty() {
+                            return Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                                "GIF could not be decoded: all frames failed"
+                            ))));
                         }
 
                         frames
@@ -662,37 +723,34 @@ impl Asset for ImageAssetLoader {
                             let mut frames = SmallVec::new();
 
                             for frame in decoder.into_frames() {
-                                let mut frame = frame?;
-                                // Convert from RGBA to BGRA.
-                                for pixel in frame.buffer_mut().chunks_exact_mut(4) {
-                                    pixel.swap(0, 2);
+                                match frame {
+                                    Ok(mut frame) => {
+                                        // Convert from RGBA to BGRA.
+                                        for pixel in frame.buffer_mut().chunks_exact_mut(4) {
+                                            pixel.swap(0, 2);
+                                        }
+                                        frames.push(frame);
+                                    }
+                                    Err(err) => {
+                                        log::debug!(
+                                            "Skipping WebP frame due to decode error: {err}"
+                                        );
+                                    }
                                 }
-                                frames.push(frame);
+                            }
+                            if frames.is_empty() {
+                                return Err(ImageCacheError::Other(Arc::new(anyhow::anyhow!(
+                                    "WebP could not be decoded: all frames failed"
+                                ))));
                             }
 
                             frames
                         } else {
-                            let mut data = DynamicImage::from_decoder(decoder)?.into_rgba8();
-
-                            // Convert from RGBA to BGRA.
-                            for pixel in data.chunks_exact_mut(4) {
-                                pixel.swap(0, 2);
-                            }
-
-                            SmallVec::from_elem(Frame::new(data), 1)
+                            crate::platform::decode_static_image_from_decoder(decoder)
+                                .map_err(Arc::new)?
                         }
                     }
-                    _ => {
-                        let mut data =
-                            image::load_from_memory_with_format(&bytes, format)?.into_rgba8();
-
-                        // Convert from RGBA to BGRA.
-                        for pixel in data.chunks_exact_mut(4) {
-                            pixel.swap(0, 2);
-                        }
-
-                        SmallVec::from_elem(Frame::new(data), 1)
-                    }
+                    _ => crate::platform::decode_static_image(&bytes, format).map_err(Arc::new)?,
                 };
 
                 Ok(Arc::new(RenderImage::new(data)))
