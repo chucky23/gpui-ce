@@ -96,7 +96,7 @@ blade-graphics = { version = "0.7.0", optional = true }
 blade-macros = { version = "0.3.0", optional = true }
 blade-util = { version = "0.3.0", optional = true }
 bytemuck = { version = "1", optional = true }
-circular-buffer = "1.0"
+circular-buffer = "2.0.1"
 collections = { package = "gpui_collections", version = "0.2.2" }
 ctor = "0.4.0"
 derive_more = "0.99.17"
@@ -132,7 +132,7 @@ serde_json = { version = "1.0.144", features = ["preserve_order", "raw_value"] }
 slotmap = "1.0.6"
 smallvec = { version = "1.6", features = ["union"] }
 smol = "2.0"
-spin = "0.10.0"
+spin = "0.12.3"
 stacksafe = "1.0.3"
 strum = { version = "0.27.2", features = ["derive"] }
 sum_tree = { package = "gpui_sum_tree", version = "0.2.2" }
