@@ -1,7 +1,6 @@
 use crate::{
-    GLOBAL_THREAD_TIMINGS, PlatformDispatcher, Priority, PriorityQueueReceiver,
-    PriorityQueueSender, RealtimePriority, RunnableVariant, THREAD_TIMINGS, TaskLabel, TaskTiming,
-    ThreadTaskTimings, profiler,
+    PlatformDispatcher, Priority, PriorityQueueReceiver, PriorityQueueSender, RealtimePriority,
+    RunnableVariant, TaskLabel, TaskTiming, ThreadTaskTimings, profiler,
 };
 use calloop::{
     EventLoop, PostAction,
@@ -164,22 +163,11 @@ impl LinuxDispatcher {
 
 impl PlatformDispatcher for LinuxDispatcher {
     fn get_all_timings(&self) -> Vec<crate::ThreadTaskTimings> {
-        let global_timings = GLOBAL_THREAD_TIMINGS.lock();
-        ThreadTaskTimings::convert(&global_timings)
+        profiler::get_all_timings()
     }
 
     fn get_current_thread_timings(&self) -> Vec<crate::TaskTiming> {
-        THREAD_TIMINGS.with(|timings| {
-            let timings = timings.lock();
-            let timings = &timings.timings;
-
-            let mut vec = Vec::with_capacity(timings.len());
-
-            let (s1, s2) = timings.as_slices();
-            vec.extend_from_slice(s1);
-            vec.extend_from_slice(s2);
-            vec
-        })
+        profiler::get_current_thread_timings()
     }
 
     fn is_main_thread(&self) -> bool {

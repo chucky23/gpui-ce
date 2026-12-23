@@ -3,8 +3,8 @@
 #![allow(non_snake_case)]
 
 use crate::{
-    GLOBAL_THREAD_TIMINGS, PlatformDispatcher, Priority, RealtimePriority, RunnableMeta,
-    RunnableVariant, THREAD_TIMINGS, TaskLabel, TaskTiming, ThreadTaskTimings,
+    PlatformDispatcher, Priority, RealtimePriority, RunnableMeta, RunnableVariant, TaskLabel,
+    TaskTiming, ThreadTaskTimings, profiler,
 };
 
 use anyhow::Context;
@@ -43,21 +43,11 @@ pub(crate) struct MacDispatcher;
 
 impl PlatformDispatcher for MacDispatcher {
     fn get_all_timings(&self) -> Vec<ThreadTaskTimings> {
-        let global_timings = GLOBAL_THREAD_TIMINGS.lock();
-        ThreadTaskTimings::convert(&global_timings)
+        profiler::get_all_timings()
     }
 
     fn get_current_thread_timings(&self) -> Vec<TaskTiming> {
-        THREAD_TIMINGS.with(|timings| {
-            let timings = &timings.lock().timings;
-
-            let mut vec = Vec::with_capacity(timings.len());
-
-            let (s1, s2) = timings.as_slices();
-            vec.extend_from_slice(s1);
-            vec.extend_from_slice(s2);
-            vec
-        })
+        profiler::get_current_thread_timings()
     }
 
     fn is_main_thread(&self) -> bool {
@@ -246,72 +236,33 @@ extern "C" fn trampoline(runnable: *mut c_void) {
     let task =
         unsafe { Runnable::<RunnableMeta>::from_raw(NonNull::new_unchecked(runnable as *mut ())) };
 
-    let location = task.metadata().location;
-
-    let start = Instant::now();
-    let timing = TaskTiming {
-        location,
-        start,
-        end: None,
-    };
-
-    THREAD_TIMINGS.with(|timings| {
-        let mut timings = timings.lock();
-        let timings = &mut timings.timings;
-        if let Some(last_timing) = timings.iter_mut().rev().next() {
-            if last_timing.location == timing.location {
-                return;
-            }
-        }
-
-        timings.push_back(timing);
-    });
-
-    task.run();
-    let end = Instant::now();
-
-    THREAD_TIMINGS.with(|timings| {
-        let mut timings = timings.lock();
-        let timings = &mut timings.timings;
-        let Some(last_timing) = timings.iter_mut().rev().next() else {
-            return;
-        };
-        last_timing.end = Some(end);
-    });
+    if profiler::is_profiler_enabled() {
+        let location = task.metadata().location;
+        profiler::add_task_timing(TaskTiming {
+            location,
+            start: Instant::now(),
+            end: None,
+        });
+        task.run();
+        profiler::finish_task_timing(Instant::now());
+    } else {
+        task.run();
+    }
 }
 
 extern "C" fn trampoline_compat(runnable: *mut c_void) {
     let task = unsafe { Runnable::<()>::from_raw(NonNull::new_unchecked(runnable as *mut ())) };
 
-    let location = core::panic::Location::caller();
-
-    let start = Instant::now();
-    let timing = TaskTiming {
-        location,
-        start,
-        end: None,
-    };
-    THREAD_TIMINGS.with(|timings| {
-        let mut timings = timings.lock();
-        let timings = &mut timings.timings;
-        if let Some(last_timing) = timings.iter_mut().rev().next() {
-            if last_timing.location == timing.location {
-                return;
-            }
-        }
-
-        timings.push_back(timing);
-    });
-
-    task.run();
-    let end = Instant::now();
-
-    THREAD_TIMINGS.with(|timings| {
-        let mut timings = timings.lock();
-        let timings = &mut timings.timings;
-        let Some(last_timing) = timings.iter_mut().rev().next() else {
-            return;
-        };
-        last_timing.end = Some(end);
-    });
+    if profiler::is_profiler_enabled() {
+        let location = core::panic::Location::caller();
+        profiler::add_task_timing(TaskTiming {
+            location,
+            start: Instant::now(),
+            end: None,
+        });
+        task.run();
+        profiler::finish_task_timing(Instant::now());
+    } else {
+        task.run();
+    }
 }

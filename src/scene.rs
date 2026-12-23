@@ -1245,7 +1245,8 @@ impl From<MonochromeSprite> for Primitive {
 pub(crate) struct PolychromeSprite {
     pub order: DrawOrder,
     pub pad: u32, // align to 8 bytes
-    pub grayscale: bool,
+    // `u32` вместо `bool`, чтобы не было 3 неинициализированных байтов padding при передаче в GPU.
+    pub grayscale: u32,
     pub opacity: f32,
     pub texture_region: Bounds<f32>,
     pub bounds: Bounds<ScaledPixels>,

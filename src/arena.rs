@@ -53,11 +53,15 @@ impl Chunk {
     }
 
     fn allocate(&mut self, layout: alloc::Layout) -> Option<NonNull<u8>> {
-        let aligned = unsafe { self.offset.add(self.offset.align_offset(layout.align())) };
-        let next = unsafe { aligned.add(layout.size()) };
+        // Считаем границы в целочисленных адресах до смещения указателя: выход `ptr::add`
+        // за пределы чанка — UB даже без разыменования (например, на ветке переполнения).
+        let base = self.offset.addr();
+        let aligned_addr = base.checked_add(self.offset.align_offset(layout.align()))?;
+        let next_addr = aligned_addr.checked_add(layout.size())?;
 
-        if next <= self.end {
-            self.offset = next;
+        if next_addr <= self.end.addr() {
+            let aligned = self.offset.with_addr(aligned_addr);
+            self.offset = self.offset.with_addr(next_addr);
             NonNull::new(aligned)
         } else {
             None
@@ -75,11 +79,12 @@ pub struct Arena {
     valid: Rc<Cell<bool>>,
     current_chunk_index: usize,
     chunk_size: NonZeroUsize,
+    scope_depth: usize,
 }
 
 impl Drop for Arena {
     fn drop(&mut self) {
-        self.clear();
+        self.force_clear();
     }
 }
 
@@ -92,6 +97,7 @@ impl Arena {
             valid: Rc::new(Cell::new(true)),
             current_chunk_index: 0,
             chunk_size,
+            scope_depth: 0,
         }
     }
 
@@ -99,7 +105,31 @@ impl Arena {
         self.chunks.len() * self.chunk_size.get()
     }
 
+    pub fn begin_scope(&mut self) {
+        self.scope_depth += 1;
+    }
+
+    pub fn end_scope(&mut self) {
+        self.scope_depth = self
+            .scope_depth
+            .checked_sub(1)
+            .expect("Arena::end_scope called without a matching begin_scope");
+    }
+
     pub fn clear(&mut self) {
+        // При вложенной отрисовке очистка откладывается до завершения внешнего кадра,
+        // чтобы не освободить память ещё живых элементов внешней сцены.
+        if self.scope_depth == 0 {
+            self.force_clear();
+        } else {
+            log::debug!(
+                "deferring arena clear; {} enclosing scope(s) still active",
+                self.scope_depth
+            );
+        }
+    }
+
+    fn force_clear(&mut self) {
         self.valid.set(false);
         self.valid = Rc::new(Cell::new(true));
         self.elements.clear();
@@ -275,6 +305,23 @@ mod tests {
 
         assert_eq!(x1.ptr.align_offset(std::mem::align_of_val(&*x1)), 0);
         assert_eq!(x2.ptr.align_offset(std::mem::align_of_val(&*x2)), 0);
+    }
+
+    #[test]
+    fn test_arena_scope_defers_clear() {
+        let mut arena = Arena::new(64);
+        arena.begin_scope();
+        let outer = arena.alloc(|| 42u64);
+        arena.begin_scope();
+        let inner = arena.alloc(|| 99u64);
+        arena.end_scope();
+        arena.clear();
+        assert_eq!(*outer, 42);
+        assert_eq!(*inner, 99);
+        arena.end_scope();
+        arena.clear();
+        let fresh = arena.alloc(|| 7u64);
+        assert_eq!(*fresh, 7);
     }
 
     #[test]

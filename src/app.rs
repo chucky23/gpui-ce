@@ -617,12 +617,12 @@ pub struct App {
     asset_source: Arc<dyn AssetSource>,
     pub(crate) svg_renderer: SvgRenderer,
     http_client: Arc<dyn HttpClient>,
-    pub(crate) globals_by_type: FxHashMap<TypeId, Box<dyn Any>>,
-    pub(crate) entities: EntityMap,
-    pub(crate) window_update_stack: Vec<WindowId>,
-    pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) windows: SlotMap<WindowId, Option<Box<Window>>>,
     pub(crate) window_handles: FxHashMap<WindowId, AnyWindowHandle>,
+    pub(crate) entities: EntityMap,
+    pub(crate) globals_by_type: FxHashMap<TypeId, Box<dyn Any>>,
+    pub(crate) window_update_stack: Vec<WindowId>,
+    pub(crate) new_entity_observers: SubscriberSet<TypeId, NewEntityListener>,
     pub(crate) focus_handles: Arc<FocusMap>,
     pub(crate) keymap: Rc<RefCell<Keymap>>,
     pub(crate) keyboard_layout: Box<dyn PlatformKeyboardLayout>,
@@ -755,9 +755,19 @@ impl App {
         }));
 
         platform.on_quit(Box::new({
-            let cx = app.clone();
+            let cx = Rc::downgrade(&app);
             move || {
-                cx.borrow_mut().shutdown();
+                let Some(cx) = cx.upgrade() else {
+                    return;
+                };
+                match cx.try_borrow_mut() {
+                    Ok(mut cx) => cx.shutdown(),
+                    Err(_) => {
+                        log::warn!(
+                            "quit requested while AppCell is already borrowed; skipping synchronous shutdown"
+                        );
+                    }
+                }
             }
         }));
 
@@ -780,7 +790,7 @@ impl App {
 
         let futures = futures::future::join_all(futures);
         if self
-            .background_executor
+            .foreground_executor
             .block_with_timeout(SHUTDOWN_TIMEOUT, futures)
             .is_err()
         {
@@ -1017,6 +1027,9 @@ impl App {
         build_root_view: impl FnOnce(&mut Window, &mut App) -> Entity<V>,
     ) -> anyhow::Result<WindowHandle<V>> {
         self.update(|cx| {
+            if cx.quitting {
+                anyhow::bail!("cannot open window while app is quitting");
+            }
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
             match Window::new(handle.into(), options, cx) {
@@ -1345,6 +1358,7 @@ impl App {
             for (entity_id, mut entity) in dropped {
                 self.observers.remove(&entity_id);
                 self.event_listeners.remove(&entity_id);
+                self.window_invalidators_by_entity.remove(&entity_id);
                 for release_callback in self.release_listeners.remove(&entity_id) {
                     release_callback(entity.as_mut(), self);
                 }
@@ -1451,6 +1465,17 @@ impl App {
             if window.removed {
                 cx.window_handles.remove(&id);
                 cx.windows.remove(id);
+                if let Some(tracked) = cx.tracked_entities.remove(&id) {
+                    for entity_id in tracked {
+                        if let Some(windows) = cx.window_invalidators_by_entity.get_mut(&entity_id)
+                        {
+                            windows.remove(&id);
+                            if windows.is_empty() {
+                                cx.window_invalidators_by_entity.remove(&entity_id);
+                            }
+                        }
+                    }
+                }
 
                 cx.window_closed_observers.clone().retain(&(), |callback| {
                     callback(cx);

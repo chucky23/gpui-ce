@@ -1,13 +1,28 @@
 use std::{
     cell::LazyCell,
-    hash::Hasher,
-    hash::{DefaultHasher, Hash},
-    sync::Arc,
+    collections::VecDeque,
+    hash::{DefaultHasher, Hash, Hasher},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::ThreadId,
     time::Instant,
 };
 
 use serde::{Deserialize, Serialize};
+
+static PROFILER_ENABLED: AtomicBool = AtomicBool::new(false);
+
+/// Enables or disables recording of per-thread task timings in the profiler.
+pub fn set_profiler_enabled(enabled: bool) {
+    PROFILER_ENABLED.store(enabled, Ordering::Relaxed);
+}
+
+/// Returns whether per-thread task timing collection is currently enabled.
+pub fn is_profiler_enabled() -> bool {
+    PROFILER_ENABLED.load(Ordering::Relaxed)
+}
 
 #[doc(hidden)]
 #[derive(Debug, Copy, Clone)]
@@ -26,21 +41,32 @@ pub struct ThreadTaskTimings {
 }
 
 impl ThreadTaskTimings {
-    pub(crate) fn convert(timings: &[GlobalThreadTimings]) -> Vec<Self> {
-        timings
-            .iter()
-            .filter_map(|t| match t.timings.upgrade() {
-                Some(timings) => Some((t.thread_id, timings)),
-                _ => None,
-            })
+    pub(crate) fn collect_all() -> Vec<Self> {
+        // Сначала поднимаем `Arc` под коротким локом и отпускаем `GLOBAL_THREAD_TIMINGS`:
+        // если рабочий поток завершился, падение последнего `Arc` вызовет `ThreadTimings::drop`,
+        // который сам берёт `GLOBAL_THREAD_TIMINGS` (иначе возникает deadlock).
+        let upgraded: Vec<(ThreadId, Arc<GuardedTaskTimings>)> = {
+            let global_timings = GLOBAL_THREAD_TIMINGS.lock();
+            global_timings
+                .iter()
+                .filter_map(|entry| {
+                    entry
+                        .timings
+                        .upgrade()
+                        .map(|timings| (entry.thread_id, timings))
+                })
+                .collect()
+        };
+
+        upgraded
+            .into_iter()
             .map(|(thread_id, timings)| {
                 let timings = timings.lock();
                 let thread_name = timings.thread_name.clone();
-                let timings = &timings.timings;
+                let queue = &timings.timings;
 
-                let mut vec = Vec::with_capacity(timings.len());
-
-                let (s1, s2) = timings.as_slices();
+                let mut vec = Vec::with_capacity(queue.len());
+                let (s1, s2) = queue.as_slices();
                 vec.extend_from_slice(s1);
                 vec.extend_from_slice(s2);
 
@@ -151,10 +177,10 @@ impl<'a> SerializedThreadTaskTimings<'a> {
     }
 }
 
-// Allow 20mb of task timing entries
+// Allow up to 20mb of task timing entries per thread when profiler is enabled.
 const MAX_TASK_TIMINGS: usize = (20 * 1024 * 1024) / core::mem::size_of::<TaskTiming>();
 
-pub(crate) type TaskTimings = circular_buffer::FixedCircularBuffer<TaskTiming, MAX_TASK_TIMINGS>;
+pub(crate) type TaskTimings = VecDeque<TaskTiming>;
 pub(crate) type GuardedTaskTimings = spin::Mutex<ThreadTimings>;
 
 pub(crate) struct GlobalThreadTimings {
@@ -189,7 +215,7 @@ thread_local! {
 pub(crate) struct ThreadTimings {
     pub thread_name: Option<String>,
     pub thread_id: ThreadId,
-    pub timings: Box<TaskTimings>,
+    pub timings: TaskTimings,
 }
 
 impl ThreadTimings {
@@ -197,7 +223,7 @@ impl ThreadTimings {
         ThreadTimings {
             thread_name,
             thread_id,
-            timings: TaskTimings::boxed(),
+            timings: VecDeque::new(),
         }
     }
 }
@@ -217,18 +243,58 @@ impl Drop for ThreadTimings {
     }
 }
 
+pub(crate) fn get_all_timings() -> Vec<ThreadTaskTimings> {
+    if !is_profiler_enabled() {
+        return Vec::new();
+    }
+    ThreadTaskTimings::collect_all()
+}
+
+pub(crate) fn get_current_thread_timings() -> Vec<TaskTiming> {
+    if !is_profiler_enabled() {
+        return Vec::new();
+    }
+    THREAD_TIMINGS.with(|timings| {
+        let timings = timings.lock();
+        let queue = &timings.timings;
+        let mut vec = Vec::with_capacity(queue.len());
+        let (s1, s2) = queue.as_slices();
+        vec.extend_from_slice(s1);
+        vec.extend_from_slice(s2);
+        vec
+    })
+}
+
 pub(crate) fn add_task_timing(timing: TaskTiming) {
+    if !is_profiler_enabled() {
+        return;
+    }
     THREAD_TIMINGS.with(|timings| {
         let mut timings = timings.lock();
         let timings = &mut timings.timings;
 
-        if let Some(last_timing) = timings.iter_mut().rev().next() {
+        if let Some(last_timing) = timings.back_mut() {
             if last_timing.location == timing.location {
                 last_timing.end = timing.end;
                 return;
             }
         }
 
+        if timings.len() >= MAX_TASK_TIMINGS {
+            timings.pop_front();
+        }
         timings.push_back(timing);
+    });
+}
+
+pub(crate) fn finish_task_timing(end: Instant) {
+    if !is_profiler_enabled() {
+        return;
+    }
+    THREAD_TIMINGS.with(|timings| {
+        let mut timings = timings.lock();
+        if let Some(last_timing) = timings.timings.back_mut() {
+            last_timing.end = Some(end);
+        }
     });
 }

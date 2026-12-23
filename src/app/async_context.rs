@@ -124,7 +124,8 @@ impl AsyncApp {
     pub fn refresh(&self) -> Result<()> {
         let app = self.app.upgrade().context("app was released")?;
         let mut lock = app.borrow_mut();
-        lock.refresh_windows();
+        // Прямой вызов без `update` оставил бы эффект обновления в очереди без пробуждения рендера.
+        lock.update(|cx| cx.refresh_windows());
         Ok(())
     }
 
@@ -173,6 +174,9 @@ impl AsyncApp {
     {
         let app = self.app.upgrade().context("app was released")?;
         let mut lock = app.borrow_mut();
+        if lock.quitting {
+            anyhow::bail!("cannot open window while app is quitting");
+        }
         lock.open_window(options, build_root_view)
     }
 

@@ -307,9 +307,9 @@ impl<'a, T: 'static> Context<'a, T> {
         window: &Window,
         f: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
     ) {
-        let view = self.entity();
+        let view = self.weak_entity();
         window.defer(self, move |window, cx| {
-            view.update(cx, |view, cx| f(view, window, cx))
+            view.update(cx, |view, cx| f(view, window, cx)).ok();
         });
     }
 
@@ -331,6 +331,9 @@ impl<'a, T: 'static> Context<'a, T> {
         self.new_observer(
             observed_id,
             Box::new(move |cx| {
+                if !cx.windows.contains_key(window_handle.id) {
+                    return false;
+                }
                 window_handle
                     .update(cx, |_, window, cx| {
                         if let Some((observer, observed)) =
@@ -344,7 +347,7 @@ impl<'a, T: 'static> Context<'a, T> {
                             false
                         }
                     })
-                    .unwrap_or(false)
+                    .unwrap_or(true)
             }),
         )
     }
@@ -370,6 +373,9 @@ impl<'a, T: 'static> Context<'a, T> {
             (
                 TypeId::of::<Evt>(),
                 Box::new(move |event, cx| {
+                    if !cx.windows.contains_key(window_handle.id) {
+                        return false;
+                    }
                     window_handle
                         .update(cx, |_, window, cx| {
                             if let Some((subscriber, emitter)) =
@@ -384,7 +390,7 @@ impl<'a, T: 'static> Context<'a, T> {
                                 false
                             }
                         })
-                        .unwrap_or(false)
+                        .unwrap_or(true)
                 }),
             ),
         )
@@ -697,11 +703,14 @@ impl<'a, T: 'static> Context<'a, T> {
         let (subscription, activate) = self.global_observers.insert(
             TypeId::of::<G>(),
             Box::new(move |cx| {
+                if !cx.windows.contains_key(window_handle.id) {
+                    return false;
+                }
                 window_handle
                     .update(cx, |_, window, cx| {
                         view.update(cx, |view, cx| f(view, window, cx)).is_ok()
                     })
-                    .unwrap_or(false)
+                    .unwrap_or(true)
             }),
         );
         self.defer(move |_| activate());

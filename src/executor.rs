@@ -706,6 +706,19 @@ impl ForegroundExecutor {
         }
         inner::<R>(dispatcher, Box::pin(future), location, priority)
     }
+
+    /// Block the current thread until the given future resolves or `duration` has elapsed.
+    pub fn block_with_timeout<Fut: Future>(
+        &self,
+        duration: Duration,
+        future: Fut,
+    ) -> Result<Fut::Output, impl Future<Output = Fut::Output> + use<Fut>> {
+        BackgroundExecutor::new(self.dispatcher.clone()).block_internal(
+            false,
+            future,
+            Some(duration),
+        )
+    }
 }
 
 /// Variant of `async_task::spawn_local` that includes the source location of the spawn in panics.
