@@ -38,7 +38,7 @@ pub(crate) mod scap_screen_capture;
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, BackgroundExecutor, Bounds,
     DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult, Font, FontId, FontMetrics, FontRun,
-    ForegroundExecutor, FramePresentationSample, GlyphId, GpuSpecs, ImageSource, Keymap,
+    ForegroundExecutor, FramePresentationSample, GlyphId, GpuSpecs, Hsla, ImageSource, Keymap,
     LineLayout, Pixels, PlatformInput, Point, Priority, RasterCacheHandle, RasterCacheStats,
     RasterCompositorPresentationSample, RasterTileKey, RasterTileLookup, RasterTileRevision,
     RealtimePriority, RenderGlyphParams, RenderImage, RenderImageParams, RenderSvgParams, Scene,
@@ -691,6 +691,9 @@ pub(crate) trait PlatformTextSystem: Send + Sync {
         raster_bounds: Bounds<DevicePixels>,
     ) -> Result<(Size<DevicePixels>, Vec<u8>)>;
     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout;
+    fn glyph_dilation_for_color(&self, _color: Hsla) -> u8 {
+        0
+    }
 }
 
 pub(crate) struct NoopTextSystem;
@@ -940,7 +943,7 @@ impl<T> AtlasTextureList<T> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C)]
 pub(crate) struct AtlasTile {
     pub(crate) texture_id: AtlasTextureId,

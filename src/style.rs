@@ -664,71 +664,16 @@ impl Style {
 
             let mut background = self.border_color.unwrap_or_default();
             background.a = 0.;
-            let quad = quad(
+            // Оптимизация overdraw для border-only квадов (с учётом element_transform)
+            // выполняется внутри `Window::paint_quad`.
+            window.paint_quad(quad(
                 bounds,
                 corner_radii,
                 background,
                 border_widths,
                 self.border_color.unwrap_or_default(),
                 self.border_style,
-            );
-
-            // При активной rotation content_mask split несовместим с transform:
-            // clip rect не поворачивается вместе с quad'ами → border обрезается.
-            // Рисуем border одним quad'ом — SDF корректно обрабатывает corner radii.
-            if window.element_transform() != crate::TransformationMatrix::unit() {
-                window.paint_quad(quad);
-            } else {
-                let max_border_width = border_widths.max();
-                let max_corner_radius = corner_radii.max();
-
-                let top_bounds = Bounds::from_corners(
-                    bounds.origin,
-                    bounds.top_right()
-                        + point(Pixels::ZERO, max_border_width.max(max_corner_radius)),
-                );
-                let bottom_bounds = Bounds::from_corners(
-                    bounds.bottom_left()
-                        - point(Pixels::ZERO, max_border_width.max(max_corner_radius)),
-                    bounds.bottom_right(),
-                );
-                let left_bounds = Bounds::from_corners(
-                    top_bounds.bottom_left(),
-                    bottom_bounds.origin + point(max_border_width, Pixels::ZERO),
-                );
-                let right_bounds = Bounds::from_corners(
-                    top_bounds.bottom_right() - point(max_border_width, Pixels::ZERO),
-                    bottom_bounds.top_right(),
-                );
-
-                window.with_content_mask(Some(ContentMask { bounds: top_bounds }), |window| {
-                    window.paint_quad(quad.clone());
-                });
-                window.with_content_mask(
-                    Some(ContentMask {
-                        bounds: right_bounds,
-                    }),
-                    |window| {
-                        window.paint_quad(quad.clone());
-                    },
-                );
-                window.with_content_mask(
-                    Some(ContentMask {
-                        bounds: bottom_bounds,
-                    }),
-                    |window| {
-                        window.paint_quad(quad.clone());
-                    },
-                );
-                window.with_content_mask(
-                    Some(ContentMask {
-                        bounds: left_bounds,
-                    }),
-                    |window| {
-                        window.paint_quad(quad);
-                    },
-                );
-            }
+            ));
         }
 
         #[cfg(debug_assertions)]

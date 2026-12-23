@@ -679,9 +679,9 @@ pub unsafe fn new_renderer(
     _native_window: *mut c_void,
     _native_view: *mut c_void,
     _bounds: crate::Size<f32>,
-    _transparent: bool,
+    transparent: bool,
 ) -> Renderer {
-    MetalRenderer::new(context)
+    MetalRenderer::new(context, transparent)
 }
 
 pub(crate) struct InstanceBufferPool {
@@ -721,13 +721,16 @@ impl InstanceBufferPool {
         self.buffers.clear();
     }
 
-    pub(crate) fn acquire(&mut self, device: &MtlDevice) -> InstanceBuffer {
+    pub(crate) fn acquire(&mut self, device: &MtlDevice, unified_memory: bool) -> InstanceBuffer {
         let buffer = self.buffers.pop().unwrap_or_else(|| {
+            let options = if unified_memory {
+                MTLResourceOptions::StorageModeShared
+                    | MTLResourceOptions::CPUCacheModeWriteCombined
+            } else {
+                MTLResourceOptions::StorageModeManaged
+            };
             device
-                .newBufferWithLength_options(
-                    self.buffer_size,
-                    MTLResourceOptions::StorageModeManaged,
-                )
+                .newBufferWithLength_options(self.buffer_size, options)
                 .expect("failed to allocate instance buffer")
         });
         InstanceBuffer {
@@ -752,6 +755,7 @@ enum DrawableMiss {
 pub(crate) struct MetalRenderer {
     device: Retained<MtlDevice>,
     layer: Retained<CAMetalLayer>,
+    is_unified_memory: bool,
     presents_with_transaction: bool,
     /// Заранее взятые drawable основного слоя (по умолчанию; `GPUI_ASYNC_DRAWABLE=0` отключает). `None` — прежний
     /// режим: `nextDrawable` блокирует главный поток.
@@ -828,7 +832,7 @@ pub struct PathRasterizationStyle {
 }
 
 impl MetalRenderer {
-    pub fn new(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Self {
+    pub fn new(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>, transparent: bool) -> Self {
         // Prefer low‐power integrated GPUs on Intel Mac. On Apple
         // Silicon, there is only ever one GPU, so this is equivalent to
         // `MTLCreateSystemDefaultDevice()`.
@@ -849,10 +853,13 @@ impl MetalRenderer {
             })
         };
 
+        let is_unified_memory = device.hasUnifiedMemory();
+        let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
+
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        layer.setOpaque(false);
+        layer.setOpaque(!transparent);
         // Two drawables bound presentation latency to one queued frame. The previous third
         // drawable improved throughput only when GPU work approached the refresh budget, while
         // adding a full frame of latency to interactive surfaces with short GPU workloads.
@@ -898,7 +905,12 @@ impl MetalRenderer {
             device.newBufferWithBytes_length_options(
                 NonNull::new(unit_vertices.as_ptr() as *mut c_void).unwrap(),
                 mem::size_of_val(&unit_vertices),
-                MTLResourceOptions::StorageModeManaged,
+                if is_unified_memory {
+                    MTLResourceOptions::StorageModeShared
+                        | MTLResourceOptions::CPUCacheModeWriteCombined
+                } else {
+                    MTLResourceOptions::StorageModeManaged
+                },
             )
         }
         .expect("failed to create unit vertices buffer");
@@ -980,7 +992,7 @@ impl MetalRenderer {
         let command_queue = device
             .newCommandQueue()
             .expect("failed to create Metal command queue");
-        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone()));
+        let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
         let core_video_texture_cache = {
             let mut cache: *mut CVMetalTextureCache = ptr::null_mut();
             let status = unsafe {
@@ -1059,6 +1071,7 @@ impl MetalRenderer {
         Self {
             device,
             layer,
+            is_unified_memory,
             presents_with_transaction: false,
             drawable_prefetcher: None,
             deferred_presentation: false,
@@ -1347,8 +1360,8 @@ impl MetalRenderer {
         ) = self.allocate_path_intermediate_textures(size);
     }
 
-    pub fn update_transparency(&self, _transparent: bool) {
-        // todo(mac)?
+    pub fn update_transparency(&self, transparent: bool) {
+        self.layer.setOpaque(!transparent);
     }
 
     pub fn destroy(&self) {
@@ -1445,7 +1458,10 @@ impl MetalRenderer {
             origin: raster_bounds.origin,
         };
         loop {
-            let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
+            let mut instance_buffer = self
+                .instance_buffer_pool
+                .lock()
+                .acquire(&self.device, self.is_unified_memory);
             match self.draw_primitives(scene, &mut instance_buffer, &drawable, viewport) {
                 Ok((command_buffer, deferred_renders, _)) => {
                     let instance_buffer_pool = self.instance_buffer_pool.clone();
@@ -1605,7 +1621,10 @@ impl MetalRenderer {
             .unwrap_or_default();
 
         loop {
-            let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
+            let mut instance_buffer = self
+                .instance_buffer_pool
+                .lock()
+                .acquire(&self.device, self.is_unified_memory);
 
             let command_buffers =
                 self.draw_primitives(scene, &mut instance_buffer, drawable, viewport);
@@ -2044,8 +2063,10 @@ impl MetalRenderer {
                 let deferred_command_buffer = command_queue
                     .commandBuffer()
                     .expect("failed to create deferred Metal command buffer");
-                let mut deferred_instance_buffer =
-                    self.instance_buffer_pool.lock().acquire(&self.device);
+                let mut deferred_instance_buffer = self
+                    .instance_buffer_pool
+                    .lock()
+                    .acquire(&self.device, self.is_unified_memory);
                 let mut deferred_instance_offset = 0;
                 self.encode_scene(
                     &batch.scene,
@@ -2074,9 +2095,11 @@ impl MetalRenderer {
                         comparisons,
                     )?;
                 }
-                deferred_instance_buffer
-                    .metal_buffer
-                    .didModifyRange(NSRange::new(0, deferred_instance_offset));
+                if !self.is_unified_memory {
+                    deferred_instance_buffer
+                        .metal_buffer
+                        .didModifyRange(NSRange::new(0, deferred_instance_offset));
+                }
                 deferred_renders.push(DeferredRender {
                     command_buffer: deferred_command_buffer,
                     instance_buffer: deferred_instance_buffer,
@@ -2142,9 +2165,11 @@ impl MetalRenderer {
             alpha,
         )?;
 
-        instance_buffer
-            .metal_buffer
-            .didModifyRange(NSRange::new(0, instance_offset));
+        if !self.is_unified_memory {
+            instance_buffer
+                .metal_buffer
+                .didModifyRange(NSRange::new(0, instance_offset));
+        }
         Ok((command_buffer, deferred_renders, trace_command_buffer_id))
     }
 
@@ -2283,7 +2308,10 @@ impl MetalRenderer {
         let mut retained_instance_buffers: Vec<InstanceBuffer> = Vec::new();
 
         let command_buffer = loop {
-            let mut instance_buffer = self.instance_buffer_pool.lock().acquire(&self.device);
+            let mut instance_buffer = self
+                .instance_buffer_pool
+                .lock()
+                .acquire(&self.device, self.is_unified_memory);
             match self.encode_frame_to_texture(
                 scene,
                 &mut instance_buffer,
@@ -2362,8 +2390,10 @@ impl MetalRenderer {
                 origin: surface.raster_bounds.origin,
             };
 
-            let mut surface_instance_buffer =
-                self.instance_buffer_pool.lock().acquire(&self.device);
+            let mut surface_instance_buffer = self
+                .instance_buffer_pool
+                .lock()
+                .acquire(&self.device, self.is_unified_memory);
             let mut surface_instance_offset = 0;
             if let Err(error) = self.encode_scene(
                 &surface.scene,
@@ -2440,6 +2470,11 @@ impl MetalRenderer {
                         _padding: DevicePixels(0),
                     },
                 );
+            }
+            if !self.is_unified_memory {
+                surface_instance_buffer
+                    .metal_buffer
+                    .didModifyRange(NSRange::new(0, next_offset));
             }
 
             let composite_encoder = new_command_encoder(
@@ -5348,7 +5383,7 @@ mod path_region_tests {
         let mut instance_buffer = renderer
             .instance_buffer_pool
             .lock()
-            .acquire(&renderer.device);
+            .acquire(&renderer.device, renderer.is_unified_memory);
         let command_buffer = renderer
             .command_queue
             .commandBuffer()
@@ -5596,7 +5631,7 @@ mod path_region_tests {
             buffer_size: 4 * 1024 * 1024,
             buffers: Vec::new(),
         }));
-        let mut renderer = MetalRenderer::new(pool);
+        let mut renderer = MetalRenderer::new(pool, false);
         for (name, scene, expected_passes) in [
             ("crossing", scene_with_crossing_batches(), 2),
             ("shared", scene_with_shared_pass(), 1),
@@ -5644,7 +5679,7 @@ mod path_region_tests {
             buffer_size: 4 * 1024 * 1024,
             buffers: Vec::new(),
         }));
-        let mut renderer = MetalRenderer::new(pool);
+        let mut renderer = MetalRenderer::new(pool, false);
 
         let build_solid_scene = |rgba_hex: u32| {
             let mut scene = Scene::default();

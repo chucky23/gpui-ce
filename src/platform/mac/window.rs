@@ -8,8 +8,8 @@ use crate::{
     MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
     PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
     SystemWindowTab, Timer, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControlArea, WindowFrameSource, WindowKind, WindowParams, dispatch_get_main_queue,
-    dispatch_sys::dispatch_async_f, platform::PlatformInputHandler, point, px, size,
+    WindowControlArea, WindowFrameSource, WindowKind, WindowParams, platform::PlatformInputHandler,
+    point, px, size,
 };
 use block2::RcBlock;
 use core_graphics::display::CGDirectDisplayID;
@@ -1310,7 +1310,7 @@ impl PlatformWindow for MacWindow {
 
     fn merge_all_windows(&self) {
         let native_window = self.0.lock().native_window;
-        unsafe extern "C" fn merge_windows_async(context: *mut std::ffi::c_void) {
+        extern "C" fn merge_windows_async(context: *mut std::ffi::c_void) {
             unsafe {
                 let native_window = context as Id;
                 let _: () = msg_send![native_window, mergeAllWindows: NIL];
@@ -1318,17 +1318,14 @@ impl PlatformWindow for MacWindow {
         }
 
         unsafe {
-            dispatch_async_f(
-                dispatch_get_main_queue(),
-                native_window as *mut std::ffi::c_void,
-                Some(merge_windows_async),
-            );
+            dispatch2::DispatchQueue::main()
+                .exec_async_f(native_window as *mut std::ffi::c_void, merge_windows_async);
         }
     }
 
     fn move_tab_to_new_window(&self) {
         let native_window = self.0.lock().native_window;
-        unsafe extern "C" fn move_tab_async(context: *mut std::ffi::c_void) {
+        extern "C" fn move_tab_async(context: *mut std::ffi::c_void) {
             unsafe {
                 let native_window = context as Id;
                 let _: () = msg_send![native_window, moveTabToNewWindow: NIL];
@@ -1337,11 +1334,8 @@ impl PlatformWindow for MacWindow {
         }
 
         unsafe {
-            dispatch_async_f(
-                dispatch_get_main_queue(),
-                native_window as *mut std::ffi::c_void,
-                Some(move_tab_async),
-            );
+            dispatch2::DispatchQueue::main()
+                .exec_async_f(native_window as *mut std::ffi::c_void, move_tab_async);
         }
     }
 
@@ -2097,17 +2091,16 @@ impl MainThreadWindowState {
     fn request_frame_on_main_thread(&self) {
         let context = Box::into_raw(Box::new(MainThreadWindowState(self.0.clone())));
         unsafe {
-            dispatch_async_f(
-                dispatch_get_main_queue(),
+            dispatch2::DispatchQueue::main().exec_async_f(
                 context as *mut c_void,
-                Some(request_frame_on_main_thread_callback),
+                request_frame_on_main_thread_callback,
             );
         }
     }
 }
 
 #[cfg(not(feature = "macos-blade"))]
-unsafe extern "C" fn request_frame_on_main_thread_callback(context: *mut c_void) {
+extern "C" fn request_frame_on_main_thread_callback(context: *mut c_void) {
     let window_state = unsafe { Box::from_raw(context as *mut MainThreadWindowState) };
     let Some(window_state) = window_state.0.upgrade() else {
         return;

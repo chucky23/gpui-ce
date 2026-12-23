@@ -2,8 +2,8 @@ use crate::{
     Action, AnyView, AnyWindowHandle, App, AppCell, AppContext, AsyncApp, AvailableSpace,
     BackgroundExecutor, BorrowAppContext, Bounds, Capslock, ClipboardItem, DrawPhase, Drawable,
     Element, Empty, EventEmitter, ExternalPaths, FileDropEvent, ForegroundExecutor, Global,
-    InputEvent, Keystroke, MagnifyEvent, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, Platform,
+    InputEvent, IntoElement, Keystroke, MagnifyEvent, Modifiers, ModifiersChangedEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, NoopTextSystem, Pixels, Platform,
     PlatformTextSystem, Point, Render, Result, RotateEvent, ScrollDelta, ScrollWheelEvent, Size,
     Task, TestDispatcher, TestPlatform, TestScreenCaptureSource, TestWindow, TextSystem,
     TouchPhase, VisualContext, Window, WindowAppearance, WindowBounds, WindowHandle, WindowOptions,
@@ -1080,13 +1080,16 @@ impl VisualTestContext {
         origin: Point<Pixels>,
         space: impl Into<Size<AvailableSpace>>,
         f: impl FnOnce(&mut Window, &mut App) -> E,
-    ) -> (E::RequestLayoutState, E::PrepaintState)
+    ) -> (
+        <E::Element as Element>::RequestLayoutState,
+        <E::Element as Element>::PrepaintState,
+    )
     where
-        E: Element,
+        E: IntoElement,
     {
         self.update(|window, cx| {
             window.invalidator.set_phase(DrawPhase::Prepaint);
-            let mut element = Drawable::new(f(window, cx));
+            let mut element = Drawable::new(f(window, cx).into_element());
             element.layout_as_root(space.into(), window, cx);
             window.with_absolute_element_offset(origin, |window| element.prepaint(window, cx));
 

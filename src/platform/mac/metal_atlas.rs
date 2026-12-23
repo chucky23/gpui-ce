@@ -8,8 +8,8 @@ use derive_more::{Deref, DerefMut};
 use etagere::BucketedAtlasAllocator;
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
-    MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLTexture, MTLTextureDescriptor,
-    MTLTextureUsage,
+    MTLDevice, MTLOrigin, MTLPixelFormat, MTLRegion, MTLSize, MTLStorageMode, MTLTexture,
+    MTLTextureDescriptor, MTLTextureUsage,
 };
 use parking_lot::Mutex;
 use std::{borrow::Cow, ffi::c_void, ptr::NonNull};
@@ -17,9 +17,10 @@ use std::{borrow::Cow, ffi::c_void, ptr::NonNull};
 pub(crate) struct MetalAtlas(Mutex<MetalAtlasState>);
 
 impl MetalAtlas {
-    pub(crate) fn new(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Self {
+    pub(crate) fn new(device: Retained<ProtocolObject<dyn MTLDevice>>, is_apple_gpu: bool) -> Self {
         MetalAtlas(Mutex::new(MetalAtlasState {
             device: AssertSend(device),
+            is_apple_gpu,
             monochrome_textures: Default::default(),
             polychrome_textures: Default::default(),
             tiles_by_key: Default::default(),
@@ -36,6 +37,7 @@ impl MetalAtlas {
 
 struct MetalAtlasState {
     device: AssertSend<Retained<ProtocolObject<dyn MTLDevice>>>,
+    is_apple_gpu: bool,
     monochrome_textures: AtlasTextureList<MetalAtlasTexture>,
     polychrome_textures: AtlasTextureList<MetalAtlasTexture>,
     tiles_by_key: FxHashMap<AtlasKey, AtlasTile>,
@@ -156,6 +158,11 @@ impl MetalAtlasState {
         }
         texture_descriptor.setPixelFormat(pixel_format);
         texture_descriptor.setUsage(usage);
+        texture_descriptor.setStorageMode(if self.is_apple_gpu {
+            MTLStorageMode::Shared
+        } else {
+            MTLStorageMode::Managed
+        });
         let metal_texture = self
             .device
             .newTextureWithDescriptor(&texture_descriptor)

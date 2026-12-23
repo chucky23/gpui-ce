@@ -1,15 +1,15 @@
 use crate::{
     Bounds, DevicePixels, Font, FontFallbacks, FontFeatures, FontId, FontMetrics, FontRun,
-    FontStyle, FontWeight, GlyphId, LineLayout, Pixels, PlatformTextSystem, Point,
-    RenderGlyphParams, Result, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun, SharedString, Size,
-    point, px, size, swap_rgba_pa_to_bgra,
+    FontStyle, FontWeight, GlyphId, Hsla, LineLayout, Pixels, PlatformTextSystem, Point,
+    RenderGlyphParams, Result, Rgba, SUBPIXEL_VARIANTS_X, ShapedGlyph, ShapedRun, SharedString,
+    Size, point, px, size, swap_rgba_pa_to_bgra,
 };
 use anyhow::anyhow;
 use collections::{HashMap, HashSet};
 use core_foundation::{
     array::{CFArray, CFArrayRef},
     attributed_string::CFMutableAttributedString,
-    base::{CFRange, TCFType},
+    base::{CFRange, CFType, TCFType},
     number::CFNumber,
     string::CFString,
 };
@@ -197,9 +197,42 @@ impl PlatformTextSystem for MacTextSystem {
         self.0.read().rasterize_glyph(glyph_id, raster_bounds)
     }
 
+    fn glyph_dilation_for_color(&self, color: Hsla) -> u8 {
+        if !font_smoothing_allowed_by_user() {
+            return 0;
+        }
+        let rgba: Rgba = color.into();
+        let luminance = 0.2126 * rgba.r + 0.7152 * rgba.g + 0.0722 * rgba.b;
+        let level = ((4.0 * luminance) + 0.5).floor() as i32;
+        level.clamp(0, 4) as u8
+    }
+
     fn layout_line(&self, text: &str, font_size: Pixels, font_runs: &[FontRun]) -> LineLayout {
         self.0.write().layout_line(text, font_size, font_runs)
     }
+}
+
+fn font_smoothing_allowed_by_user() -> bool {
+    static ALLOWED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ALLOWED.get_or_init(|| {
+        use core_foundation_sys::preferences::{
+            CFPreferencesCopyAppValue, kCFPreferencesCurrentApplication,
+        };
+
+        let key = CFString::new("AppleFontSmoothing");
+        let value_ref = unsafe {
+            CFPreferencesCopyAppValue(key.as_concrete_TypeRef(), kCFPreferencesCurrentApplication)
+        };
+        if value_ref.is_null() {
+            return true;
+        }
+        let value = unsafe { CFType::wrap_under_create_rule(value_ref) };
+        let Some(number) = value.downcast_into::<CFNumber>() else {
+            return true;
+        };
+        // Только явный `0` отключает сглаживание шрифтов в настройках macOS.
+        number.to_i64() != Some(0)
+    })
 }
 
 impl MacTextSystemState {
@@ -453,7 +486,13 @@ impl MacTextSystemState {
                 .subpixel_variant
                 .map(|v| v as f32 / SUBPIXEL_VARIANTS_X as f32);
             cx.set_text_drawing_mode(CGTextDrawingMode::CGTextFill);
-            cx.set_gray_fill_color(0.0, 1.0);
+            if params.dilation > 0 {
+                let luminance = params.dilation as f64 * 0.25;
+                cx.set_should_smooth_fonts(true);
+                cx.set_gray_fill_color(luminance, 1.0);
+            } else {
+                cx.set_gray_fill_color(0.0, 1.0);
+            }
             cx.set_allows_antialiasing(true);
             cx.set_should_antialias(true);
             cx.set_allows_font_subpixel_positioning(true);
@@ -898,6 +937,7 @@ mod tests {
                         subpixel_variant: Point::default(),
                         scale_factor: 2.0,
                         is_emoji: false,
+                        dilation: 0,
                     })
                     .unwrap();
                 assert!(space_bounds.is_zero(), "space glyph must stay empty");
@@ -918,69 +958,72 @@ mod tests {
                     for run in &layout.runs {
                         for glyph in &run.glyphs {
                             for subpixel_x in 0..SUBPIXEL_VARIANTS_X {
-                                let params = RenderGlyphParams {
-                                    font_id: run.font_id,
-                                    glyph_id: glyph.id,
-                                    font_size,
-                                    subpixel_variant: Point::new(subpixel_x, 0),
-                                    scale_factor,
-                                    is_emoji: false,
-                                };
-                                let bounds = fonts.glyph_raster_bounds(&params).unwrap();
-                                if bounds.is_zero() {
-                                    continue;
-                                }
-                                let (size, _bytes) =
-                                    fonts.rasterize_glyph(&params, bounds).unwrap();
-                                let padded_bounds = Bounds {
-                                    origin: point(
-                                        DevicePixels(bounds.origin.x.0 - pad),
-                                        DevicePixels(bounds.origin.y.0 - pad),
-                                    ),
-                                    size: crate::size(
-                                        DevicePixels(bounds.size.width.0 + pad * 2),
-                                        DevicePixels(bounds.size.height.0 + pad * 2),
-                                    ),
-                                };
-                                let (padded_size, padded_bytes) =
-                                    fonts.rasterize_glyph(&params, padded_bounds).unwrap();
-                                let pw = padded_size.width.0 as usize;
-                                let ph = padded_size.height.0 as usize;
-                                let pad_u = pad as usize;
-                                let w = size.width.0 as usize;
-                                let h = size.height.0 as usize;
+                                for dilation in [0u8, 4u8] {
+                                    let params = RenderGlyphParams {
+                                        font_id: run.font_id,
+                                        glyph_id: glyph.id,
+                                        font_size,
+                                        subpixel_variant: Point::new(subpixel_x, 0),
+                                        scale_factor,
+                                        is_emoji: false,
+                                        dilation,
+                                    };
+                                    let bounds = fonts.glyph_raster_bounds(&params).unwrap();
+                                    if bounds.is_zero() {
+                                        continue;
+                                    }
+                                    let (size, _bytes) =
+                                        fonts.rasterize_glyph(&params, bounds).unwrap();
+                                    let padded_bounds = Bounds {
+                                        origin: point(
+                                            DevicePixels(bounds.origin.x.0 - pad),
+                                            DevicePixels(bounds.origin.y.0 - pad),
+                                        ),
+                                        size: crate::size(
+                                            DevicePixels(bounds.size.width.0 + pad * 2),
+                                            DevicePixels(bounds.size.height.0 + pad * 2),
+                                        ),
+                                    };
+                                    let (padded_size, padded_bytes) =
+                                        fonts.rasterize_glyph(&params, padded_bounds).unwrap();
+                                    let pw = padded_size.width.0 as usize;
+                                    let ph = padded_size.height.0 as usize;
+                                    let pad_u = pad as usize;
+                                    let w = size.width.0 as usize;
+                                    let h = size.height.0 as usize;
 
-                                let mut clipped_left = 0u8;
-                                let mut clipped_right = 0u8;
-                                let mut clipped_top = 0u8;
-                                let mut clipped_bottom = 0u8;
-                                for y in 0..ph {
-                                    for x in 0..pw {
-                                        let alpha = padded_bytes[y * pw + x];
-                                        if alpha == 0 {
-                                            continue;
-                                        }
-                                        if x < pad_u {
-                                            clipped_left = clipped_left.max(alpha);
-                                        } else if x >= pad_u + w {
-                                            clipped_right = clipped_right.max(alpha);
-                                        }
-                                        if y < pad_u {
-                                            clipped_top = clipped_top.max(alpha);
-                                        } else if y >= pad_u + h {
-                                            clipped_bottom = clipped_bottom.max(alpha);
+                                    let mut clipped_left = 0u8;
+                                    let mut clipped_right = 0u8;
+                                    let mut clipped_top = 0u8;
+                                    let mut clipped_bottom = 0u8;
+                                    for y in 0..ph {
+                                        for x in 0..pw {
+                                            let alpha = padded_bytes[y * pw + x];
+                                            if alpha == 0 {
+                                                continue;
+                                            }
+                                            if x < pad_u {
+                                                clipped_left = clipped_left.max(alpha);
+                                            } else if x >= pad_u + w {
+                                                clipped_right = clipped_right.max(alpha);
+                                            }
+                                            if y < pad_u {
+                                                clipped_top = clipped_top.max(alpha);
+                                            } else if y >= pad_u + h {
+                                                clipped_bottom = clipped_bottom.max(alpha);
+                                            }
                                         }
                                     }
-                                }
-                                if clipped_left > 0
-                                    || clipped_right > 0
-                                    || clipped_top > 0
-                                    || clipped_bottom > 0
-                                {
-                                    failures.push(format!(
-                                        "weight={weight:?} size={size_px} scale={scale_factor} glyph={:?} sx={subpixel_x} bounds={bounds:?}: L={clipped_left}, R={clipped_right}, T={clipped_top}, B={clipped_bottom}",
-                                        glyph.id,
-                                    ));
+                                    if clipped_left > 0
+                                        || clipped_right > 0
+                                        || clipped_top > 0
+                                        || clipped_bottom > 0
+                                    {
+                                        failures.push(format!(
+                                            "weight={weight:?} size={size_px} scale={scale_factor} dilation={dilation} glyph={:?} sx={subpixel_x} bounds={bounds:?}: L={clipped_left}, R={clipped_right}, T={clipped_top}, B={clipped_bottom}",
+                                            glyph.id,
+                                        ));
+                                    }
                                 }
                             }
                         }

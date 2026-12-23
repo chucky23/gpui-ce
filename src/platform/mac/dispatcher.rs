@@ -9,6 +9,7 @@ use crate::{
 
 use anyhow::Context;
 use async_task::Runnable;
+use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
 use mach2::{
     kern_return::KERN_SUCCESS,
     mach_time::mach_timebase_info_data_t,
@@ -23,21 +24,10 @@ use objc2_foundation::NSThread;
 use std::{
     ffi::c_void,
     mem::MaybeUninit,
-    ptr::{NonNull, addr_of},
+    ptr::NonNull,
     time::{Duration, Instant},
 };
 use util::ResultExt;
-
-/// All items in the generated file are marked as pub, so we're gonna wrap it in a separate mod to prevent
-/// these pub items from leaking into public API.
-pub(crate) mod dispatch_sys {
-    include!(concat!(env!("OUT_DIR"), "/dispatch_sys.rs"));
-}
-
-use dispatch_sys::*;
-pub(crate) fn dispatch_get_main_queue() -> dispatch_queue_t {
-    addr_of!(_dispatch_main_q) as *const _ as dispatch_queue_t
-}
 
 pub(crate) struct MacDispatcher;
 
@@ -58,27 +48,24 @@ impl PlatformDispatcher for MacDispatcher {
         let (context, trampoline) = match runnable {
             RunnableVariant::Meta(runnable) => (
                 runnable.into_raw().as_ptr() as *mut c_void,
-                Some(trampoline as unsafe extern "C" fn(*mut c_void)),
+                trampoline as extern "C" fn(*mut c_void),
             ),
             RunnableVariant::Compat(runnable) => (
                 runnable.into_raw().as_ptr() as *mut c_void,
-                Some(trampoline_compat as unsafe extern "C" fn(*mut c_void)),
+                trampoline_compat as extern "C" fn(*mut c_void),
             ),
         };
 
         let queue_priority = match priority {
             Priority::Realtime(_) => unreachable!(),
-            Priority::High => DISPATCH_QUEUE_PRIORITY_HIGH as isize,
-            Priority::Medium => DISPATCH_QUEUE_PRIORITY_DEFAULT as isize,
-            Priority::Low => DISPATCH_QUEUE_PRIORITY_LOW as isize,
+            Priority::High => DispatchQueueGlobalPriority::High,
+            Priority::Medium => DispatchQueueGlobalPriority::Default,
+            Priority::Low => DispatchQueueGlobalPriority::Low,
         };
 
         unsafe {
-            dispatch_async_f(
-                dispatch_get_global_queue(queue_priority, 0),
-                context,
-                trampoline,
-            );
+            DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(queue_priority))
+                .exec_async_f(context, trampoline);
         }
     }
 
@@ -86,15 +73,15 @@ impl PlatformDispatcher for MacDispatcher {
         let (context, trampoline) = match runnable {
             RunnableVariant::Meta(runnable) => (
                 runnable.into_raw().as_ptr() as *mut c_void,
-                Some(trampoline as unsafe extern "C" fn(*mut c_void)),
+                trampoline as extern "C" fn(*mut c_void),
             ),
             RunnableVariant::Compat(runnable) => (
                 runnable.into_raw().as_ptr() as *mut c_void,
-                Some(trampoline_compat as unsafe extern "C" fn(*mut c_void)),
+                trampoline_compat as extern "C" fn(*mut c_void),
             ),
         };
         unsafe {
-            dispatch_async_f(dispatch_get_main_queue(), context, trampoline);
+            DispatchQueue::main().exec_async_f(context, trampoline);
         }
     }
 
@@ -102,18 +89,19 @@ impl PlatformDispatcher for MacDispatcher {
         let (context, trampoline) = match runnable {
             RunnableVariant::Meta(runnable) => (
                 runnable.into_raw().as_ptr() as *mut c_void,
-                Some(trampoline as unsafe extern "C" fn(*mut c_void)),
+                trampoline as extern "C" fn(*mut c_void),
             ),
             RunnableVariant::Compat(runnable) => (
                 runnable.into_raw().as_ptr() as *mut c_void,
-                Some(trampoline_compat as unsafe extern "C" fn(*mut c_void)),
+                trampoline_compat as extern "C" fn(*mut c_void),
             ),
         };
         unsafe {
-            let queue =
-                dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH.try_into().unwrap(), 0);
-            let when = dispatch_time(DISPATCH_TIME_NOW as u64, duration.as_nanos() as i64);
-            dispatch_after_f(when, queue, context, trampoline);
+            let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
+                DispatchQueueGlobalPriority::High,
+            ));
+            let when = DispatchTime::NOW.time(duration.as_nanos() as i64);
+            DispatchQueue::exec_after_f(when, &queue, context, trampoline);
         }
     }
 

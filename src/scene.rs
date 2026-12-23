@@ -300,11 +300,11 @@ impl Scene {
         match &mut primitive {
             Primitive::Shadow(shadow) => {
                 shadow.order = order;
-                self.shadows.push(shadow.clone());
+                self.shadows.push(*shadow);
             }
             Primitive::Quad(quad) => {
                 quad.order = order;
-                self.quads.push(quad.clone());
+                self.quads.push(*quad);
             }
             Primitive::Path(path) => {
                 path.order = order;
@@ -313,15 +313,15 @@ impl Scene {
             }
             Primitive::Underline(underline) => {
                 underline.order = order;
-                self.underlines.push(underline.clone());
+                self.underlines.push(*underline);
             }
             Primitive::MonochromeSprite(sprite) => {
                 sprite.order = order;
-                self.monochrome_sprites.push(sprite.clone());
+                self.monochrome_sprites.push(*sprite);
             }
             Primitive::PolychromeSprite(sprite) => {
                 sprite.order = order;
-                self.polychrome_sprites.push(sprite.clone());
+                self.polychrome_sprites.push(*sprite);
             }
             Primitive::Surface(surface) => {
                 surface.order = order;
@@ -418,9 +418,9 @@ impl Scene {
                     self.layer_stack.pop();
                 }
                 PaintOperation::Primitive(Primitive::MonochromeSprite(template)) => {
-                    let mut sprite = template.clone();
+                    let mut sprite = *template;
                     sprite.bounds.origin += origin_delta;
-                    sprite.content_mask = content_mask.clone();
+                    sprite.content_mask = content_mask;
                     sprite.transformation = transformation;
                     sprite.order = self.layer_stack.last().copied().unwrap_or_else(|| {
                         self.primitive_bounds
@@ -429,9 +429,9 @@ impl Scene {
                     self.monochrome_sprites.push(sprite);
                 }
                 PaintOperation::Primitive(Primitive::PolychromeSprite(template)) => {
-                    let mut sprite = template.clone();
+                    let mut sprite = *template;
                     sprite.bounds.origin += origin_delta;
-                    sprite.content_mask = content_mask.clone();
+                    sprite.content_mask = content_mask;
                     sprite.transformation = transformation;
                     sprite.order = self.layer_stack.last().copied().unwrap_or_else(|| {
                         self.primitive_bounds
@@ -579,7 +579,7 @@ impl Primitive {
 
     fn transformed(&self, scale: f32, translation: Point<ScaledPixels>) -> Self {
         let transform_mask = |mask: &ContentMask<ScaledPixels>| {
-            let mut mask = mask.clone();
+            let mut mask = *mask;
             mask.bounds = transform_bounds(mask.bounds, scale, translation);
             mask
         };
@@ -607,7 +607,7 @@ impl Primitive {
 
         match self {
             Primitive::Shadow(template) => {
-                let mut shadow = template.clone();
+                let mut shadow = *template;
                 shadow.bounds = transform_bounds(shadow.bounds, scale, translation);
                 shadow.blur_radius *= scale;
                 shadow.corner_radii = transform_corners(shadow.corner_radii);
@@ -616,7 +616,7 @@ impl Primitive {
                 Primitive::Shadow(shadow)
             }
             Primitive::Quad(template) => {
-                let mut quad = template.clone();
+                let mut quad = *template;
                 quad.bounds = transform_bounds(quad.bounds, scale, translation);
                 quad.content_mask = transform_mask(&quad.content_mask);
                 quad.corner_radii = transform_corners(quad.corner_radii);
@@ -640,21 +640,21 @@ impl Primitive {
                 Primitive::Path(path)
             }
             Primitive::Underline(template) => {
-                let mut underline = template.clone();
+                let mut underline = *template;
                 underline.bounds = transform_bounds(underline.bounds, scale, translation);
                 underline.content_mask = transform_mask(&underline.content_mask);
                 underline.thickness *= scale;
                 Primitive::Underline(underline)
             }
             Primitive::MonochromeSprite(template) => {
-                let mut sprite = template.clone();
+                let mut sprite = *template;
                 sprite.bounds = transform_bounds(sprite.bounds, scale, translation);
                 sprite.content_mask = transform_mask(&sprite.content_mask);
                 sprite.transformation = conjugate(sprite.transformation);
                 Primitive::MonochromeSprite(sprite)
             }
             Primitive::PolychromeSprite(template) => {
-                let mut sprite = template.clone();
+                let mut sprite = *template;
                 sprite.bounds = transform_bounds(sprite.bounds, scale, translation);
                 sprite.content_mask = transform_mask(&sprite.content_mask);
                 sprite.corner_radii = transform_corners(sprite.corner_radii);
@@ -1016,7 +1016,7 @@ pub(crate) struct RasterCompositorSurface {
     pub scene: Scene,
 }
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Quad {
     pub order: DrawOrder,
@@ -1036,7 +1036,7 @@ impl From<Quad> for Primitive {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Underline {
     pub order: DrawOrder,
@@ -1054,7 +1054,7 @@ impl From<Underline> for Primitive {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 #[repr(C)]
 pub(crate) struct Shadow {
     pub order: DrawOrder,
@@ -1222,7 +1222,7 @@ impl Default for TransformationMatrix {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub(crate) struct MonochromeSprite {
     pub order: DrawOrder,
@@ -1240,7 +1240,7 @@ impl From<MonochromeSprite> for Primitive {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 #[repr(C)]
 pub(crate) struct PolychromeSprite {
     pub order: DrawOrder,
@@ -1699,7 +1699,7 @@ mod tests {
             id: PathId(0),
             order: 0,
             bounds: scaled_bounds(2., 3., 8., 9.),
-            content_mask: mask.clone(),
+            content_mask: mask,
             vertices: vec![PathVertex {
                 xy_position: scaled_point(4., 5.),
                 st_position: point(0., 1.),
@@ -1803,11 +1803,11 @@ mod tests {
             id: PathId(0),
             order: 0,
             bounds: scaled_bounds(2., 3., 8., 9.),
-            content_mask: mask.clone(),
+            content_mask: mask,
             vertices: vec![PathVertex {
                 xy_position: scaled_point(4., 5.),
                 st_position: point(0., 1.),
-                content_mask: mask.clone(),
+                content_mask: mask,
             }],
             color: Background::default(),
             start: scaled_point(2., 3.),

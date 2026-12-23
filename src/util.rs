@@ -153,6 +153,46 @@ pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
     round_half_toward_zero(logical * scale_factor)
 }
 
+#[derive(Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TypeIdHashBuilder;
+
+impl std::hash::BuildHasher for TypeIdHashBuilder {
+    type Hasher = TypeIdHasher;
+
+    fn build_hasher(&self) -> Self::Hasher {
+        TypeIdHasher::default()
+    }
+}
+
+#[derive(Default, Copy, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct TypeIdHasher {
+    value: u64,
+}
+
+impl std::hash::Hasher for TypeIdHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(bytes) = bytes.get(..8) {
+            let array = <[u8; 8]>::try_from(bytes)
+                .unwrap_or_else(|_| unreachable!("slice was sliced to 8 bytes"));
+            self.value = u64::from_ne_bytes(array);
+        } else {
+            util::debug_panic!(
+                "expected a 64-bit value, did you use this hasher with something other than a TypeId?"
+            );
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.value
+    }
+}
+
+pub(crate) type TypeIdHashMap<V> =
+    std::collections::HashMap<std::any::TypeId, V, TypeIdHashBuilder>;
+pub(crate) type TypeIdHashSet = std::collections::HashSet<std::any::TypeId, TypeIdHashBuilder>;
+
 #[cfg(test)]
 mod tests {
     use crate::TestAppContext;
