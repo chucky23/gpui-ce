@@ -2771,6 +2771,10 @@ impl Interactivity {
                                     listener(drag.value.as_ref(), window, cx);
                                     window.refresh();
                                     cx.stop_propagation();
+                                } else if cx.active_drag.is_none() {
+                                    // Возвращаем активное перетаскивание, если текущий целевой элемент
+                                    // отклонил drop, чтобы родительский контейнер смог его принять.
+                                    cx.active_drag = Some(drag);
                                 }
                             }
                         }
@@ -4102,5 +4106,90 @@ impl ScrollHandle {
     /// Get the count of children for scrollable item.
     pub fn children_count(&self) -> usize {
         self.0.borrow().child_bounds.len()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::{
+        AppContext, Context, InteractiveElement, IntoElement, MouseButton, ParentElement, Render,
+        StatefulInteractiveElement, Styled, TestAppContext, VisualTestContext, Window, div, point,
+        px,
+    };
+    use std::{cell::Cell, rc::Rc};
+
+    #[derive(Clone, Debug, PartialEq)]
+    struct TestDragPayload(u32);
+
+    struct DragView;
+    impl Render for DragView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            div().size_4()
+        }
+    }
+
+    struct NestedDropView {
+        inner_dropped: Rc<Cell<bool>>,
+        outer_dropped: Rc<Cell<bool>>,
+    }
+
+    impl Render for NestedDropView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let inner_dropped = self.inner_dropped.clone();
+            let outer_dropped = self.outer_dropped.clone();
+            div()
+                .id("root")
+                .size(px(200.))
+                .child(
+                    div()
+                        .id("drag-source")
+                        .size(px(50.))
+                        .on_drag(TestDragPayload(7), |_, _, _, cx| cx.new(|_| DragView)),
+                )
+                .child(
+                    div()
+                        .id("outer-drop")
+                        .size(px(120.))
+                        .on_drop(move |payload: &TestDragPayload, _, _| {
+                            if payload.0 == 7 {
+                                outer_dropped.set(true);
+                            }
+                        })
+                        .child(
+                            div()
+                                .id("inner-drop-rejects")
+                                .size(px(120.))
+                                .can_drop(|_, _, _| false)
+                                .on_drop(move |_payload: &TestDragPayload, _, _| {
+                                    inner_dropped.set(true);
+                                }),
+                        ),
+                )
+        }
+    }
+
+    #[crate::test]
+    fn rejected_can_drop_preserves_active_drag_for_parent(cx: &mut TestAppContext) {
+        let inner_dropped = Rc::new(Cell::new(false));
+        let outer_dropped = Rc::new(Cell::new(false));
+        let inner_clone = inner_dropped.clone();
+        let outer_clone = outer_dropped.clone();
+
+        let window = cx.add_window(move |_, _| NestedDropView {
+            inner_dropped: inner_clone,
+            outer_dropped: outer_clone,
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        // Начинаем drag из drag-source (0..50, 0..50) и отпускаем над inner-drop-rejects (0..120, 50..170).
+        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(point(px(20.), px(20.)), MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(point(px(40.), px(80.)), MouseButton::Left, Default::default());
+        cx.simulate_mouse_up(point(px(40.), px(80.)), MouseButton::Left, Default::default());
+        cx.run_until_parked();
+
+        assert!(!inner_dropped.get());
+        assert!(outer_dropped.get());
     }
 }
