@@ -889,6 +889,57 @@ pub trait Styled: Sized {
         self
     }
 
+    /// Adds a declarative [`crate::Transition`] rule to this element.
+    fn transition(mut self, transition: crate::Transition) -> Self {
+        self.style()
+            .transitions
+            .get_or_insert_with(|| Box::new(crate::Transitions::default()))
+            .0
+            .push(transition);
+        self
+    }
+
+    /// Transitions all supported paint-time properties over `duration` with ease-out timing.
+    fn transition_all(self, duration: std::time::Duration) -> Self {
+        self.transition(crate::Transition::new(
+            crate::TransitionProperty::All,
+            duration,
+        ))
+    }
+
+    /// Transitions color properties (background, border, text, rings) over `duration`.
+    fn transition_colors(self, duration: std::time::Duration) -> Self {
+        self.transition(crate::Transition::new(
+            crate::TransitionProperty::Colors,
+            duration,
+        ))
+    }
+
+    /// Transitions element opacity over `duration`.
+    fn transition_opacity(self, duration: std::time::Duration) -> Self {
+        self.transition(crate::Transition::new(
+            crate::TransitionProperty::Opacity,
+            duration,
+        ))
+    }
+
+    /// Transitions element `scale` and `rotation` over `duration`.
+    fn transition_transform(self, duration: std::time::Duration) -> Self {
+        self.transition(crate::Transition::new(
+            crate::TransitionProperty::Transform,
+            duration,
+        ))
+    }
+
+    /// Transitions `property` using analytical [`crate::Spring`] physics.
+    fn transition_spring(
+        self,
+        property: crate::TransitionProperty,
+        spring: crate::Spring,
+    ) -> Self {
+        self.transition(crate::Transition::spring(property, spring))
+    }
+
     /// Sets the grid columns of this element.
     fn grid_cols(mut self, cols: u16) -> Self {
         self.style().grid_cols = Some(cols);

@@ -274,6 +274,9 @@ pub struct Style {
     /// The uniform scale factor of this element (1.0 = no scaling)
     pub scale: Option<f32>,
 
+    /// Declarative paint-time transitions for style properties (boxed to keep `Style` compact).
+    pub transitions: Option<Box<crate::Transitions>>,
+
     /// The grid columns of this element
     /// Equivalent to the Tailwind `grid-cols-<number>`
     pub grid_cols: Option<u16>,
@@ -900,6 +903,7 @@ impl Default for Style {
             opacity: None,
             rotation: None,
             scale: None,
+            transitions: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,

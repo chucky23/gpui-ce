@@ -2280,6 +2280,29 @@ impl Interactivity {
                     tab_group = self.tab_index;
                 }
 
+                let mut style = style;
+                if style.transitions.is_some()
+                    && let Some(element_state) = element_state.as_mut()
+                {
+                    let transition_state = element_state
+                        .transition_state
+                        .get_or_insert_with(Default::default);
+                    let active = transition_state
+                        .borrow_mut()
+                        .apply(&mut style, window, cx);
+                    if active {
+                        window.request_animation_frame();
+                        #[cfg(feature = "testing-hooks")]
+                        window.next_frame.testing_active_animations.push((
+                            self.element_id
+                                .as_ref()
+                                .map(|id| format!("{id:?}"))
+                                .unwrap_or_else(|| "transition".to_string()),
+                            false,
+                        ));
+                    }
+                }
+
                 window.with_element_opacity(style.opacity, |window| {
                     let element_transform = {
                         let has_scale = style.scale.is_some_and(|s| (s - 1.0).abs() > f32::EPSILON);
@@ -3381,6 +3404,7 @@ pub struct InteractiveElementState {
     pub(crate) pending_keyboard_down: Option<Rc<RefCell<Option<u64>>>>,
     pub(crate) scroll_offset: Option<Rc<RefCell<Point<Pixels>>>>,
     pub(crate) active_tooltip: Option<Rc<RefCell<Option<ActiveTooltip>>>>,
+    pub(crate) transition_state: Option<Rc<RefCell<crate::motion::StyleTransitionState>>>,
 }
 
 /// Whether or not the element or a group that contains it is hovered by the mouse.
