@@ -396,6 +396,70 @@ mod macos_test {
                     }
                 }
 
+                // Проверяем групповую непрозрачность (TargetStack): внутри `.opacity(0.5)`
+                // непрозрачный синий квадрат поверх непрозрачного красного на белом фоне обязан
+                // давать чистый 50% синий (128, 128, 255) БЕЗ просвечивания красного.
+                struct GroupOpacityView;
+                impl Render for GroupOpacityView {
+                    fn render(
+                        &mut self,
+                        _window: &mut Window,
+                        _cx: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        div()
+                            .size_full()
+                            .bg(gpui::rgb(0xFFFFFF))
+                            .child(
+                                div()
+                                    .size(px(120.0))
+                                    .opacity(0.5)
+                                    .bg(gpui::rgb(0xFF0000))
+                                    .child(div().size_full().bg(gpui::rgb(0x0000FF))),
+                            )
+                    }
+                }
+
+                let opacity_window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(0.0), px(0.0)),
+                                size(px(160.0), px(120.0)),
+                            ))),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        |_window, cx| cx.new(|_| GroupOpacityView),
+                    )
+                    .map_err(|err| format!("open group opacity window: {err}"))?;
+                let opacity_any: gpui::AnyWindowHandle = opacity_window.into();
+                cx.update_window(opacity_any, |_, window, cx| -> Result<(), String> {
+                    let frame = window
+                        .testing_render_offscreen(
+                            cx,
+                            OffscreenRenderRequest {
+                                scale_override: Some(1.0),
+                                clear_alpha: 1.0,
+                            },
+                        )
+                        .map_err(|err| format!("render group opacity frame: {err}"))?;
+                    let px_offset = (60 * frame.width as usize + 60) * 4;
+                    let pixel = &frame.rgba_pixels[px_offset..px_offset + 4];
+                    if (pixel[0] as i16 - 128).abs() > 3
+                        || (pixel[1] as i16 - 128).abs() > 3
+                        || (pixel[2] as i16 - 255).abs() > 3
+                        || pixel[3] != 255
+                        || (pixel[0] as i16 - pixel[1] as i16).abs() > 2
+                    {
+                        return Err(format!(
+                            "group opacity bleed-through detected, expected ~(128,128,255,255), got {pixel:?}"
+                        ));
+                    }
+                    Ok(())
+                })
+                .map_err(|err| format!("group opacity update: {err}"))??;
+
                 Ok(())
             })();
 

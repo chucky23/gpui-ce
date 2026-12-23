@@ -34,6 +34,7 @@ pub(crate) struct Scene {
     pub(crate) polychrome_sprites: Vec<PolychromeSprite>,
     pub(crate) surfaces: Vec<PaintSurface>,
     pub(crate) raster_tiles: Vec<RasterTile>,
+    pub(crate) opacity_layers: Vec<OpacityLayerOp>,
     pub(crate) raster_tile_updates: Vec<RasterTileUpdate>,
     pub(crate) raster_tile_update_batches: Vec<RasterTileUpdateBatch>,
     pub(crate) raster_compositor_surfaces: Vec<RasterCompositorSurface>,
@@ -72,6 +73,7 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.raster_tiles.clear();
+        self.opacity_layers.clear();
         self.raster_tile_updates.clear();
         self.raster_tile_update_batches.clear();
         self.raster_compositor_surfaces.clear();
@@ -221,6 +223,98 @@ impl Scene {
         self.paint_operations.push(PaintOperation::EndLayer);
     }
 
+    pub(crate) fn push_opacity_layer(&mut self) -> OpacityLayerMark {
+        // Барьер на всю область сцены гарантирует строгий порядок `DrawOrder`:
+        // все дочерние примитивы группы получат order > push_order.
+        let barrier = Bounds::new(
+            point(ScaledPixels(-1_000_000.), ScaledPixels(-1_000_000.)),
+            Size::new(ScaledPixels(2_000_000.), ScaledPixels(2_000_000.)),
+        );
+        let order = self.primitive_bounds.insert(barrier);
+        let mark = OpacityLayerMark {
+            paint_op_index: self.paint_operations.len(),
+            opacity_layer_index: self.opacity_layers.len(),
+            quads_len: self.quads.len(),
+            other_primitives_count: self.shadows.len()
+                + self.paths.len()
+                + self.underlines.len()
+                + self.monochrome_sprites.len()
+                + self.polychrome_sprites.len()
+                + self.surfaces.len()
+                + self.raster_tiles.len(),
+        };
+        self.opacity_layers.push(OpacityLayerOp {
+            order,
+            kind: OpacityLayerKind::Push,
+        });
+        self.paint_operations.push(PaintOperation::PushOpacityLayer);
+        mark
+    }
+
+    pub(crate) fn finish_opacity_layer(
+        &mut self,
+        mark: OpacityLayerMark,
+        opacity: f32,
+        parent_opacity: f32,
+    ) {
+        let added_quads = self.quads.len().saturating_sub(mark.quads_len);
+        let other_now = self.shadows.len()
+            + self.paths.len()
+            + self.underlines.len()
+            + self.monochrome_sprites.len()
+            + self.polychrome_sprites.len()
+            + self.surfaces.len()
+            + self.raster_tiles.len();
+        let added_other = other_now.saturating_sub(mark.other_primitives_count);
+        let added_nested_layers = self
+            .opacity_layers
+            .len()
+            .saturating_sub(mark.opacity_layer_index + 1);
+
+        if added_quads == 0 && added_other == 0 && added_nested_layers == 0 {
+            self.opacity_layers.truncate(mark.opacity_layer_index);
+            self.paint_operations.remove(mark.paint_op_index);
+            return;
+        }
+
+        // Быстрый путь для одиночного листового Quad: сворачиваем прозрачность прямо
+        // в цвета квада без выделения offscreen render target.
+        if added_quads == 1 && added_other == 0 && added_nested_layers == 0 {
+            self.opacity_layers.truncate(mark.opacity_layer_index);
+            self.paint_operations.remove(mark.paint_op_index);
+            let effective = (opacity * parent_opacity).clamp(0.0, 1.0);
+            let apply_quad_opacity = |quad: &mut Quad| {
+                quad.background.solid.a *= effective;
+                for stop in &mut quad.background.colors {
+                    stop.color.a *= effective;
+                }
+                quad.border_color.a *= effective;
+            };
+            if let Some(quad) = self.quads.get_mut(mark.quads_len) {
+                apply_quad_opacity(quad);
+            }
+            for operation in &mut self.paint_operations[mark.paint_op_index..] {
+                if let PaintOperation::Primitive(Primitive::Quad(quad)) = operation {
+                    apply_quad_opacity(quad);
+                    break;
+                }
+            }
+            return;
+        }
+
+        let barrier = Bounds::new(
+            point(ScaledPixels(-1_000_000.), ScaledPixels(-1_000_000.)),
+            Size::new(ScaledPixels(2_000_000.), ScaledPixels(2_000_000.)),
+        );
+        let order = self.primitive_bounds.insert(barrier);
+        self.opacity_layers.push(OpacityLayerOp {
+            order,
+            kind: OpacityLayerKind::Pop { opacity },
+        });
+        self.paint_operations
+            .push(PaintOperation::PopOpacityLayer(opacity));
+    }
+
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
         let mut primitive = primitive.into();
         // Маска содержимого задана на экране, после преобразования примитива: отсечение и
@@ -337,11 +431,20 @@ impl Scene {
     }
 
     pub fn replay(&mut self, range: Range<usize>, prev_scene: &Scene) {
+        let mut opacity_marks = Vec::new();
         for operation in &prev_scene.paint_operations[range] {
             match operation {
                 PaintOperation::Primitive(primitive) => self.insert_primitive(primitive.clone()),
                 PaintOperation::StartLayer(bounds) => self.push_layer(*bounds),
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::PushOpacityLayer => {
+                    opacity_marks.push(self.push_opacity_layer());
+                }
+                PaintOperation::PopOpacityLayer(opacity) => {
+                    if let Some(mark) = opacity_marks.pop() {
+                        self.finish_opacity_layer(mark, *opacity, 1.0);
+                    }
+                }
             }
         }
     }
@@ -363,6 +466,7 @@ impl Scene {
         scale: f32,
         translation: Point<ScaledPixels>,
     ) {
+        let mut opacity_marks = Vec::new();
         for operation in operations {
             match operation {
                 PaintOperation::Primitive(primitive) => {
@@ -372,6 +476,14 @@ impl Scene {
                     self.push_layer(transform_bounds(*bounds, scale, translation));
                 }
                 PaintOperation::EndLayer => self.pop_layer(),
+                PaintOperation::PushOpacityLayer => {
+                    opacity_marks.push(self.push_opacity_layer());
+                }
+                PaintOperation::PopOpacityLayer(opacity) => {
+                    if let Some(mark) = opacity_marks.pop() {
+                        self.finish_opacity_layer(mark, *opacity, 1.0);
+                    }
+                }
             }
         }
     }
@@ -384,7 +496,9 @@ impl Scene {
                 | PaintOperation::Primitive(Primitive::PolychromeSprite(_))
                 | PaintOperation::StartLayer(_)
                 | PaintOperation::EndLayer => Some(operation.clone()),
-                PaintOperation::Primitive(_) => None,
+                PaintOperation::Primitive(_)
+                | PaintOperation::PushOpacityLayer
+                | PaintOperation::PopOpacityLayer(_) => None,
             })
             .collect()
     }
@@ -439,7 +553,9 @@ impl Scene {
                     });
                     self.polychrome_sprites.push(sprite);
                 }
-                PaintOperation::Primitive(_) => {
+                PaintOperation::Primitive(_)
+                | PaintOperation::PushOpacityLayer
+                | PaintOperation::PopOpacityLayer(_) => {
                     unreachable!("cached text only contains layers and sprite primitives")
                 }
             }
@@ -457,6 +573,7 @@ impl Scene {
             .sort_by_key(|sprite| (sprite.order, sprite.tile.tile_id));
         self.surfaces.sort_by_key(|surface| surface.order);
         self.raster_tiles.sort_by_key(|tile| tile.order);
+        self.opacity_layers.sort_by_key(|op| op.order);
     }
 
     #[cfg_attr(
@@ -492,8 +609,29 @@ impl Scene {
             raster_tiles: &self.raster_tiles,
             raster_tiles_start: 0,
             raster_tiles_iter: self.raster_tiles.iter().peekable(),
+            opacity_layers_iter: self.opacity_layers.iter().peekable(),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct OpacityLayerMark {
+    paint_op_index: usize,
+    opacity_layer_index: usize,
+    quads_len: usize,
+    other_primitives_count: usize,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum OpacityLayerKind {
+    Push,
+    Pop { opacity: f32 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct OpacityLayerOp {
+    pub order: DrawOrder,
+    pub kind: OpacityLayerKind,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Default)]
@@ -514,6 +652,7 @@ pub(crate) enum PrimitiveKind {
     PolychromeSprite,
     Surface,
     RasterTile,
+    OpacityLayer,
 }
 
 #[derive(Clone)]
@@ -521,6 +660,8 @@ pub(crate) enum PaintOperation {
     Primitive(Primitive),
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
+    PushOpacityLayer,
+    PopOpacityLayer(f32),
 }
 
 #[derive(Clone)]
@@ -731,6 +872,7 @@ struct BatchIterator<'a> {
     raster_tiles: &'a [RasterTile],
     raster_tiles_start: usize,
     raster_tiles_iter: Peekable<slice::Iter<'a, RasterTile>>,
+    opacity_layers_iter: Peekable<slice::Iter<'a, OpacityLayerOp>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -763,6 +905,10 @@ impl<'a> Iterator for BatchIterator<'a> {
             (
                 self.raster_tiles_iter.peek().map(|t| t.order),
                 PrimitiveKind::RasterTile,
+            ),
+            (
+                self.opacity_layers_iter.peek().map(|op| op.order),
+                PrimitiveKind::OpacityLayer,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -910,6 +1056,11 @@ impl<'a> Iterator for BatchIterator<'a> {
                     &self.raster_tiles[raster_tiles_start..raster_tiles_end],
                 ))
             }
+            PrimitiveKind::OpacityLayer => self
+                .opacity_layers_iter
+                .next()
+                .copied()
+                .map(PrimitiveBatch::OpacityLayer),
         }
     }
 }
@@ -941,6 +1092,11 @@ pub(crate) enum PrimitiveBatch<'a> {
         allow(dead_code)
     )]
     RasterTiles(&'a [RasterTile]),
+    #[cfg_attr(
+        any(not(target_os = "macos"), feature = "macos-blade"),
+        allow(dead_code)
+    )]
+    OpacityLayer(OpacityLayerOp),
 }
 
 #[derive(Debug, Clone)]

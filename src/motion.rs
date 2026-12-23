@@ -958,7 +958,7 @@ mod tests {
         cx.run_until_parked();
 
         cx.update(|window, _| window.testing_advance_animation_clock(Duration::from_millis(100)));
-        cx.refresh();
+        cx.refresh().unwrap();
         cx.run_until_parked();
         cx.update(|window, _| {
             let quad = window.rendered_frame.scene.quads.first().expect("box quad");
@@ -970,7 +970,7 @@ mod tests {
 
         // После завершения 200ms переход фиксируется в целевом значении.
         cx.update(|window, _| window.testing_advance_animation_clock(Duration::from_millis(150)));
-        cx.refresh();
+        cx.refresh().unwrap();
         cx.run_until_parked();
         cx.update(|window, _| {
             let quad = window.rendered_frame.scene.quads.first().expect("box quad");

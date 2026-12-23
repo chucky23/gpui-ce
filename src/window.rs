@@ -3406,12 +3406,32 @@ impl Window {
         let Some(opacity) = opacity else {
             return f(self);
         };
+        let opacity = opacity.clamp(0.0, 1.0);
+        if opacity >= 1.0 - f32::EPSILON {
+            return f(self);
+        }
 
-        let previous_opacity = self.element_opacity;
-        self.element_opacity = previous_opacity * opacity;
-        let result = f(self);
-        self.element_opacity = previous_opacity;
-        result
+        #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+        {
+            let previous_opacity = self.element_opacity;
+            let mark = self.next_frame.scene.push_opacity_layer();
+            self.element_opacity = 1.0;
+            let result = f(self);
+            self.element_opacity = previous_opacity;
+            self.next_frame
+                .scene
+                .finish_opacity_layer(mark, opacity, previous_opacity);
+            result
+        }
+
+        #[cfg(not(all(target_os = "macos", not(feature = "macos-blade"))))]
+        {
+            let previous_opacity = self.element_opacity;
+            self.element_opacity = previous_opacity * opacity;
+            let result = f(self);
+            self.element_opacity = previous_opacity;
+            result
+        }
     }
 
     pub(crate) fn with_element_transform<R>(

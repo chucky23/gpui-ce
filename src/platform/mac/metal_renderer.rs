@@ -773,6 +773,9 @@ pub(crate) struct MetalRenderer {
     polychrome_sprites_pipeline_state: Retained<MtlRenderPipelineState>,
     surfaces_pipeline_state: Retained<MtlRenderPipelineState>,
     raster_tiles_pipeline_state: Retained<MtlRenderPipelineState>,
+    opacity_layer_pipeline_state: Retained<MtlRenderPipelineState>,
+    opacity_target_pool: Vec<Retained<MtlTexture>>,
+    opacity_target_pool_size: Option<Size<DevicePixels>>,
     unit_vertices: Retained<MtlBuffer>,
     instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
     sprite_atlas: Arc<MetalAtlas>,
@@ -988,6 +991,14 @@ impl MetalRenderer {
             "raster_tile_fragment",
             MTLPixelFormat::BGRA8Unorm,
         );
+        let opacity_layer_pipeline_state = build_path_sprite_pipeline_state(
+            &device,
+            &library,
+            "opacity_layers",
+            "opacity_layer_vertex",
+            "opacity_layer_fragment",
+            MTLPixelFormat::BGRA8Unorm,
+        );
 
         let command_queue = device
             .newCommandQueue()
@@ -1085,6 +1096,9 @@ impl MetalRenderer {
             polychrome_sprites_pipeline_state,
             surfaces_pipeline_state,
             raster_tiles_pipeline_state,
+            opacity_layer_pipeline_state,
+            opacity_target_pool: Vec::new(),
+            opacity_target_pool_size: None,
             unit_vertices,
             instance_buffer_pool,
             sprite_atlas,
@@ -2607,6 +2621,30 @@ impl MetalRenderer {
         })
     }
 
+    fn acquire_opacity_target(&mut self, viewport_size: Size<DevicePixels>) -> Retained<MtlTexture> {
+        if self.opacity_target_pool_size != Some(viewport_size) {
+            self.opacity_target_pool.clear();
+            self.opacity_target_pool_size = Some(viewport_size);
+        }
+        if let Some(texture) = self.opacity_target_pool.pop() {
+            return texture;
+        }
+        let width = viewport_size.width.0.max(1) as usize;
+        let height = viewport_size.height.0.max(1) as usize;
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setTextureType(MTLTextureType::Type2D);
+            descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+            descriptor.setWidth(width);
+            descriptor.setHeight(height);
+            descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+            descriptor.setStorageMode(MTLStorageMode::Private);
+        }
+        self.device
+            .newTextureWithDescriptor(&descriptor)
+            .expect("failed to create opacity layer offscreen texture")
+    }
+
     fn encode_scene(
         &mut self,
         scene: &Scene,
@@ -2650,6 +2688,7 @@ impl MetalRenderer {
             rasterized_path_passes = 1;
         }
 
+        let mut target_stack: Vec<Retained<MtlTexture>> = Vec::new();
         let mut command_encoder =
             new_command_encoder(command_buffer, target, viewport, |color_attachment| {
                 color_attachment.setLoadAction(MTLLoadAction::Clear);
@@ -2671,6 +2710,7 @@ impl MetalRenderer {
                 PrimitiveBatch::PolychromeSprites { .. } => "polychrome_sprites",
                 PrimitiveBatch::Surfaces(_) => "surfaces",
                 PrimitiveBatch::RasterTiles(_) => "raster_tiles",
+                PrimitiveBatch::OpacityLayer(_) => "opacity_layer",
             };
             let ok = match batch {
                 PrimitiveBatch::Shadows(shadows) => self.draw_shadows(
@@ -2705,9 +2745,13 @@ impl MetalRenderer {
                             path_intermediate_msaa.as_deref(),
                         );
                         rasterized_path_passes = planned.pass + 1;
+                        let active_target: &MtlTexture = target_stack
+                            .last()
+                            .map(|texture| texture.as_ref())
+                            .unwrap_or(target);
                         command_encoder = new_command_encoder(
                             command_buffer,
-                            target,
+                            active_target,
                             viewport,
                             |color_attachment| {
                                 color_attachment.setLoadAction(MTLLoadAction::Load);
@@ -2769,9 +2813,74 @@ impl MetalRenderer {
                     viewport,
                     &command_encoder,
                 ),
+                PrimitiveBatch::OpacityLayer(op) => match op.kind {
+                    crate::OpacityLayerKind::Push => {
+                        command_encoder.endEncoding();
+                        let offscreen = self.acquire_opacity_target(viewport.size);
+                        target_stack.push(offscreen);
+                        let active_target: &MtlTexture =
+                            target_stack.last().expect("pushed target").as_ref();
+                        command_encoder = new_command_encoder(
+                            command_buffer,
+                            active_target,
+                            viewport,
+                            |color_attachment| {
+                                color_attachment.setLoadAction(MTLLoadAction::Clear);
+                                color_attachment.setClearColor(MTLClearColor {
+                                    red: 0.,
+                                    green: 0.,
+                                    blue: 0.,
+                                    alpha: 0.,
+                                });
+                            },
+                        );
+                        true
+                    }
+                    crate::OpacityLayerKind::Pop { opacity } => {
+                        if let Some(source_texture) = target_stack.pop() {
+                            command_encoder.endEncoding();
+                            let parent_target: &MtlTexture = target_stack
+                                .last()
+                                .map(|texture| texture.as_ref())
+                                .unwrap_or(target);
+                            command_encoder = new_command_encoder(
+                                command_buffer,
+                                parent_target,
+                                viewport,
+                                |color_attachment| {
+                                    color_attachment.setLoadAction(MTLLoadAction::Load);
+                                },
+                            );
+                            command_encoder
+                                .setRenderPipelineState(&self.opacity_layer_pipeline_state);
+                            unsafe {
+                                command_encoder.setVertexBuffer_offset_atIndex(
+                                    Some(&self.unit_vertices),
+                                    0,
+                                    0,
+                                );
+                                command_encoder.setFragmentBytes_length_atIndex(
+                                    NonNull::from(&opacity).cast(),
+                                    mem::size_of_val(&opacity),
+                                    0,
+                                );
+                                command_encoder
+                                    .setFragmentTexture_atIndex(Some(&source_texture), 0);
+                                command_encoder.drawPrimitives_vertexStart_vertexCount(
+                                    MTLPrimitiveType::Triangle,
+                                    0,
+                                    6,
+                                );
+                            }
+                            self.opacity_target_pool.push(source_texture);
+                        }
+                        true
+                    }
+                },
             };
             if !ok {
                 command_encoder.endEncoding();
+                self.opacity_target_pool.append(&mut target_stack);
                 anyhow::bail!(
                     "scene too large at {batch_name}: offset={} capacity={}; {} paths, {} shadows, {} quads, {} underlines, {} mono, {} poly, {} surfaces",
                     *instance_offset,
@@ -4126,7 +4235,7 @@ fn build_pipeline_state(
     color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::SourceAlpha);
     color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
     color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
 
     device
         .newRenderPipelineStateWithDescriptor_error(&descriptor)
@@ -4160,7 +4269,7 @@ fn build_path_sprite_pipeline_state(
     color_attachment.setSourceRGBBlendFactor(MTLBlendFactor::One);
     color_attachment.setSourceAlphaBlendFactor(MTLBlendFactor::One);
     color_attachment.setDestinationRGBBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
-    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::One);
+    color_attachment.setDestinationAlphaBlendFactor(MTLBlendFactor::OneMinusSourceAlpha);
 
     device
         .newRenderPipelineStateWithDescriptor_error(&descriptor)
@@ -5153,6 +5262,7 @@ fn required_instance_buffer_size(scene: &Scene) -> usize {
                         reserve(offset, mem::size_of::<RasterTileBounds>());
                     }
                 }
+                PrimitiveBatch::OpacityLayer(_) => {}
             }
         }
     }

@@ -960,6 +960,27 @@ fragment float4 surface_fragment(SurfaceFragmentInput input [[stage_in]],
   return ycbcrToRGBTransform * ycbcr;
 }
 
+struct OpacityLayerVertexOutput {
+  float4 position [[position]];
+  float2 uv;
+};
+
+vertex OpacityLayerVertexOutput opacity_layer_vertex(
+    uint unit_vertex_id [[vertex_id]],
+    constant float2 *unit_vertices [[buffer(0)]]) {
+  float2 uv = unit_vertices[unit_vertex_id];
+  float2 ndc = uv * float2(2.0, -2.0) + float2(-1.0, 1.0);
+  return OpacityLayerVertexOutput{float4(ndc, 0.0, 1.0), uv};
+}
+
+fragment float4 opacity_layer_fragment(
+    OpacityLayerVertexOutput input [[stage_in]],
+    constant float &opacity [[buffer(0)]],
+    texture2d<float> source_texture [[texture(0)]]) {
+  constexpr sampler texture_sampler(mag_filter::nearest, min_filter::nearest);
+  return source_texture.sample(texture_sampler, input.uv) * opacity;
+}
+
 float4 hsla_to_rgba(Hsla hsla) {
   float h = hsla.h * 6.0; // Now, it's an angle but scaled in [0, 6) range
   float s = hsla.s;

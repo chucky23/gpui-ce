@@ -918,7 +918,7 @@ impl BladeRenderer {
                         }
                     }
                 }
-                PrimitiveBatch::RasterTiles(_) => {}
+                PrimitiveBatch::RasterTiles(_) | PrimitiveBatch::OpacityLayer(_) => {}
             }
         }
         drop(pass);

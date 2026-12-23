@@ -1,7 +1,4 @@
-use crate::{
-    PlatformDispatcher, Priority, RealtimePriority, RunnableVariant, TaskTiming,
-    profiler::ThreadTaskTimings,
-};
+use crate::{PlatformDispatcher, Priority, RunnableVariant, profiler::ThreadTaskTimings};
 use parking_lot::{Condvar, Mutex};
 use serde::Serialize;
 use std::{
@@ -289,6 +286,7 @@ fn record_hang(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::{RealtimePriority, TaskTiming};
     use std::sync::atomic::AtomicBool;
 
     struct StallableDispatcher {
