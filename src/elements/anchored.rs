@@ -132,14 +132,15 @@ impl Element for Anchored {
             return;
         }
 
-        let mut child_min = point(Pixels::MAX, Pixels::MAX);
-        let mut child_max = Point::default();
-        for child_layout_id in &request_layout.child_layout_ids {
-            let child_bounds = window.layout_bounds(*child_layout_id);
-            child_min = child_min.min(&child_bounds.origin);
-            child_max = child_max.max(&child_bounds.bottom_right());
-        }
-        let size: Size<Pixels> = (child_max - child_min).into();
+        let Some(children_bounds) = request_layout
+            .child_layout_ids
+            .iter()
+            .map(|id| window.layout_bounds(*id))
+            .reduce(|acc, bounds| acc.union(&bounds))
+        else {
+            return;
+        };
+        let size = children_bounds.size;
 
         let (origin, mut desired) = self.position_mode.get_position_and_bounds(
             self.anchor_position,
@@ -273,20 +274,48 @@ impl AnchoredPositionMode {
 
         match self {
             AnchoredPositionMode::Window => {
-                let anchor_position = anchor_position.unwrap_or(bounds.origin);
-                let bounds =
-                    Bounds::from_corner_and_size(anchor_corner, anchor_position + offset, size);
+                let anchor_position = anchor_position.unwrap_or(bounds.origin) + offset;
+                let bounds = Bounds::from_corner_and_size(anchor_corner, anchor_position, size);
                 (anchor_position, bounds)
             }
             AnchoredPositionMode::Local => {
-                let anchor_position = anchor_position.unwrap_or_default();
-                let bounds = Bounds::from_corner_and_size(
-                    anchor_corner,
-                    bounds.origin + anchor_position + offset,
-                    size,
-                );
+                let anchor_position = bounds.origin + anchor_position.unwrap_or_default() + offset;
+                let bounds = Bounds::from_corner_and_size(anchor_corner, anchor_position, size);
                 (anchor_position, bounds)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::size;
+
+    #[test]
+    fn anchor_switch_point_includes_offset_and_parent_origin() {
+        let parent = Bounds::new(point(px(100.), px(50.)), size(px(40.), px(20.)));
+        let menu_size = size(px(80.), px(60.));
+        let offset = Some(point(px(10.), px(5.)));
+
+        let (window_anchor, window_bounds) = AnchoredPositionMode::Window.get_position_and_bounds(
+            None,
+            Corner::TopLeft,
+            menu_size,
+            parent,
+            offset,
+        );
+        assert_eq!(window_anchor, point(px(110.), px(55.)));
+        assert_eq!(window_bounds.origin, window_anchor);
+
+        let (local_anchor, local_bounds) = AnchoredPositionMode::Local.get_position_and_bounds(
+            Some(point(px(20.), px(15.))),
+            Corner::TopLeft,
+            menu_size,
+            parent,
+            offset,
+        );
+        assert_eq!(local_anchor, point(px(130.), px(70.)));
+        assert_eq!(local_bounds.origin, local_anchor);
     }
 }

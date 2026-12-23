@@ -1623,8 +1623,15 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                                 .set_icon(wl_pointer, serial, style.to_icon_names(), scale);
                         }
                     }
+                    let position = point(px(surface_x as f32), px(surface_y as f32));
+                    let modifiers = state.modifiers;
                     drop(state);
                     window.set_hovered(true);
+                    window.handle_input(PlatformInput::MouseMove(MouseMoveEvent {
+                        position,
+                        pressed_button: None,
+                        modifiers,
+                    }));
                 }
             }
             wl_pointer::Event::Leave { .. } => {
