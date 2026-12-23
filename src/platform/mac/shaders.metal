@@ -965,6 +965,17 @@ struct OpacityLayerVertexOutput {
   float2 uv;
 };
 
+struct OpacityLayerUniforms {
+  float opacity;
+  float pad;
+  float2 viewport_origin;
+  float2 viewport_size;
+  float2 clip_min;
+  float2 clip_max;
+  float2 fade_top_right;
+  float2 fade_bottom_left;
+};
+
 vertex OpacityLayerVertexOutput opacity_layer_vertex(
     uint unit_vertex_id [[vertex_id]],
     constant float2 *unit_vertices [[buffer(0)]]) {
@@ -975,10 +986,31 @@ vertex OpacityLayerVertexOutput opacity_layer_vertex(
 
 fragment float4 opacity_layer_fragment(
     OpacityLayerVertexOutput input [[stage_in]],
-    constant float &opacity [[buffer(0)]],
+    constant OpacityLayerUniforms &uniforms [[buffer(0)]],
     texture2d<float> source_texture [[texture(0)]]) {
   constexpr sampler texture_sampler(mag_filter::nearest, min_filter::nearest);
-  return source_texture.sample(texture_sampler, input.uv) * opacity;
+  float4 color = source_texture.sample(texture_sampler, input.uv);
+  float fade = uniforms.opacity;
+  float fade_top = uniforms.fade_top_right.x;
+  float fade_right = uniforms.fade_top_right.y;
+  float fade_bottom = uniforms.fade_bottom_left.x;
+  float fade_left = uniforms.fade_bottom_left.y;
+  if (fade_top > 0.0 || fade_right > 0.0 || fade_bottom > 0.0 || fade_left > 0.0) {
+    float2 pos = input.uv * uniforms.viewport_size + uniforms.viewport_origin;
+    if (fade_top > 0.0) {
+      fade *= saturate((pos.y - uniforms.clip_min.y) / fade_top);
+    }
+    if (fade_right > 0.0) {
+      fade *= saturate((uniforms.clip_max.x - pos.x) / fade_right);
+    }
+    if (fade_bottom > 0.0) {
+      fade *= saturate((uniforms.clip_max.y - pos.y) / fade_bottom);
+    }
+    if (fade_left > 0.0) {
+      fade *= saturate((pos.x - uniforms.clip_min.x) / fade_left);
+    }
+  }
+  return color * fade;
 }
 
 float4 hsla_to_rgba(Hsla hsla) {

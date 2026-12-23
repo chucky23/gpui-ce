@@ -3418,9 +3418,13 @@ impl Window {
             self.element_opacity = 1.0;
             let result = f(self);
             self.element_opacity = previous_opacity;
-            self.next_frame
-                .scene
-                .finish_opacity_layer(mark, opacity, previous_opacity);
+            self.next_frame.scene.finish_opacity_layer(
+                mark,
+                opacity,
+                previous_opacity,
+                Bounds::default(),
+                Edges::default(),
+            );
             result
         }
 
@@ -3431,6 +3435,69 @@ impl Window {
             let result = f(self);
             self.element_opacity = previous_opacity;
             result
+        }
+    }
+
+    /// Composites `f` with smooth alpha fade-out along the specified edges of `bounds`
+    /// (analogous to CSS `mask-image: linear-gradient(...)`) multiplied by `alpha`.
+    pub fn with_clip_fade<R>(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        fade_out: Edges<Pixels>,
+        alpha: f32,
+        f: impl FnOnce(&mut Self) -> R,
+    ) -> R {
+        self.invalidator.debug_assert_paint_or_prepaint();
+        let alpha = alpha.clamp(0.0, 1.0);
+        let has_fade = fade_out.top > px(0.)
+            || fade_out.right > px(0.)
+            || fade_out.bottom > px(0.)
+            || fade_out.left > px(0.);
+        if !has_fade && alpha >= 1.0 - f32::EPSILON {
+            return f(self);
+        }
+        #[cfg(all(target_os = "macos", not(feature = "macos-blade")))]
+        {
+            let scale = self.scale_factor();
+            let previous_opacity = self.element_opacity;
+            let mark = self.next_frame.scene.push_opacity_layer();
+            self.element_opacity = 1.0;
+            let result = f(self);
+            self.element_opacity = previous_opacity;
+            let scaled_bounds = bounds.scale(scale);
+            let scaled_fade = Edges {
+                top: fade_out.top.scale(scale),
+                right: fade_out.right.scale(scale),
+                bottom: fade_out.bottom.scale(scale),
+                left: fade_out.left.scale(scale),
+            };
+            self.next_frame.scene.finish_opacity_layer(
+                mark,
+                alpha,
+                previous_opacity,
+                scaled_bounds,
+                scaled_fade,
+            );
+            result
+        }
+        #[cfg(not(all(target_os = "macos", not(feature = "macos-blade"))))]
+        {
+            let _ = (bounds, fade_out);
+            self.with_element_opacity(Some(alpha), f)
+        }
+    }
+
+    /// Snaps all four edges of `bounds` to whole device pixels so adjacent siblings share
+    /// exact pixel seams without gaps or subpixel blur.
+    pub fn snap_bounds_to_device_pixels(&self, bounds: Bounds<Pixels>) -> Bounds<Pixels> {
+        let scale = self.scale_factor();
+        let left = (bounds.origin.x.0 * scale).round() / scale;
+        let top = (bounds.origin.y.0 * scale).round() / scale;
+        let right = ((bounds.origin.x.0 + bounds.size.width.0) * scale).round() / scale;
+        let bottom = ((bounds.origin.y.0 + bounds.size.height.0) * scale).round() / scale;
+        Bounds {
+            origin: point(px(left), px(top)),
+            size: size(px((right - left).max(0.)), px((bottom - top).max(0.))),
         }
     }
 
@@ -3906,14 +3973,51 @@ impl Window {
         let content_mask = self.content_mask();
         let opacity = self.element_opacity();
         let element_transform = self.element_transform();
+        let is_unit_transform = element_transform == TransformationMatrix::unit();
+        let scaled_bounds = if is_unit_transform {
+            // Двухфазный device-pixel snapping: привязываем все 4 ребра к целым физическим
+            // пикселям для чётких 1px-рамок и бесшовных стыков (отключается при `.scale()`/`.rotate()`).
+            let raw = quad.bounds.scale(scale_factor);
+            let left = raw.origin.x.0.round();
+            let top = raw.origin.y.0.round();
+            let right = (raw.origin.x.0 + raw.size.width.0).round();
+            let bottom = (raw.origin.y.0 + raw.size.height.0).round();
+            Bounds {
+                origin: point(ScaledPixels(left), ScaledPixels(top)),
+                size: size(
+                    ScaledPixels((right - left).max(0.0)),
+                    ScaledPixels((bottom - top).max(0.0)),
+                ),
+            }
+        } else {
+            quad.bounds.scale(scale_factor)
+        };
+        let scaled_borders = if is_unit_transform {
+            let snap_border = |w: ScaledPixels| {
+                if w.0 <= 0.0 {
+                    ScaledPixels(0.0)
+                } else {
+                    ScaledPixels(w.0.round().max(1.0))
+                }
+            };
+            let raw = quad.border_widths.scale(scale_factor);
+            Edges {
+                top: snap_border(raw.top),
+                right: snap_border(raw.right),
+                bottom: snap_border(raw.bottom),
+                left: snap_border(raw.left),
+            }
+        } else {
+            quad.border_widths.scale(scale_factor)
+        };
         let quad = Quad {
             order: 0,
-            bounds: quad.bounds.scale(scale_factor),
+            bounds: scaled_bounds,
             content_mask: content_mask.scale(scale_factor),
             background: quad.background.opacity(opacity),
             border_color: quad.border_color.opacity(opacity),
             corner_radii: quad.corner_radii.scale(scale_factor),
-            border_widths: quad.border_widths.scale(scale_factor),
+            border_widths: scaled_borders,
             border_style: quad.border_style,
             transformation: element_transform,
         };

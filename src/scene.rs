@@ -256,7 +256,13 @@ impl Scene {
         mark: OpacityLayerMark,
         opacity: f32,
         parent_opacity: f32,
+        clip_bounds: Bounds<ScaledPixels>,
+        fade_out: Edges<ScaledPixels>,
     ) {
+        let has_fade = fade_out.top.0 > 0.0
+            || fade_out.right.0 > 0.0
+            || fade_out.bottom.0 > 0.0
+            || fade_out.left.0 > 0.0;
         let added_quads = self.quads.len().saturating_sub(mark.quads_len);
         let other_now = self.shadows.len()
             + self.paths.len()
@@ -277,9 +283,9 @@ impl Scene {
             return;
         }
 
-        // Быстрый путь для одиночного листового Quad: сворачиваем прозрачность прямо
-        // в цвета квада без выделения offscreen render target.
-        if added_quads == 1 && added_other == 0 && added_nested_layers == 0 {
+        // Быстрый путь для одиночного листового Quad без clip fade: сворачиваем прозрачность
+        // прямо в цвета квада без выделения offscreen render target.
+        if !has_fade && added_quads == 1 && added_other == 0 && added_nested_layers == 0 {
             self.opacity_layers.truncate(mark.opacity_layer_index);
             self.paint_operations.remove(mark.paint_op_index);
             let effective = (opacity * parent_opacity).clamp(0.0, 1.0);
@@ -309,10 +315,17 @@ impl Scene {
         let order = self.primitive_bounds.insert(barrier);
         self.opacity_layers.push(OpacityLayerOp {
             order,
-            kind: OpacityLayerKind::Pop { opacity },
+            kind: OpacityLayerKind::Pop {
+                opacity,
+                clip_bounds,
+                fade_out,
+            },
         });
-        self.paint_operations
-            .push(PaintOperation::PopOpacityLayer(opacity));
+        self.paint_operations.push(PaintOperation::PopOpacityLayer {
+            opacity,
+            clip_bounds,
+            fade_out,
+        });
     }
 
     pub fn insert_primitive(&mut self, primitive: impl Into<Primitive>) {
@@ -440,9 +453,13 @@ impl Scene {
                 PaintOperation::PushOpacityLayer => {
                     opacity_marks.push(self.push_opacity_layer());
                 }
-                PaintOperation::PopOpacityLayer(opacity) => {
+                PaintOperation::PopOpacityLayer {
+                    opacity,
+                    clip_bounds,
+                    fade_out,
+                } => {
                     if let Some(mark) = opacity_marks.pop() {
-                        self.finish_opacity_layer(mark, *opacity, 1.0);
+                        self.finish_opacity_layer(mark, *opacity, 1.0, *clip_bounds, *fade_out);
                     }
                 }
             }
@@ -479,9 +496,25 @@ impl Scene {
                 PaintOperation::PushOpacityLayer => {
                     opacity_marks.push(self.push_opacity_layer());
                 }
-                PaintOperation::PopOpacityLayer(opacity) => {
+                PaintOperation::PopOpacityLayer {
+                    opacity,
+                    clip_bounds,
+                    fade_out,
+                } => {
                     if let Some(mark) = opacity_marks.pop() {
-                        self.finish_opacity_layer(mark, *opacity, 1.0);
+                        let scaled_fade = Edges {
+                            top: fade_out.top * scale,
+                            right: fade_out.right * scale,
+                            bottom: fade_out.bottom * scale,
+                            left: fade_out.left * scale,
+                        };
+                        self.finish_opacity_layer(
+                            mark,
+                            *opacity,
+                            1.0,
+                            transform_bounds(*clip_bounds, scale, translation),
+                            scaled_fade,
+                        );
                     }
                 }
             }
@@ -498,7 +531,7 @@ impl Scene {
                 | PaintOperation::EndLayer => Some(operation.clone()),
                 PaintOperation::Primitive(_)
                 | PaintOperation::PushOpacityLayer
-                | PaintOperation::PopOpacityLayer(_) => None,
+                | PaintOperation::PopOpacityLayer { .. } => None,
             })
             .collect()
     }
@@ -555,7 +588,7 @@ impl Scene {
                 }
                 PaintOperation::Primitive(_)
                 | PaintOperation::PushOpacityLayer
-                | PaintOperation::PopOpacityLayer(_) => {
+                | PaintOperation::PopOpacityLayer { .. } => {
                     unreachable!("cached text only contains layers and sprite primitives")
                 }
             }
@@ -625,7 +658,11 @@ pub(crate) struct OpacityLayerMark {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum OpacityLayerKind {
     Push,
-    Pop { opacity: f32 },
+    Pop {
+        opacity: f32,
+        clip_bounds: Bounds<ScaledPixels>,
+        fade_out: Edges<ScaledPixels>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -661,7 +698,11 @@ pub(crate) enum PaintOperation {
     StartLayer(Bounds<ScaledPixels>),
     EndLayer,
     PushOpacityLayer,
-    PopOpacityLayer(f32),
+    PopOpacityLayer {
+        opacity: f32,
+        clip_bounds: Bounds<ScaledPixels>,
+        fade_out: Edges<ScaledPixels>,
+    },
 }
 
 #[derive(Clone)]

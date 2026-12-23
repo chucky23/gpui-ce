@@ -277,6 +277,9 @@ pub struct Style {
     /// Declarative paint-time transitions for style properties (boxed to keep `Style` compact).
     pub transitions: Option<Box<crate::Transitions>>,
 
+    /// Optional smooth edge fade-out mask around the element's clipped content.
+    pub clip_fade: Option<Box<ClipFade>>,
+
     /// The grid columns of this element
     /// Equivalent to the Tailwind `grid-cols-<number>`
     pub grid_cols: Option<u16>,
@@ -307,6 +310,30 @@ impl StyleRefinement {
     /// The grid location of this element
     pub fn grid_location_mut(&mut self) -> &mut GridLocation {
         self.grid_location.get_or_insert_default()
+    }
+}
+
+/// Smooth edge fade-out distances applied as a group alpha mask around clipped content.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ClipFade {
+    /// Top edge fade distance.
+    pub top: AbsoluteLength,
+    /// Right edge fade distance.
+    pub right: AbsoluteLength,
+    /// Bottom edge fade distance.
+    pub bottom: AbsoluteLength,
+    /// Left edge fade distance.
+    pub left: AbsoluteLength,
+}
+
+impl From<Edges<AbsoluteLength>> for ClipFade {
+    fn from(edges: Edges<AbsoluteLength>) -> Self {
+        Self {
+            top: edges.top,
+            right: edges.right,
+            bottom: edges.bottom,
+            left: edges.left,
+        }
     }
 }
 
@@ -752,7 +779,19 @@ impl Style {
             ));
         }
 
-        continuation(window, cx);
+        if let Some(clip_fade) = self.clip_fade.as_deref() {
+            let fade_out = Edges {
+                top: clip_fade.top.to_pixels(rem_size),
+                right: clip_fade.right.to_pixels(rem_size),
+                bottom: clip_fade.bottom.to_pixels(rem_size),
+                left: clip_fade.left.to_pixels(rem_size),
+            };
+            window.with_clip_fade(bounds, fade_out, 1.0, |window| {
+                continuation(window, cx);
+            });
+        } else {
+            continuation(window, cx);
+        }
 
         if self.is_border_visible() {
             let border_widths = self.border_widths.to_pixels(rem_size);
@@ -904,6 +943,7 @@ impl Default for Style {
             rotation: None,
             scale: None,
             transitions: None,
+            clip_fade: None,
             grid_rows: None,
             grid_cols: None,
             grid_location: None,
@@ -1684,6 +1724,72 @@ mod tests {
             });
             assert!(has_outer_ring, "outer ring quad missing: {quads:?}");
             assert!(has_inset_ring, "inset ring quad missing: {quads:?}");
+        });
+    }
+
+    #[crate::test]
+    fn phase2_device_pixel_snapping_aligns_edges_and_skips_transformed_quads(
+        cx: &mut crate::TestAppContext,
+    ) {
+        use crate::{
+            Context, IntoElement, ParentElement, Render, Styled, VisualTestContext, Window, div,
+        };
+
+        struct SnapView;
+        impl Render for SnapView {
+            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .size(px(200.))
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(10.3))
+                            .top(px(10.3))
+                            .w(px(20.4))
+                            .h(px(20.4))
+                            .bg(blue()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(30.7))
+                            .top(px(10.3))
+                            .w(px(20.4))
+                            .h(px(20.4))
+                            .bg(red()),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .left(px(10.3))
+                            .top(px(50.3))
+                            .w(px(20.4))
+                            .h(px(20.4))
+                            .scale(0.5)
+                            .bg(green()),
+                    )
+            }
+        }
+
+        let window = cx.add_window(|_, _| SnapView);
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        cx.update(|window, _| {
+            let quads = &window.rendered_frame.scene.quads;
+            let blue_q = quads.iter().find(|q| q.background.solid == blue()).expect("blue");
+            let red_q = quads.iter().find(|q| q.background.solid == red()).expect("red");
+            let green_q = quads.iter().find(|q| q.background.solid == green()).expect("green");
+
+            // Единичное преобразование: края привязаны к целым device pixels без зазора на стыке.
+            assert_eq!(blue_q.bounds.origin.x.0.fract(), 0.0);
+            assert_eq!(blue_q.bounds.size.width.0.fract(), 0.0);
+            assert_eq!(
+                blue_q.bounds.origin.x.0 + blue_q.bounds.size.width.0,
+                red_q.bounds.origin.x.0
+            );
+            // При `.scale(0.5)` фаза-2 отключается, сохраняя дробные координаты без джиттера.
+            assert_ne!(green_q.transformation, crate::TransformationMatrix::unit());
         });
     }
 }

@@ -2836,7 +2836,11 @@ impl MetalRenderer {
                         );
                         true
                     }
-                    crate::OpacityLayerKind::Pop { opacity } => {
+                    crate::OpacityLayerKind::Pop {
+                        opacity,
+                        clip_bounds,
+                        fade_out,
+                    } => {
                         if let Some(source_texture) = target_stack.pop() {
                             command_encoder.endEncoding();
                             let parent_target: &MtlTexture = target_stack
@@ -2851,6 +2855,33 @@ impl MetalRenderer {
                                     color_attachment.setLoadAction(MTLLoadAction::Load);
                                 },
                             );
+                            #[repr(C)]
+                            struct OpacityLayerUniforms {
+                                opacity: f32,
+                                pad: f32,
+                                viewport_origin: [f32; 2],
+                                viewport_size: [f32; 2],
+                                clip_min: [f32; 2],
+                                clip_max: [f32; 2],
+                                fade_top_right: [f32; 2],
+                                fade_bottom_left: [f32; 2],
+                            }
+                            let uniforms = OpacityLayerUniforms {
+                                opacity,
+                                pad: 0.0,
+                                viewport_origin: [viewport.origin.x.0, viewport.origin.y.0],
+                                viewport_size: [
+                                    viewport.size.width.0 as f32,
+                                    viewport.size.height.0 as f32,
+                                ],
+                                clip_min: [clip_bounds.origin.x.0, clip_bounds.origin.y.0],
+                                clip_max: [
+                                    clip_bounds.origin.x.0 + clip_bounds.size.width.0,
+                                    clip_bounds.origin.y.0 + clip_bounds.size.height.0,
+                                ],
+                                fade_top_right: [fade_out.top.0, fade_out.right.0],
+                                fade_bottom_left: [fade_out.bottom.0, fade_out.left.0],
+                            };
                             command_encoder
                                 .setRenderPipelineState(&self.opacity_layer_pipeline_state);
                             unsafe {
@@ -2860,8 +2891,8 @@ impl MetalRenderer {
                                     0,
                                 );
                                 command_encoder.setFragmentBytes_length_atIndex(
-                                    NonNull::from(&opacity).cast(),
-                                    mem::size_of_val(&opacity),
+                                    NonNull::from(&uniforms).cast(),
+                                    mem::size_of_val(&uniforms),
                                     0,
                                 );
                                 command_encoder

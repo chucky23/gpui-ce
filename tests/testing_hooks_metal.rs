@@ -460,6 +460,65 @@ mod macos_test {
                 })
                 .map_err(|err| format!("group opacity update: {err}"))??;
 
+                // Проверяем Clip fade (`clip_fade_left(20px)`): чёрный контент на белом фоне
+                // плавно уходит от белого у левого края к серому на 10 px и к чёрному на 30 px.
+                struct ClipFadeView;
+                impl Render for ClipFadeView {
+                    fn render(
+                        &mut self,
+                        _window: &mut Window,
+                        _cx: &mut Context<Self>,
+                    ) -> impl IntoElement {
+                        div().size_full().bg(gpui::rgb(0xFFFFFF)).child(
+                            div()
+                                .size(px(120.0))
+                                .clip_fade_left(px(20.0))
+                                .child(div().size_full().bg(gpui::rgb(0x000000))),
+                        )
+                    }
+                }
+
+                let fade_window = cx
+                    .open_window(
+                        WindowOptions {
+                            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                                point(px(0.0), px(0.0)),
+                                size(px(120.0), px(80.0)),
+                            ))),
+                            show: false,
+                            focus: false,
+                            ..Default::default()
+                        },
+                        |_window, cx| cx.new(|_| ClipFadeView),
+                    )
+                    .map_err(|err| format!("open clip fade window: {err}"))?;
+                let fade_any: gpui::AnyWindowHandle = fade_window.into();
+                cx.update_window(fade_any, |_, window, cx| -> Result<(), String> {
+                    let frame = window
+                        .testing_render_offscreen(
+                            cx,
+                            OffscreenRenderRequest {
+                                scale_override: Some(1.0),
+                                clear_alpha: 1.0,
+                            },
+                        )
+                        .map_err(|err| format!("render clip fade frame: {err}"))?;
+                    let px_at = |x: usize| {
+                        let off = (40 * frame.width as usize + x) * 4;
+                        frame.rgba_pixels[off]
+                    };
+                    let edge = px_at(0);
+                    let mid = px_at(10);
+                    let solid = px_at(30);
+                    if edge < 235 || !(105..=150).contains(&mid) || solid > 5 {
+                        return Err(format!(
+                            "unexpected clip fade ramp: edge={edge}, mid={mid}, solid={solid}"
+                        ));
+                    }
+                    Ok(())
+                })
+                .map_err(|err| format!("clip fade update: {err}"))??;
+
                 Ok(())
             })();
 

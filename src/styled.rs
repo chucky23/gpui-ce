@@ -940,6 +940,72 @@ pub trait Styled: Sized {
         self.transition(crate::Transition::spring(property, spring))
     }
 
+    /// Sets smooth alpha fade-out distances along all four clipped edges of this element.
+    fn clip_fade(mut self, edges: impl Into<crate::ClipFade>) -> Self {
+        self.style().clip_fade = Some(Box::new(edges.into()));
+        self
+    }
+
+    /// Sets smooth vertical fade-out along the top and bottom edges of this element.
+    fn clip_fade_y(mut self, length: impl Into<AbsoluteLength>) -> Self {
+        let length = length.into();
+        let edges = self
+            .style()
+            .clip_fade
+            .get_or_insert_with(|| Box::new(crate::ClipFade::default()));
+        edges.top = length;
+        edges.bottom = length;
+        self
+    }
+
+    /// Sets smooth horizontal fade-out along the left and right edges of this element.
+    fn clip_fade_x(mut self, length: impl Into<AbsoluteLength>) -> Self {
+        let length = length.into();
+        let edges = self
+            .style()
+            .clip_fade
+            .get_or_insert_with(|| Box::new(crate::ClipFade::default()));
+        edges.left = length;
+        edges.right = length;
+        self
+    }
+
+    /// Sets smooth fade-out along the top edge of this element.
+    fn clip_fade_top(mut self, length: impl Into<AbsoluteLength>) -> Self {
+        self.style()
+            .clip_fade
+            .get_or_insert_with(|| Box::new(crate::ClipFade::default()))
+            .top = length.into();
+        self
+    }
+
+    /// Sets smooth fade-out along the bottom edge of this element.
+    fn clip_fade_bottom(mut self, length: impl Into<AbsoluteLength>) -> Self {
+        self.style()
+            .clip_fade
+            .get_or_insert_with(|| Box::new(crate::ClipFade::default()))
+            .bottom = length.into();
+        self
+    }
+
+    /// Sets smooth fade-out along the left edge of this element.
+    fn clip_fade_left(mut self, length: impl Into<AbsoluteLength>) -> Self {
+        self.style()
+            .clip_fade
+            .get_or_insert_with(|| Box::new(crate::ClipFade::default()))
+            .left = length.into();
+        self
+    }
+
+    /// Sets smooth fade-out along the right edge of this element.
+    fn clip_fade_right(mut self, length: impl Into<AbsoluteLength>) -> Self {
+        self.style()
+            .clip_fade
+            .get_or_insert_with(|| Box::new(crate::ClipFade::default()))
+            .right = length.into();
+        self
+    }
+
     /// Sets the grid columns of this element.
     fn grid_cols(mut self, cols: u16) -> Self {
         self.style().grid_cols = Some(cols);
