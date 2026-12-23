@@ -3,12 +3,12 @@ use super::{
     BoolExt, Id, MacDisplay, NIL, NSRangeExt, NSStringExt, get_ivar, ns_string, renderer, set_ivar,
 };
 use crate::{
-    AnyWindowHandle, Bounds, Capslock, DisplayLink, ExternalPaths, FileDropEvent,
-    ForegroundExecutor, KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformInput, PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions,
-    SharedString, Size, SystemWindowTab, Timer, WindowAppearance, WindowBackgroundAppearance,
-    WindowBounds, WindowControlArea, WindowKind, WindowParams, dispatch_get_main_queue,
+    AnyWindowHandle, Bounds, Capslock, ExternalPaths, FileDropEvent, ForegroundExecutor,
+    KeyDownEvent, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
+    SystemWindowTab, Timer, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowFrameSource, WindowKind, WindowParams, dispatch_get_main_queue,
     dispatch_sys::dispatch_async_f, platform::PlatformInputHandler, point, px, size,
 };
 use block2::RcBlock;
@@ -500,7 +500,7 @@ struct MacWindowState {
     native_view: NonNull<AnyObject>,
     accessibility: std::rc::Weak<MacAccessibility>,
     blurred_view: Option<Id>,
-    display_link: Option<DisplayLink>,
+    frame_source: Option<WindowFrameSource>,
     idle_wake_link: Option<IdleWakeLink>,
     idle_wake_link_unavailable: bool,
     renderer: renderer::Renderer,
@@ -607,20 +607,24 @@ impl MacWindowState {
                 return;
             }
         }
-        let display_id = unsafe {
+        let Some(display_id) = (unsafe {
             let screen: Id = msg_send![self.native_window, screen];
             display_id_for_screen(screen)
+        }) else {
+            // AppKit может временно вернуть nil во время переконфигурации мониторов.
+            return;
         };
-        if let Some(mut display_link) =
-            DisplayLink::new(display_id, self.native_view.as_ptr() as *mut c_void, step).log_err()
-        {
-            display_link.start().log_err();
-            self.display_link = Some(display_link);
-        }
+        let data = self.native_view.as_ptr() as *mut c_void;
+        self.frame_source
+            .get_or_insert_with(|| WindowFrameSource::new(data, step))
+            .start(display_id)
+            .log_err();
     }
 
     fn stop_display_link(&mut self) {
-        self.display_link = None;
+        if let Some(frame_source) = self.frame_source.as_mut() {
+            frame_source.stop();
+        }
         if let Some(idle_wake_link) = self.idle_wake_link.as_mut() {
             idle_wake_link.pause();
         }
@@ -795,8 +799,7 @@ impl MacWindow {
             for i in 0..count {
                 let screen: Id = msg_send![screens, objectAtIndex: i];
                 let frame: NSRect = msg_send![screen, frame];
-                let display_id = display_id_for_screen(screen);
-                if display_id == display.0 {
+                if display_id_for_screen(screen) == Some(display.0) {
                     screen_frame = Some(frame);
                     target_screen = screen;
                 }
@@ -847,7 +850,7 @@ impl MacWindow {
                 native_view: NonNull::new_unchecked(native_view),
                 accessibility: Rc::downgrade(&accessibility),
                 blurred_view: None,
-                display_link: None,
+                frame_source: None,
                 idle_wake_link: None,
                 idle_wake_link_unavailable: false,
                 renderer: renderer::new_renderer(
@@ -1140,7 +1143,7 @@ impl Drop for MacWindow {
         let mut this = self.0.lock();
         this.renderer.destroy();
         let window = this.native_window;
-        this.display_link.take();
+        this.frame_source.take();
         this.idle_wake_link.take();
         unsafe {
             let _: () = msg_send![this.native_window, setDelegate: NIL];
@@ -1592,8 +1595,8 @@ impl PlatformWindow for MacWindow {
     }
 
     fn request_frame(&self) {
-        if let Some(display_link) = self.0.as_ref().lock().display_link.as_ref() {
-            display_link.request_frame();
+        if let Some(frame_source) = self.0.as_ref().lock().frame_source.as_ref() {
+            frame_source.request_frame();
         }
     }
 
@@ -1976,8 +1979,8 @@ unsafe extern "C" fn request_frame_on_main_thread_callback(context: *mut c_void)
     };
     // Остановленный DisplayLink (окно скрыто или идёт синхронный кадр) не теряет показ:
     // признак отложенного показа прочитает первый такт после запуска.
-    if let Some(display_link) = window_state.lock().display_link.as_ref() {
-        display_link.request_frame();
+    if let Some(frame_source) = window_state.lock().frame_source.as_ref() {
+        frame_source.request_frame();
     }
 }
 
@@ -2581,16 +2584,23 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: Id) {
     }
 }
 
-unsafe extern "C" fn step(view: *mut c_void) {
+extern "C" fn step(view: *mut c_void) {
     let view = view as Id;
     let window_state = unsafe { get_window_state(&*view) };
     let mut lock = window_state.lock();
+    if !lock
+        .frame_source
+        .as_ref()
+        .is_some_and(WindowFrameSource::is_running)
+    {
+        return;
+    }
 
     #[cfg(feature = "frame-trace")]
     let mut trace_display_tick = lock
-        .display_link
+        .frame_source
         .as_mut()
-        .and_then(DisplayLink::take_trace_delivery);
+        .and_then(WindowFrameSource::take_trace_delivery);
     #[cfg(feature = "frame-trace")]
     if let Some(tick) = trace_display_tick {
         crate::frame_trace::record_display_link_delivery(tick);
@@ -3011,13 +3021,19 @@ where
     }
 }
 
-unsafe fn display_id_for_screen(screen: Id) -> CGDirectDisplayID {
+unsafe fn display_id_for_screen(screen: Id) -> Option<CGDirectDisplayID> {
+    if screen.is_null() {
+        return None;
+    }
     unsafe {
         let device_description: Id = msg_send![screen, deviceDescription];
         let screen_number_key = NSString::from_str("NSScreenNumber");
         let screen_number: Id = msg_send![device_description, objectForKey: &*screen_number_key];
+        if screen_number.is_null() {
+            return None;
+        }
         let screen_number: NSUInteger = msg_send![screen_number, unsignedIntegerValue];
-        screen_number as CGDirectDisplayID
+        Some(screen_number as CGDirectDisplayID)
     }
 }
 

@@ -1,35 +1,57 @@
-use crate::{
-    dispatch_get_main_queue,
-    dispatch_sys::{
-        _dispatch_source_type_data_add, dispatch_resume, dispatch_set_context,
-        dispatch_source_cancel, dispatch_source_create, dispatch_source_merge_data,
-        dispatch_source_set_event_handler_f, dispatch_source_t, dispatch_suspend,
-    },
-};
+//! Синхронизация кадров окон macOS на основе `CVDisplayLink`.
+//!
+//! `CVDisplayLinkStop` лишь помечает поток CoreVideo на остановку и возвращает управление сразу,
+//! поэтому прямое освобождение `CVDisplayLink` или `dispatch_source` гоняется с запоздавшим
+//! обратным вызовом и приводит к падениям (`CVHWTime::reset`, `dispatch_source_merge_data`).
+//! Чтобы исключить и гонки, и утечку ресурсов на каждом скрытии/ресайзе окна, один бессмертный
+//! `CVDisplayLink` на дисплей хранится в статическом реестре, а окна подписываются на него.
+
 use anyhow::Result;
 use core_graphics::display::CGDirectDisplayID;
-use std::ffi::c_void;
-#[cfg(feature = "frame-trace")]
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use dispatch2::{
+    _dispatch_source_type_data_add, DispatchObject, DispatchQueue, DispatchRetained, DispatchSource,
+};
+use std::{
+    collections::{BTreeMap, btree_map},
+    ffi::c_void,
+    sync::{Mutex, MutexGuard, PoisonError},
+};
 use util::ResultExt;
 
-#[cfg(feature = "frame-trace")]
-struct DisplayLinkCallbackState {
-    frame_requests: dispatch_source_t,
-    display_id: CGDirectDisplayID,
-    snapshot_version: AtomicU64,
-    latest_callback_host_time: AtomicU64,
-    latest_current_host_time: AtomicU64,
-    latest_output_host_time: AtomicU64,
-    latest_video_refresh_period: AtomicU64,
-    latest_video_time_scale: AtomicU64,
-    latest_rate_scalar_bits: AtomicU64,
-    latest_current_valid: AtomicBool,
-    latest_output_valid: AtomicBool,
-    latest_refresh_valid: AtomicBool,
-    latest_tick_sequence_id: AtomicU64,
-    callback_count: AtomicU64,
+// Используем `std::sync::Mutex` намеренно: на macOS он опирается на `os_unfair_lock` с наследованием
+// приоритета, что предотвращает инверсию между высокоприоритетным потоком CoreVideo и главным потоком.
+static REGISTRY: Mutex<Registry> = Mutex::new(Registry::new());
+
+struct Registry {
+    displays: BTreeMap<CGDirectDisplayID, DisplayEntry>,
+    next_subscriber_id: u64,
 }
+
+impl Registry {
+    const fn new() -> Self {
+        Self {
+            displays: BTreeMap::new(),
+            next_subscriber_id: 0,
+        }
+    }
+}
+
+struct DisplayEntry {
+    link: sys::DisplayLink,
+    running: bool,
+    subscribers: Vec<(SubscriberId, DispatchRetained<DispatchSource>)>,
+    #[cfg(feature = "frame-trace")]
+    callback_count: u64,
+    #[cfg(feature = "frame-trace")]
+    latest_trace: Option<DisplayLinkTraceSnapshot>,
+}
+
+// SAFETY: `sys::DisplayLink` и `DispatchRetained<DispatchSource>` — потокобезопасные дескрипторы
+// CoreVideo и GCD со счётчиком ссылок, все изменения записи сериализованы мьютексом `REGISTRY`.
+unsafe impl Send for DisplayEntry {}
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+struct SubscriberId(u64);
 
 #[cfg(feature = "frame-trace")]
 #[derive(Clone, Copy)]
@@ -54,7 +76,7 @@ fn frame_trace_delivery(
     last_delivered_callback_count: u64,
     main_queue_delivery_time_ns: u64,
 ) -> Option<crate::frame_trace::FrameTraceDisplayTick> {
-    if snapshot.callback_count == last_delivered_callback_count {
+    if snapshot.callback_count <= last_delivered_callback_count {
         return None;
     }
     let refresh_period_ns = snapshot
@@ -94,270 +116,296 @@ fn frame_trace_delivery(
     })
 }
 
-pub struct DisplayLink {
-    display_link: Option<sys::DisplayLink>,
-    frame_requests: dispatch_source_t,
+fn lock_registry() -> MutexGuard<'static, Registry> {
+    // Паника внутри `extern "C"` обратного вызова CoreVideo аварийно завершает процесс,
+    // а инварианты карты сохраняются и после отравления мьютекса.
+    REGISTRY.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn debug_assert_main_thread() {
+    #[cfg(debug_assertions)]
+    {
+        use objc2_foundation::NSThread;
+        let is_main_thread = NSThread::isMainThread_class();
+        debug_assert!(
+            is_main_thread,
+            "мутации реестра DisplayLink должны выполняться на главном потоке"
+        );
+    }
+}
+
+unsafe extern "C" fn display_link_output_callback(
+    _display_link_out: *mut sys::CVDisplayLink,
+    _current_time: *const sys::CVTimeStamp,
+    _output_time: *const sys::CVTimeStamp,
+    _flags_in: i64,
+    _flags_out: *mut i64,
+    display_id: *mut c_void,
+) -> i32 {
+    let display_id = display_id as usize as CGDirectDisplayID;
+
     #[cfg(feature = "frame-trace")]
-    callback_state: &'static DisplayLinkCallbackState,
+    let raw_timing = unsafe {
+        let current_time = _current_time.as_ref();
+        let output_time = _output_time.as_ref();
+        // SAFETY: mach_absolute_time не имеет предусловий.
+        let callback_host_time = mach2::mach_time::mach_absolute_time();
+        let current_valid =
+            current_time.is_some_and(|time| time.flags & sys::kCVTimeStampHostTimeValid != 0);
+        let output_valid =
+            output_time.is_some_and(|time| time.flags & sys::kCVTimeStampHostTimeValid != 0);
+        let refresh_valid = output_time.is_some_and(|time| {
+            time.flags & sys::kCVTimeStampVideoRefreshPeriodValid != 0
+                && time.flags & sys::kCVTimeStampRateScalarValid != 0
+                && time.video_refresh_period > 0
+                && time.video_time_scale > 0
+                && time.rate_scalar.is_finite()
+                && time.rate_scalar > 0.0
+        });
+        (
+            callback_host_time,
+            current_time.map_or(0, |time| time.host_time),
+            output_time.map_or(0, |time| time.host_time),
+            output_time.map_or(0, |time| time.video_refresh_period),
+            output_time.map_or(0, |time| time.video_time_scale),
+            output_time.map_or(0.0, |time| time.rate_scalar),
+            current_valid,
+            output_valid,
+            refresh_valid,
+        )
+    };
+
+    let mut registry = lock_registry();
+    if let Some(entry) = registry.displays.get_mut(&display_id) {
+        if entry.subscribers.is_empty() {
+            return 0;
+        }
+        #[cfg(feature = "frame-trace")]
+        {
+            entry.callback_count += 1;
+            let (
+                callback_host_time,
+                current_host_time_raw,
+                output_host_time_raw,
+                video_refresh_period,
+                video_time_scale,
+                rate_scalar,
+                current_valid,
+                output_valid,
+                refresh_valid,
+            ) = raw_timing;
+            entry.latest_trace = Some(DisplayLinkTraceSnapshot {
+                callback_host_time,
+                current_host_time_raw,
+                output_host_time_raw,
+                video_refresh_period,
+                video_time_scale,
+                rate_scalar,
+                current_valid,
+                output_valid,
+                refresh_valid,
+                sequence: crate::frame_trace::next_display_tick_sequence_id(),
+                callback_count: entry.callback_count,
+            });
+        }
+        for (_, frame_requests) in &entry.subscribers {
+            frame_requests.merge_data(1);
+        }
+    }
+    0
+}
+
+struct Subscription {
+    subscriber_id: SubscriberId,
+    #[cfg(feature = "frame-trace")]
+    initial_callback_count: u64,
+}
+
+fn subscribe(
+    display_id: CGDirectDisplayID,
+    frame_requests: DispatchRetained<DispatchSource>,
+) -> Result<Subscription> {
+    debug_assert_main_thread();
+
+    let needs_link = !lock_registry().displays.contains_key(&display_id);
+    let new_link = if needs_link {
+        // Вызовы CoreVideo выполняем вне блокировки `REGISTRY`, чтобы избежать взаимной блокировки
+        // с внутренними мьютексами `CVDisplayLink`, которые могут удерживаться в его IO-потоке.
+        Some(unsafe {
+            sys::DisplayLink::new(
+                display_id,
+                display_link_output_callback,
+                display_id as usize as *mut c_void,
+            )?
+        })
+    } else {
+        None
+    };
+
+    let (subscription, link_to_start) = {
+        let mut registry = lock_registry();
+        let registry = &mut *registry;
+        let subscriber_id = SubscriberId(registry.next_subscriber_id);
+        registry.next_subscriber_id += 1;
+        let entry = match (registry.displays.entry(display_id), new_link) {
+            // Незапущенный `new_link` не имеет IO-потока, поэтому его освобождение безопасно.
+            (btree_map::Entry::Occupied(entry), _) => entry.into_mut(),
+            (btree_map::Entry::Vacant(vacant), Some(link)) => vacant.insert(DisplayEntry {
+                link,
+                running: false,
+                subscribers: Vec::new(),
+                #[cfg(feature = "frame-trace")]
+                callback_count: 0,
+                #[cfg(feature = "frame-trace")]
+                latest_trace: None,
+            }),
+            (btree_map::Entry::Vacant(_), None) => {
+                anyhow::bail!("display link registry entry vanished for display {display_id}");
+            }
+        };
+        entry.subscribers.push((subscriber_id, frame_requests));
+        #[cfg(feature = "frame-trace")]
+        let initial_callback_count = entry.callback_count;
+        let link_to_start = if entry.running {
+            None
+        } else {
+            entry.running = true;
+            Some(entry.link.clone())
+        };
+        (
+            Subscription {
+                subscriber_id,
+                #[cfg(feature = "frame-trace")]
+                initial_callback_count,
+            },
+            link_to_start,
+        )
+    };
+
+    if let Some(mut link) = link_to_start
+        && let Err(error) = unsafe { link.start() }
+    {
+        let mut registry = lock_registry();
+        if let Some(entry) = registry.displays.get_mut(&display_id) {
+            entry
+                .subscribers
+                .retain(|(id, _)| *id != subscription.subscriber_id);
+            if entry.subscribers.is_empty() {
+                entry.running = false;
+            }
+        }
+        return Err(error);
+    }
+
+    Ok(subscription)
+}
+
+fn unsubscribe(display_id: CGDirectDisplayID, subscriber_id: SubscriberId) {
+    debug_assert_main_thread();
+
+    let link_to_stop = {
+        let mut registry = lock_registry();
+        let Some(entry) = registry.displays.get_mut(&display_id) else {
+            return;
+        };
+        entry.subscribers.retain(|(id, _)| *id != subscriber_id);
+        if entry.subscribers.is_empty() && entry.running {
+            entry.running = false;
+            Some(entry.link.clone())
+        } else {
+            None
+        }
+    };
+
+    if let Some(mut link) = link_to_stop {
+        unsafe { link.stop().log_err() };
+    }
+}
+
+pub struct WindowFrameSource {
+    frame_requests: DispatchRetained<DispatchSource>,
+    registration: Option<(CGDirectDisplayID, SubscriberId)>,
     #[cfg(feature = "frame-trace")]
     last_delivered_callback_count: u64,
 }
 
-impl DisplayLink {
-    pub fn new(
-        display_id: CGDirectDisplayID,
-        data: *mut c_void,
-        callback: unsafe extern "C" fn(*mut c_void),
-    ) -> Result<DisplayLink> {
-        unsafe extern "C" fn display_link_callback(
-            _display_link_out: *mut sys::CVDisplayLink,
-            _current_time: *const sys::CVTimeStamp,
-            _output_time: *const sys::CVTimeStamp,
-            _flags_in: i64,
-            _flags_out: *mut i64,
-            frame_requests: *mut c_void,
-        ) -> i32 {
-            unsafe {
-                #[cfg(feature = "frame-trace")]
-                let frame_requests = {
-                    let state = &*(frame_requests as *const DisplayLinkCallbackState);
-                    let current_time = _current_time.as_ref();
-                    let output_time = _output_time.as_ref();
-                    // SAFETY: mach_absolute_time has no preconditions.
-                    let callback_host_time = mach2::mach_time::mach_absolute_time();
-                    let current_valid = current_time
-                        .is_some_and(|time| time.flags & sys::kCVTimeStampHostTimeValid != 0);
-                    let output_valid = output_time
-                        .is_some_and(|time| time.flags & sys::kCVTimeStampHostTimeValid != 0);
-                    let refresh_valid = output_time.is_some_and(|time| {
-                        time.flags & sys::kCVTimeStampVideoRefreshPeriodValid != 0
-                            && time.flags & sys::kCVTimeStampRateScalarValid != 0
-                            && time.video_refresh_period > 0
-                            && time.video_time_scale > 0
-                            && time.rate_scalar.is_finite()
-                            && time.rate_scalar > 0.0
-                    });
-                    // CoreVideo invokes one DisplayLink's output callback serially. This
-                    // single-writer seqlock publishes a coherent payload to the main thread.
-                    state.snapshot_version.fetch_add(1, Ordering::SeqCst);
-                    state
-                        .latest_callback_host_time
-                        .store(callback_host_time, Ordering::SeqCst);
-                    state.latest_current_host_time.store(
-                        current_time.map_or(0, |time| time.host_time),
-                        Ordering::SeqCst,
-                    );
-                    state.latest_output_host_time.store(
-                        output_time.map_or(0, |time| time.host_time),
-                        Ordering::SeqCst,
-                    );
-                    state.latest_video_refresh_period.store(
-                        output_time.map_or(0, |time| time.video_refresh_period as u64),
-                        Ordering::SeqCst,
-                    );
-                    state.latest_video_time_scale.store(
-                        output_time.map_or(0, |time| time.video_time_scale as u64),
-                        Ordering::SeqCst,
-                    );
-                    state.latest_rate_scalar_bits.store(
-                        output_time.map_or(0, |time| time.rate_scalar.to_bits()),
-                        Ordering::SeqCst,
-                    );
-                    state
-                        .latest_current_valid
-                        .store(current_valid, Ordering::SeqCst);
-                    state
-                        .latest_output_valid
-                        .store(output_valid, Ordering::SeqCst);
-                    state
-                        .latest_refresh_valid
-                        .store(refresh_valid, Ordering::SeqCst);
-                    state.latest_tick_sequence_id.store(
-                        crate::frame_trace::next_display_tick_sequence_id(),
-                        Ordering::SeqCst,
-                    );
-                    state.callback_count.fetch_add(1, Ordering::SeqCst);
-                    state.snapshot_version.fetch_add(1, Ordering::SeqCst);
-                    state.frame_requests
-                };
-                #[cfg(not(feature = "frame-trace"))]
-                let frame_requests = frame_requests as dispatch_source_t;
-                dispatch_source_merge_data(frame_requests, 1);
-                0
-            }
-        }
-
-        unsafe {
-            let frame_requests = dispatch_source_create(
-                &_dispatch_source_type_data_add,
+impl WindowFrameSource {
+    pub fn new(data: *mut c_void, callback: extern "C" fn(*mut c_void)) -> Self {
+        let frame_requests = unsafe {
+            let frame_requests = DispatchSource::new(
+                &raw const _dispatch_source_type_data_add as *mut _,
                 0,
                 0,
-                dispatch_get_main_queue(),
+                Some(DispatchQueue::main()),
             );
-            dispatch_set_context(
-                crate::dispatch_sys::dispatch_object_t {
-                    _ds: frame_requests,
-                },
-                data,
-            );
-            dispatch_source_set_event_handler_f(frame_requests, Some(callback));
-
+            frame_requests.set_context(data);
+            frame_requests.set_event_handler_f(callback);
+            // Источник нужно активировать до возможного Drop: уничтожение приостановленного
+            // `dispatch_source` приводит к неопределённому поведению в libdispatch.
+            frame_requests.resume();
+            frame_requests
+        };
+        Self {
+            frame_requests,
+            registration: None,
             #[cfg(feature = "frame-trace")]
-            // DisplayLink itself is intentionally leaked on drop because CoreVideo may still
-            // access it from its worker thread. Its callback context must have the same lifetime.
-            let callback_state = Box::leak(Box::new(DisplayLinkCallbackState {
-                frame_requests,
-                display_id,
-                snapshot_version: AtomicU64::new(0),
-                latest_callback_host_time: AtomicU64::new(0),
-                latest_current_host_time: AtomicU64::new(0),
-                latest_output_host_time: AtomicU64::new(0),
-                latest_video_refresh_period: AtomicU64::new(0),
-                latest_video_time_scale: AtomicU64::new(0),
-                latest_rate_scalar_bits: AtomicU64::new(0),
-                latest_current_valid: AtomicBool::new(false),
-                latest_output_valid: AtomicBool::new(false),
-                latest_refresh_valid: AtomicBool::new(false),
-                latest_tick_sequence_id: AtomicU64::new(0),
-                callback_count: AtomicU64::new(0),
-            }));
-            #[cfg(feature = "frame-trace")]
-            let display_link_context = callback_state as *const _ as *mut c_void;
-            #[cfg(not(feature = "frame-trace"))]
-            let display_link_context = frame_requests as *mut c_void;
-
-            let display_link =
-                sys::DisplayLink::new(display_id, display_link_callback, display_link_context)?;
-
-            Ok(Self {
-                display_link: Some(display_link),
-                frame_requests,
-                #[cfg(feature = "frame-trace")]
-                callback_state,
-                #[cfg(feature = "frame-trace")]
-                last_delivered_callback_count: 0,
-            })
+            last_delivered_callback_count: 0,
         }
     }
 
-    pub fn start(&mut self) -> Result<()> {
-        unsafe {
-            dispatch_resume(crate::dispatch_sys::dispatch_object_t {
-                _ds: self.frame_requests,
-            });
-            self.display_link.as_mut().unwrap().start()?;
+    pub fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
+        self.stop();
+        let subscription = subscribe(display_id, self.frame_requests.clone())?;
+        self.registration = Some((display_id, subscription.subscriber_id));
+        #[cfg(feature = "frame-trace")]
+        {
+            self.last_delivered_callback_count = subscription.initial_callback_count;
         }
         Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        if let Some((display_id, subscriber_id)) = self.registration.take() {
+            unsubscribe(display_id, subscriber_id);
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.registration.is_some()
     }
 
     pub fn request_frame(&self) {
-        unsafe {
-            dispatch_source_merge_data(self.frame_requests, 1);
+        if self.registration.is_some() {
+            self.frame_requests.merge_data(1);
         }
-    }
-
-    pub fn stop(&mut self) -> Result<()> {
-        unsafe {
-            dispatch_suspend(crate::dispatch_sys::dispatch_object_t {
-                _ds: self.frame_requests,
-            });
-            self.display_link.as_mut().unwrap().stop()?;
-        }
-        Ok(())
     }
 
     #[cfg(feature = "frame-trace")]
     pub(crate) fn take_trace_delivery(
         &mut self,
     ) -> Option<crate::frame_trace::FrameTraceDisplayTick> {
-        let version_before = self.callback_state.snapshot_version.load(Ordering::SeqCst);
-        if version_before & 1 != 0 {
-            return None;
-        }
-        let callback_host_time = self
-            .callback_state
-            .latest_callback_host_time
-            .load(Ordering::SeqCst);
-        let current_host_time_raw = self
-            .callback_state
-            .latest_current_host_time
-            .load(Ordering::SeqCst);
-        let output_host_time_raw = self
-            .callback_state
-            .latest_output_host_time
-            .load(Ordering::SeqCst);
-        let video_refresh_period = self
-            .callback_state
-            .latest_video_refresh_period
-            .load(Ordering::SeqCst) as i64;
-        let video_time_scale = self
-            .callback_state
-            .latest_video_time_scale
-            .load(Ordering::SeqCst) as i32;
-        let rate_scalar = f64::from_bits(
-            self.callback_state
-                .latest_rate_scalar_bits
-                .load(Ordering::SeqCst),
-        );
-        let current_valid = self
-            .callback_state
-            .latest_current_valid
-            .load(Ordering::SeqCst);
-        let output_valid = self
-            .callback_state
-            .latest_output_valid
-            .load(Ordering::SeqCst);
-        let refresh_valid = self
-            .callback_state
-            .latest_refresh_valid
-            .load(Ordering::SeqCst);
-        let sequence = self
-            .callback_state
-            .latest_tick_sequence_id
-            .load(Ordering::SeqCst);
-        let callback_count = self.callback_state.callback_count.load(Ordering::SeqCst);
-        let version_after = self.callback_state.snapshot_version.load(Ordering::SeqCst);
-        if version_before != version_after {
-            return None;
-        }
-        let snapshot = DisplayLinkTraceSnapshot {
-            callback_host_time,
-            current_host_time_raw,
-            output_host_time_raw,
-            video_refresh_period,
-            video_time_scale,
-            rate_scalar,
-            current_valid,
-            output_valid,
-            refresh_valid,
-            sequence,
-            callback_count,
-        };
+        let (display_id, _) = self.registration?;
+        let snapshot = lock_registry()
+            .displays
+            .get(&display_id)
+            .and_then(|entry| entry.latest_trace)?;
         let tick = frame_trace_delivery(
-            self.callback_state.display_id,
+            display_id,
             snapshot,
             self.last_delivered_callback_count,
             crate::frame_trace::monotonic_time_ns(),
         )?;
-        self.last_delivered_callback_count = callback_count;
+        self.last_delivered_callback_count = snapshot.callback_count;
         Some(tick)
     }
 }
 
-impl Drop for DisplayLink {
+impl Drop for WindowFrameSource {
     fn drop(&mut self) {
-        self.stop().log_err();
-        // We see occasional segfaults on the CVDisplayLink thread.
-        //
-        // It seems possible that this happens because CVDisplayLinkRelease releases the CVDisplayLink
-        // on the main thread immediately, but the background thread that CVDisplayLink uses for timers
-        // is still accessing it.
-        //
-        // We might also want to upgrade to CADisplayLink, but that requires dropping old macOS support.
-        std::mem::forget(self.display_link.take());
-        unsafe {
-            dispatch_source_cancel(self.frame_requests);
-        }
+        self.stop();
+        // После отписки IO-поток больше не видит источник, а отмена гарантирует, что обработчик
+        // не вызовется с указателем на уже освобождаемый `native_view`.
+        self.frame_requests.cancel();
     }
 }
 
@@ -390,6 +438,13 @@ mod frame_trace_tests {
         assert_eq!(tick.main_queue_delivery_time_ns, 50);
         assert_eq!(tick.refresh_period_ns, 16_666_667);
         assert!(frame_trace_delivery(7, snapshot(4), 4, 51).is_none());
+    }
+
+    #[test]
+    fn frame_trace_delivery_ignores_ticks_recorded_before_subscription_baseline() {
+        assert!(frame_trace_delivery(7, snapshot(500), 500, 51).is_none());
+        let tick = frame_trace_delivery(7, snapshot(501), 500, 52).unwrap();
+        assert_eq!(tick.coalesced_count, 1);
     }
 
     #[test]
