@@ -1056,15 +1056,19 @@ impl Element for EditableText {
     ) -> Self::PrepaintState {
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        let (display_text, placeholder, multi_line, marked_range) = {
+        let (focus_handle, display_text, placeholder, multi_line, marked_range) = {
             let state = self.state.read(cx);
             (
+                state.focus_handle.clone(),
                 state.display_text(),
                 state.placeholder.clone(),
                 state.multi_line,
                 state.marked_range.clone(),
             )
         };
+        // Связываем focus_handle с собственным dispatch-узлом элемента, чтобы
+        // `window.on_key_event` в `paint` получал клавиатурные события фокуса.
+        window.set_focus_handle(&focus_handle, cx);
 
         let mut text_style = window.text_style();
         text_style.refine(&style.text);
@@ -1567,5 +1571,68 @@ mod tests {
                 assert!(hit_idx <= 2);
             });
         });
+    }
+
+    #[crate::test]
+    fn editable_text_receives_keyboard_events_for_focus_handle(cx: &mut TestAppContext) {
+        let state = cx.new(|cx| EditableTextState::multi_line(cx));
+        let state_clone = state.clone();
+        let window = cx.add_window(move |_, _| EditableTestView { state: state_clone });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        state.update(&mut cx, |input, cx| {
+            input.set_text("line1\nline2", cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            state.read(cx).focus_handle(cx).focus(window);
+        });
+        cx.run_until_parked();
+
+        // Перемещение курсора вверх на первую строку, затем выделение всего и удаление.
+        cx.simulate_keystrokes("up");
+        let caret_after_up = state.read_with(&cx, |input, _| input.cursor_offset());
+        assert!(
+            caret_after_up < "line1\n".len(),
+            "курсор должен перейти на первую строку, получено {caret_after_up}"
+        );
+
+        cx.simulate_keystrokes("cmd-a backspace");
+        assert_eq!(state.read_with(&cx, |input, _| input.text().to_owned()), "");
+    }
+
+    #[crate::test]
+    fn refine_merge_text_preserves_font_fields_on_hover_color() {
+        use crate::{FontWeight, Style, StyleRefinement, TextStyleRefinement, hsla};
+
+        let mut base = Style::default();
+        let mut initial = StyleRefinement::default();
+        initial.text = Some(TextStyleRefinement {
+            font_size: Some(px(11.).into()),
+            font_family: Some("SF Mono".into()),
+            font_weight: Some(FontWeight::MEDIUM),
+            line_height: Some(px(16.).into()),
+            color: Some(hsla(0., 0., 0.6, 1.)),
+            ..Default::default()
+        });
+        base.refine_merge_text(&initial);
+
+        let mut hover = StyleRefinement::default();
+        hover.text = Some(TextStyleRefinement {
+            color: Some(hsla(0., 0., 0.9, 1.)),
+            ..Default::default()
+        });
+        base.refine_merge_text(&hover);
+
+        assert_eq!(base.text.font_size, Some(px(11.).into()));
+        assert_eq!(
+            base.text.font_family.as_ref().map(SharedString::as_ref),
+            Some("SF Mono")
+        );
+        assert_eq!(base.text.font_weight, Some(FontWeight::MEDIUM));
+        assert_eq!(base.text.line_height, Some(px(16.).into()));
+        assert_eq!(base.text.color, Some(hsla(0., 0., 0.9, 1.)));
     }
 }

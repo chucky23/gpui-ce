@@ -661,6 +661,17 @@ impl Hash for HighlightStyle {
 }
 
 impl Style {
+    /// Applies `refinement` onto `self`, merging `TextStyleRefinement` fields instead of replacing
+    /// the entire `self.text` block when the refinement specifies only a subset (such as hover color).
+    pub fn refine_merge_text(&mut self, refinement: &StyleRefinement) {
+        let mut merged_text = self.text.clone();
+        self.refine(refinement);
+        if let Some(next_text) = &refinement.text {
+            merged_text.refine(next_text);
+            self.text = merged_text;
+        }
+    }
+
     /// Returns true if the style is visible and the background is opaque.
     pub fn has_opaque_background(&self) -> bool {
         self.background

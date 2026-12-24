@@ -3395,20 +3395,20 @@ impl Interactivity {
             if let Some(in_focus_style) = self.in_focus_style.as_ref()
                 && focus_handle.within_focused(window, cx)
             {
-                style.refine(in_focus_style);
+                style.refine_merge_text(in_focus_style);
             }
 
             if let Some(focus_style) = self.focus_style.as_ref()
                 && focus_handle.is_focused(window)
             {
-                style.refine(focus_style);
+                style.refine_merge_text(focus_style);
             }
 
             if let Some(focus_visible_style) = self.focus_visible_style.as_ref()
                 && focus_handle.is_focused(window)
                 && window.last_input_was_keyboard()
             {
-                style.refine(focus_visible_style);
+                style.refine_merge_text(focus_visible_style);
             }
         }
 
@@ -3428,7 +3428,7 @@ impl Interactivity {
                             hover_state.group = group_hovered;
                         }
                         if group_hovered {
-                            style.refine(&group_hover.style);
+                            style.refine_merge_text(&group_hover.style);
                         }
                     }
 
@@ -3438,7 +3438,7 @@ impl Interactivity {
                             hover_state.element = element_hovered;
                         }
                         if element_hovered {
-                            style.refine(hover_style);
+                            style.refine_merge_text(hover_style);
                         }
                     }
                 } else if let Some(hover_state) = element_state
@@ -3449,12 +3449,12 @@ impl Interactivity {
                     if hover_state.group
                         && let Some(group_hover) = self.group_hover_style.as_ref()
                     {
-                        style.refine(&group_hover.style);
+                        style.refine_merge_text(&group_hover.style);
                     }
                     if hover_state.element
                         && let Some(hover_style) = self.hover_style.as_ref()
                     {
-                        style.refine(hover_style);
+                        style.refine_merge_text(hover_style);
                     }
                 }
             }
@@ -3473,7 +3473,7 @@ impl Interactivity {
                                 && *state_type == drag.value.as_ref().type_id()
                                 && group_hitbox_id.is_hovered(window)
                             {
-                                style.refine(&group_drag_style.style);
+                                style.refine_merge_text(&group_drag_style.style);
                             }
                         }
 
@@ -3481,7 +3481,7 @@ impl Interactivity {
                             if *state_type == drag.value.as_ref().type_id()
                                 && hitbox.is_hovered(window)
                             {
-                                style.refine(&build_drag_over_style(
+                                style.refine_merge_text(&build_drag_over_style(
                                     drag.value.as_ref(),
                                     window,
                                     cx,
@@ -3503,17 +3503,17 @@ impl Interactivity {
                 if clicked_state.group
                     && let Some(group) = self.group_active_style.as_ref()
                 {
-                    style.refine(&group.style)
+                    style.refine_merge_text(&group.style)
                 }
 
                 if let Some(active_style) = self.active_style.as_ref()
                     && clicked_state.element
                 {
-                    style.refine(active_style)
+                    style.refine_merge_text(active_style)
                 }
             }
         } else if let Some(disabled_style) = self.disabled_style.as_ref() {
-            style.refine(disabled_style);
+            style.refine_merge_text(disabled_style);
         }
 
         style
