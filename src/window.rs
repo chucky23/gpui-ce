@@ -790,14 +790,24 @@ pub(crate) struct Frame {
     pub(crate) cursor_styles: Vec<CursorStyleRequest>,
     #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
     pub(crate) debug_bounds: FxHashMap<String, Bounds<Pixels>>,
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    debug_bounds_log: Vec<(String, Bounds<Pixels>)>,
     #[cfg(feature = "testing-hooks")]
     pub(crate) testing_debug_bounds: FxHashMap<String, TestingDebugBounds>,
     #[cfg(feature = "testing-hooks")]
+    testing_debug_bounds_log: Vec<(String, TestingDebugBounds)>,
+    #[cfg(feature = "testing-hooks")]
     pub(crate) testing_hitbox_ids: FxHashMap<HitboxId, String>,
+    #[cfg(feature = "testing-hooks")]
+    testing_hitbox_ids_log: Vec<(HitboxId, String)>,
     #[cfg(feature = "testing-hooks")]
     pub(crate) testing_node_hitboxes: FxHashMap<String, HitboxId>,
     #[cfg(feature = "testing-hooks")]
+    testing_node_hitboxes_log: Vec<(String, HitboxId)>,
+    #[cfg(feature = "testing-hooks")]
     pub(crate) testing_focus_ids: FxHashMap<FocusId, String>,
+    #[cfg(feature = "testing-hooks")]
+    testing_focus_ids_log: Vec<(FocusId, String)>,
     #[cfg(feature = "testing-hooks")]
     pub(crate) testing_active_animations: Vec<(String, bool)>,
     #[cfg(any(feature = "inspector", debug_assertions))]
@@ -887,6 +897,18 @@ pub(crate) struct PaintIndex {
     tab_handle_index: usize,
     semantic_index: usize,
     line_layout_index: LineLayoutIndex,
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    debug_bounds_index: usize,
+    #[cfg(feature = "testing-hooks")]
+    testing_debug_bounds_index: usize,
+    #[cfg(feature = "testing-hooks")]
+    testing_hitbox_ids_index: usize,
+    #[cfg(feature = "testing-hooks")]
+    testing_node_hitboxes_index: usize,
+    #[cfg(feature = "testing-hooks")]
+    testing_focus_ids_index: usize,
+    #[cfg(feature = "testing-hooks")]
+    testing_active_animations_index: usize,
 }
 
 impl Frame {
@@ -909,14 +931,24 @@ impl Frame {
 
             #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
             debug_bounds: FxHashMap::default(),
+            #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+            debug_bounds_log: Vec::new(),
             #[cfg(feature = "testing-hooks")]
             testing_debug_bounds: FxHashMap::default(),
             #[cfg(feature = "testing-hooks")]
+            testing_debug_bounds_log: Vec::new(),
+            #[cfg(feature = "testing-hooks")]
             testing_hitbox_ids: FxHashMap::default(),
+            #[cfg(feature = "testing-hooks")]
+            testing_hitbox_ids_log: Vec::new(),
             #[cfg(feature = "testing-hooks")]
             testing_node_hitboxes: FxHashMap::default(),
             #[cfg(feature = "testing-hooks")]
+            testing_node_hitboxes_log: Vec::new(),
+            #[cfg(feature = "testing-hooks")]
             testing_focus_ids: FxHashMap::default(),
+            #[cfg(feature = "testing-hooks")]
+            testing_focus_ids_log: Vec::new(),
             #[cfg(feature = "testing-hooks")]
             testing_active_animations: Vec::new(),
 
@@ -946,13 +978,20 @@ impl Frame {
         self.focus = None;
 
         #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
-        self.debug_bounds.clear();
+        {
+            self.debug_bounds.clear();
+            self.debug_bounds_log.clear();
+        }
         #[cfg(feature = "testing-hooks")]
         {
             self.testing_debug_bounds.clear();
+            self.testing_debug_bounds_log.clear();
             self.testing_hitbox_ids.clear();
+            self.testing_hitbox_ids_log.clear();
             self.testing_node_hitboxes.clear();
+            self.testing_node_hitboxes_log.clear();
             self.testing_focus_ids.clear();
+            self.testing_focus_ids_log.clear();
             self.testing_active_animations.clear();
         }
 
@@ -961,6 +1000,40 @@ impl Frame {
             self.next_inspector_instance_ids.clear();
             self.inspector_hitboxes.clear();
         }
+    }
+
+    #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+    pub(crate) fn record_debug_bounds(&mut self, selector: String, bounds: Bounds<Pixels>) {
+        self.debug_bounds_log.push((selector.clone(), bounds));
+        self.debug_bounds.insert(selector, bounds);
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    pub(crate) fn record_testing_debug_bounds(
+        &mut self,
+        selector: String,
+        entry: TestingDebugBounds,
+    ) {
+        self.testing_debug_bounds_log
+            .push((selector.clone(), entry));
+        self.testing_debug_bounds.insert(selector, entry);
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    pub(crate) fn record_testing_hitbox(&mut self, hitbox_id: HitboxId, stable_id: String) {
+        self.testing_hitbox_ids_log
+            .push((hitbox_id, stable_id.clone()));
+        self.testing_hitbox_ids.insert(hitbox_id, stable_id.clone());
+        self.testing_node_hitboxes_log
+            .push((stable_id.clone(), hitbox_id));
+        self.testing_node_hitboxes.insert(stable_id, hitbox_id);
+    }
+
+    #[cfg(feature = "testing-hooks")]
+    pub(crate) fn record_testing_focus_id(&mut self, focus_id: FocusId, stable_id: String) {
+        self.testing_focus_ids_log
+            .push((focus_id, stable_id.clone()));
+        self.testing_focus_ids.insert(focus_id, stable_id);
     }
 
     pub(crate) fn cursor_style(&self, window: &Window) -> Option<CursorStyle> {
@@ -3256,6 +3329,18 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             semantic_index: self.next_frame.semantic_paint.len(),
             line_layout_index: self.text_system.layout_index(),
+            #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+            debug_bounds_index: self.next_frame.debug_bounds_log.len(),
+            #[cfg(feature = "testing-hooks")]
+            testing_debug_bounds_index: self.next_frame.testing_debug_bounds_log.len(),
+            #[cfg(feature = "testing-hooks")]
+            testing_hitbox_ids_index: self.next_frame.testing_hitbox_ids_log.len(),
+            #[cfg(feature = "testing-hooks")]
+            testing_node_hitboxes_index: self.next_frame.testing_node_hitboxes_log.len(),
+            #[cfg(feature = "testing-hooks")]
+            testing_focus_ids_index: self.next_frame.testing_focus_ids_log.len(),
+            #[cfg(feature = "testing-hooks")]
+            testing_active_animations_index: self.next_frame.testing_active_animations.len(),
         }
     }
 
@@ -3292,6 +3377,55 @@ impl Window {
             &self.rendered_frame.tab_stops.insertion_history
                 [range.start.tab_handle_index..range.end.tab_handle_index],
         );
+
+        #[cfg(any(test, feature = "test-support", feature = "testing-hooks"))]
+        for (selector, bounds) in &self.rendered_frame.debug_bounds_log
+            [range.start.debug_bounds_index..range.end.debug_bounds_index]
+        {
+            self.next_frame
+                .record_debug_bounds(selector.clone(), *bounds);
+        }
+        #[cfg(feature = "testing-hooks")]
+        {
+            for (selector, entry) in &self.rendered_frame.testing_debug_bounds_log
+                [range.start.testing_debug_bounds_index..range.end.testing_debug_bounds_index]
+            {
+                self.next_frame
+                    .record_testing_debug_bounds(selector.clone(), *entry);
+            }
+            for (hitbox_id, stable_id) in &self.rendered_frame.testing_hitbox_ids_log
+                [range.start.testing_hitbox_ids_index..range.end.testing_hitbox_ids_index]
+            {
+                self.next_frame
+                    .testing_hitbox_ids_log
+                    .push((*hitbox_id, stable_id.clone()));
+                self.next_frame
+                    .testing_hitbox_ids
+                    .insert(*hitbox_id, stable_id.clone());
+            }
+            for (stable_id, hitbox_id) in &self.rendered_frame.testing_node_hitboxes_log
+                [range.start.testing_node_hitboxes_index..range.end.testing_node_hitboxes_index]
+            {
+                self.next_frame
+                    .testing_node_hitboxes_log
+                    .push((stable_id.clone(), *hitbox_id));
+                self.next_frame
+                    .testing_node_hitboxes
+                    .insert(stable_id.clone(), *hitbox_id);
+            }
+            for (focus_id, stable_id) in &self.rendered_frame.testing_focus_ids_log
+                [range.start.testing_focus_ids_index..range.end.testing_focus_ids_index]
+            {
+                self.next_frame
+                    .record_testing_focus_id(*focus_id, stable_id.clone());
+            }
+            self.next_frame.testing_active_animations.extend_from_slice(
+                &self.rendered_frame.testing_active_animations[range
+                    .start
+                    .testing_active_animations_index
+                    ..range.end.testing_active_animations_index],
+            );
+        }
 
         self.text_system
             .reuse_layouts(range.start.line_layout_index..range.end.line_layout_index);
@@ -8805,5 +8939,116 @@ mod tests {
         cx.update(|window, _| {
             assert_eq!(window.captured_hitbox(), None);
         });
+    }
+
+    #[gpui::test]
+    fn cached_view_reuses_debug_bounds_and_testing_maps(cx: &mut TestAppContext) {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        struct Inner {
+            renders: Arc<AtomicUsize>,
+            focus_handle: FocusHandle,
+        }
+
+        impl Render for Inner {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.renders.fetch_add(1, Ordering::SeqCst);
+                div()
+                    .id("cached-inner-hit")
+                    .w(px(120.))
+                    .h(px(40.))
+                    .track_focus(&self.focus_handle)
+                    .debug_selector(|| "cached.inner.target".to_string())
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {})
+            }
+        }
+
+        struct Outer {
+            inner: Entity<Inner>,
+            tick: usize,
+        }
+
+        impl Render for Outer {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div()
+                    .debug_selector(|| "cached.outer.root".to_string())
+                    .child(format!("tick-{}", self.tick))
+                    .child(
+                        AnyView::from(self.inner.clone()).cached(crate::StyleRefinement::default()),
+                    )
+            }
+        }
+
+        let renders = Arc::new(AtomicUsize::new(0));
+        let renders_for_view = renders.clone();
+        let (outer, cx) = cx.add_window_view(|_, cx| {
+            let inner = cx.new(|cx| Inner {
+                renders: renders_for_view,
+                focus_handle: cx.focus_handle(),
+            });
+            Outer { inner, tick: 0 }
+        });
+
+        let expected = cx
+            .debug_bounds("cached.inner.target")
+            .expect("first frame must record cached inner debug_bounds");
+        assert!(!expected.is_empty());
+        assert_eq!(renders.load(Ordering::SeqCst), 1);
+
+        for tick in 1..=3 {
+            outer.update(cx, |view, cx| {
+                view.tick = tick;
+                cx.notify();
+            });
+            let _ = cx.update(|window, cx| window.draw(cx));
+            assert_eq!(
+                renders.load(Ordering::SeqCst),
+                1,
+                "clean inner view must reuse cached paint on tick {tick}"
+            );
+            assert_eq!(cx.debug_bounds("cached.inner.target"), Some(expected));
+            assert!(cx.debug_bounds("cached.outer.root").is_some());
+            #[cfg(feature = "testing-hooks")]
+            cx.update(|window, _| {
+                assert!(
+                    window
+                        .rendered_frame
+                        .testing_debug_bounds
+                        .contains_key("cached.inner.target")
+                );
+                let hitbox_id = window
+                    .rendered_frame
+                    .testing_node_hitboxes
+                    .get("cached.inner.target")
+                    .copied()
+                    .expect("cached node hitbox must be replayed");
+                assert_eq!(
+                    window
+                        .rendered_frame
+                        .testing_hitbox_ids
+                        .get(&hitbox_id)
+                        .map(String::as_str),
+                    Some("cached.inner.target")
+                );
+                assert!(
+                    window
+                        .rendered_frame
+                        .testing_focus_ids
+                        .values()
+                        .any(|id| id == "cached.inner.target")
+                );
+            });
+        }
     }
 }

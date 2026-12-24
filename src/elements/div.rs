@@ -2320,8 +2320,7 @@ impl Interactivity {
                 if let Some(debug_selector) = &self.debug_selector {
                     window
                         .next_frame
-                        .debug_bounds
-                        .insert(debug_selector.clone(), bounds);
+                        .record_debug_bounds(debug_selector.clone(), bounds);
                 }
 
                 #[cfg(feature = "testing-hooks")]
@@ -2333,12 +2332,7 @@ impl Interactivity {
                     if let Some(stable_id) = stable_id {
                         window
                             .next_frame
-                            .testing_hitbox_ids
-                            .insert(hitbox.id, stable_id.clone());
-                        window
-                            .next_frame
-                            .testing_node_hitboxes
-                            .insert(stable_id, hitbox.id);
+                            .record_testing_hitbox(hitbox.id, stable_id);
                     }
                 }
 
@@ -2347,7 +2341,7 @@ impl Interactivity {
                 if style.visibility == Visibility::Hidden {
                     #[cfg(feature = "testing-hooks")]
                     if let Some(debug_selector) = &self.debug_selector {
-                        window.next_frame.testing_debug_bounds.insert(
+                        window.next_frame.record_testing_debug_bounds(
                             debug_selector.clone(),
                             crate::window::TestingDebugBounds {
                                 bounds: Bounds::default(),
@@ -2452,7 +2446,7 @@ impl Interactivity {
                         #[cfg(feature = "testing-hooks")]
                         if let Some(debug_selector) = &self.debug_selector {
                             let (visible_bounds, raw_bounds, clipped) = testing_bounds_info;
-                            window.next_frame.testing_debug_bounds.insert(
+                            window.next_frame.record_testing_debug_bounds(
                                 debug_selector.clone(),
                                 crate::window::TestingDebugBounds {
                                     bounds: visible_bounds,
@@ -2476,10 +2470,10 @@ impl Interactivity {
                                                         global_id.map(|id| format!("{id:?}"))
                                                     })
                                                 {
-                                                    window
-                                                        .next_frame
-                                                        .testing_focus_ids
-                                                        .insert(focus_handle.id, stable_id);
+                                                    window.next_frame.record_testing_focus_id(
+                                                        focus_handle.id,
+                                                        stable_id,
+                                                    );
                                                 }
                                                 if self.suppress_descendant_tab_stops {
                                                     window
