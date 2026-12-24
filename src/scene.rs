@@ -235,10 +235,10 @@ impl Scene {
             paint_op_index: self.paint_operations.len(),
             opacity_layer_index: self.opacity_layers.len(),
             quads_len: self.quads.len(),
+            monochrome_sprites_len: self.monochrome_sprites.len(),
             other_primitives_count: self.shadows.len()
                 + self.paths.len()
                 + self.underlines.len()
-                + self.monochrome_sprites.len()
                 + self.polychrome_sprites.len()
                 + self.surfaces.len()
                 + self.raster_tiles.len(),
@@ -264,10 +264,13 @@ impl Scene {
             || fade_out.bottom.0 > 0.0
             || fade_out.left.0 > 0.0;
         let added_quads = self.quads.len().saturating_sub(mark.quads_len);
+        let added_monochrome_sprites = self
+            .monochrome_sprites
+            .len()
+            .saturating_sub(mark.monochrome_sprites_len);
         let other_now = self.shadows.len()
             + self.paths.len()
             + self.underlines.len()
-            + self.monochrome_sprites.len()
             + self.polychrome_sprites.len()
             + self.surfaces.len()
             + self.raster_tiles.len();
@@ -277,7 +280,11 @@ impl Scene {
             .len()
             .saturating_sub(mark.opacity_layer_index + 1);
 
-        if added_quads == 0 && added_other == 0 && added_nested_layers == 0 {
+        if added_quads == 0
+            && added_monochrome_sprites == 0
+            && added_other == 0
+            && added_nested_layers == 0
+        {
             self.opacity_layers.truncate(mark.opacity_layer_index);
             self.paint_operations.remove(mark.paint_op_index);
             return;
@@ -285,7 +292,12 @@ impl Scene {
 
         // Быстрый путь для одиночного листового Quad без clip fade: сворачиваем прозрачность
         // прямо в цвета квада без выделения offscreen render target.
-        if !has_fade && added_quads == 1 && added_other == 0 && added_nested_layers == 0 {
+        if !has_fade
+            && added_quads == 1
+            && added_monochrome_sprites == 0
+            && added_other == 0
+            && added_nested_layers == 0
+        {
             self.opacity_layers.truncate(mark.opacity_layer_index);
             self.paint_operations.remove(mark.paint_op_index);
             let effective = (opacity * parent_opacity).clamp(0.0, 1.0);
@@ -303,6 +315,30 @@ impl Scene {
                 if let PaintOperation::Primitive(Primitive::Quad(quad)) = operation {
                     apply_quad_opacity(quad);
                     break;
+                }
+            }
+            return;
+        }
+
+        // Быстрый путь для непересекающихся одноцветных спрайтов (строка текста, иконка):
+        // умножение альфы цвета математически равно offscreen-композитингу, но не переключает
+        // render pass Metal на полноэкранную текстуру.
+        if !has_fade
+            && added_quads == 0
+            && added_monochrome_sprites > 0
+            && added_other == 0
+            && added_nested_layers == 0
+            && monochrome_sprites_disjoint(&self.monochrome_sprites[mark.monochrome_sprites_len..])
+        {
+            self.opacity_layers.truncate(mark.opacity_layer_index);
+            self.paint_operations.remove(mark.paint_op_index);
+            let effective = (opacity * parent_opacity).clamp(0.0, 1.0);
+            for sprite in &mut self.monochrome_sprites[mark.monochrome_sprites_len..] {
+                sprite.color.a *= effective;
+            }
+            for operation in &mut self.paint_operations[mark.paint_op_index..] {
+                if let PaintOperation::Primitive(Primitive::MonochromeSprite(sprite)) = operation {
+                    sprite.color.a *= effective;
                 }
             }
             return;
@@ -652,7 +688,38 @@ pub(crate) struct OpacityLayerMark {
     paint_op_index: usize,
     opacity_layer_index: usize,
     quads_len: usize,
+    monochrome_sprites_len: usize,
     other_primitives_count: usize,
+}
+
+fn monochrome_sprites_disjoint(sprites: &[MonochromeSprite]) -> bool {
+    if sprites.len() <= 1 {
+        return true;
+    }
+    if sprites.len() > 256 {
+        return false;
+    }
+    let mut bounds: smallvec::SmallVec<[Bounds<ScaledPixels>; 32]> = sprites
+        .iter()
+        .map(|sprite| sprite.transformation.bounding_box(&sprite.bounds))
+        .collect();
+    bounds.sort_unstable_by(|a, b| a.origin.x.0.total_cmp(&b.origin.x.0));
+    for (index, left) in bounds.iter().enumerate() {
+        let left_max_x = left.origin.x.0 + left.size.width.0;
+        let left_min_y = left.origin.y.0;
+        let left_max_y = left_min_y + left.size.height.0;
+        for right in &bounds[index + 1..] {
+            if right.origin.x.0 >= left_max_x {
+                break;
+            }
+            let right_min_y = right.origin.y.0;
+            let right_max_y = right_min_y + right.size.height.0;
+            if left_min_y < right_max_y && right_min_y < left_max_y {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -2205,5 +2272,71 @@ mod tests {
             tick.output_host_time_raw
         );
         assert_eq!(event.flags & tick.flags, tick.flags);
+    }
+
+    fn test_mono_sprite(x: f32, y: f32, w: f32, h: f32, alpha: f32) -> MonochromeSprite {
+        MonochromeSprite {
+            order: 0,
+            pad: 0,
+            bounds: Bounds {
+                origin: point(ScaledPixels(x), ScaledPixels(y)),
+                size: Size {
+                    width: ScaledPixels(w),
+                    height: ScaledPixels(h),
+                },
+            },
+            content_mask: ContentMask {
+                bounds: Bounds {
+                    origin: point(ScaledPixels(0.0), ScaledPixels(0.0)),
+                    size: Size {
+                        width: ScaledPixels(1000.0),
+                        height: ScaledPixels(1000.0),
+                    },
+                },
+            },
+            color: Hsla {
+                h: 0.0,
+                s: 0.0,
+                l: 1.0,
+                a: alpha,
+            },
+            tile: AtlasTile {
+                texture_id: AtlasTextureId {
+                    index: 0,
+                    kind: crate::AtlasTextureKind::Monochrome,
+                },
+                tile_id: crate::TileId(0),
+                padding: 0,
+                bounds: Bounds::default(),
+            },
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    #[test]
+    fn opacity_layer_folds_disjoint_monochrome_sprites_without_offscreen_pass() {
+        let mut scene = Scene::default();
+        let mark = scene.push_opacity_layer();
+        scene.insert_primitive(test_mono_sprite(10.0, 10.0, 8.0, 12.0, 0.8));
+        scene.insert_primitive(test_mono_sprite(18.0, 10.0, 8.0, 12.0, 1.0));
+        scene.finish_opacity_layer(mark, 0.5, 1.0, Bounds::default(), Edges::default());
+
+        assert!(scene.opacity_layers.is_empty());
+        assert_eq!(scene.monochrome_sprites.len(), 2);
+        assert!((scene.monochrome_sprites[0].color.a - 0.4).abs() < 1e-6);
+        assert!((scene.monochrome_sprites[1].color.a - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn opacity_layer_keeps_offscreen_pass_for_overlapping_monochrome_sprites() {
+        let mut scene = Scene::default();
+        let mark = scene.push_opacity_layer();
+        scene.insert_primitive(test_mono_sprite(10.0, 10.0, 12.0, 12.0, 1.0));
+        scene.insert_primitive(test_mono_sprite(16.0, 12.0, 12.0, 12.0, 1.0));
+        scene.finish_opacity_layer(mark, 0.5, 1.0, Bounds::default(), Edges::default());
+
+        assert_eq!(scene.opacity_layers.len(), 2);
+        assert!((scene.monochrome_sprites[0].color.a - 1.0).abs() < 1e-6);
+        assert!((scene.monochrome_sprites[1].color.a - 1.0).abs() < 1e-6);
     }
 }
