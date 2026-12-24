@@ -137,7 +137,14 @@ impl Element for Svg {
             window,
             cx,
             |style, window, cx| {
-                let Some(color) = style.text.color else {
+                // Наследуем цвет из родительского `div().text_color(...)` (в том числе
+                // интерполированный через `transition_colors`), не подменяя явный `.text_color()`.
+                let inherited_color = window
+                    .text_style_stack
+                    .iter()
+                    .rev()
+                    .find_map(|refinement| refinement.color);
+                let Some(color) = style.text.color.or(inherited_color) else {
                     return;
                 };
                 let transformation = self
@@ -290,5 +297,85 @@ impl Asset for SvgAsset {
             let bytes = Arc::from(bytes);
             Ok(bytes)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        Context, Hsla, ParentElement, Render, TestAppContext, VisualTestContext, div, hsla,
+    };
+
+    const MINIMAL_SVG: &[u8] =
+        br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#;
+
+    struct InheritedSvgView {
+        parent_color: Option<Hsla>,
+        explicit_color: Option<Hsla>,
+    }
+
+    impl Render for InheritedSvgView {
+        fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            let mut icon = svg().data(MINIMAL_SVG).size(px(16.));
+            if let Some(color) = self.explicit_color {
+                icon = icon.text_color(color);
+            }
+            let mut container = div().size(px(32.));
+            if let Some(color) = self.parent_color {
+                container = container.text_color(color);
+            }
+            container.child(icon)
+        }
+    }
+
+    #[crate::test]
+    fn svg_inherits_color_from_parent_text_style_unless_explicit(cx: &mut TestAppContext) {
+        let parent = hsla(0.3, 0.8, 0.5, 1.0);
+        let explicit = hsla(0.8, 0.9, 0.4, 1.0);
+
+        let inherited_window = cx.add_window(move |_, _| InheritedSvgView {
+            parent_color: Some(parent),
+            explicit_color: None,
+        });
+        let mut inherited_vcx = VisualTestContext::from_window(inherited_window.into(), cx);
+        inherited_vcx.run_until_parked();
+        inherited_vcx.update(|window, _| {
+            let sprites = &window.rendered_frame.scene.monochrome_sprites;
+            assert_eq!(
+                sprites.len(),
+                1,
+                "дочерний svg() должен наследовать text_color от родительского div"
+            );
+            assert_eq!(sprites[0].color, parent);
+        });
+
+        let explicit_window = cx.add_window(move |_, _| InheritedSvgView {
+            parent_color: Some(parent),
+            explicit_color: Some(explicit),
+        });
+        let mut explicit_vcx = VisualTestContext::from_window(explicit_window.into(), cx);
+        explicit_vcx.run_until_parked();
+        explicit_vcx.update(|window, _| {
+            let sprites = &window.rendered_frame.scene.monochrome_sprites;
+            assert_eq!(sprites.len(), 1);
+            assert_eq!(
+                sprites[0].color, explicit,
+                "явный .text_color() на svg() должен иметь приоритет над родительским стилем"
+            );
+        });
+
+        let unset_window = cx.add_window(|_, _| InheritedSvgView {
+            parent_color: None,
+            explicit_color: None,
+        });
+        let mut unset_vcx = VisualTestContext::from_window(unset_window.into(), cx);
+        unset_vcx.run_until_parked();
+        unset_vcx.update(|window, _| {
+            assert!(
+                window.rendered_frame.scene.monochrome_sprites.is_empty(),
+                "без text_color на родителе и на самом svg() значок не должен рисоваться"
+            );
+        });
     }
 }
