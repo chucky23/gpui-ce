@@ -1479,15 +1479,22 @@ impl Window {
             move |request_frame_options| {
                 #[cfg(feature = "frame-trace")]
                 frame_trace_display_tick.set(request_frame_options.trace_display_tick);
+                if !matches!(cx.update(|cx| cx.windows.contains_key(handle.id)), Ok(true)) {
+                    return;
+                }
                 let next_frame_callbacks = next_frame_callbacks.take();
                 if !next_frame_callbacks.is_empty() {
-                    handle
+                    let removed = handle
                         .update(&mut cx, |_, window, cx| {
                             for callback in next_frame_callbacks {
                                 callback(window, cx);
                             }
+                            window.removed
                         })
                         .log_err();
+                    if removed != Some(false) {
+                        return;
+                    }
                 }
 
                 // Keep presenting the current scene for 1 extra second since the
@@ -1509,7 +1516,7 @@ impl Window {
 
                 if invalidator.is_dirty() || request_frame_options.force_render {
                     last_presented_at = Instant::now();
-                    measure("frame duration", || {
+                    let removed = measure("frame duration", || {
                         handle
                             .update(&mut cx, |_, window, cx| {
                                 if request_frame_options.force_render {
@@ -1519,14 +1526,24 @@ impl Window {
                                 window.present();
                                 // drop the arena elements after present to reduce latency
                                 arena_clear_needed.clear();
+                                window.removed
                             })
-                            .log_err();
-                    })
+                            .log_err()
+                    });
+                    if removed != Some(false) {
+                        return;
+                    }
                 } else if needs_present {
                     last_presented_at = Instant::now();
-                    handle
-                        .update(&mut cx, |_, window, _| window.present())
+                    let removed = handle
+                        .update(&mut cx, |_, window, _| {
+                            window.present();
+                            window.removed
+                        })
                         .log_err();
+                    if removed != Some(false) {
+                        return;
+                    }
                 }
 
                 handle

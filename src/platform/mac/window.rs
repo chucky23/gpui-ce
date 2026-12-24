@@ -3103,10 +3103,12 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: I
                 callback(Default::default());
 
                 let mut lock = window_state.lock();
-                lock.request_frame_callback = Some(callback);
-                #[cfg(not(feature = "macos-blade"))]
-                lock.renderer.set_presents_with_transaction(false);
-                lock.start_display_link();
+                if !lock.closed.load(Ordering::Acquire) {
+                    lock.request_frame_callback = Some(callback);
+                    #[cfg(not(feature = "macos-blade"))]
+                    lock.renderer.set_presents_with_transaction(false);
+                    lock.start_display_link();
+                }
             }
         } else {
             lock.activated_least_once = true;
@@ -3148,6 +3150,8 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             lock.closed.store(true, Ordering::Release);
+            lock.stop_display_link();
+            lock.request_frame_callback = None;
             (
                 lock.close_callback.take(),
                 lock.simple_fullscreen_state.take(),
@@ -3219,10 +3223,12 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: Id) {
         callback(Default::default());
 
         let mut lock = window_state.lock();
-        lock.request_frame_callback = Some(callback);
-        #[cfg(not(feature = "macos-blade"))]
-        lock.renderer.set_presents_with_transaction(false);
-        lock.start_display_link();
+        if !lock.closed.load(Ordering::Acquire) {
+            lock.request_frame_callback = Some(callback);
+            #[cfg(not(feature = "macos-blade"))]
+            lock.renderer.set_presents_with_transaction(false);
+            lock.start_display_link();
+        }
     }
 }
 
@@ -3308,7 +3314,10 @@ extern "C" fn step(view: *mut c_void) {
             presentation_would_block,
             ..Default::default()
         });
-        window_state.lock().request_frame_callback = Some(callback);
+        let mut lock = window_state.lock();
+        if !lock.closed.load(Ordering::Acquire) {
+            lock.request_frame_callback = Some(callback);
+        }
     }
 }
 
