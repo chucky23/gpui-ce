@@ -932,11 +932,7 @@ pub trait Styled: Sized {
     }
 
     /// Transitions `property` using analytical [`crate::Spring`] physics.
-    fn transition_spring(
-        self,
-        property: crate::TransitionProperty,
-        spring: crate::Spring,
-    ) -> Self {
+    fn transition_spring(self, property: crate::TransitionProperty, spring: crate::Spring) -> Self {
         self.transition(crate::Transition::spring(property, spring))
     }
 

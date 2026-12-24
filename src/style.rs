@@ -339,7 +339,9 @@ impl From<Edges<AbsoluteLength>> for ClipFade {
 
 /// Style configuration for an outer or inset Tailwind-style ring rendered as a hollow quad
 /// without affecting flexbox layout.
-#[derive(Refineable, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(
+    Refineable, Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema,
+)]
 #[refineable(Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct RingStyle {
     /// Stroke width of the ring.
@@ -1697,7 +1699,11 @@ mod tests {
 
         struct RingView;
         impl Render for RingView {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 div().size(px(200.)).p(px(20.)).child(
                     div()
                         .id("ringed")
@@ -1748,7 +1754,11 @@ mod tests {
 
         struct SnapView;
         impl Render for SnapView {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 div()
                     .size(px(200.))
                     .child(
@@ -1788,9 +1798,18 @@ mod tests {
 
         cx.update(|window, _| {
             let quads = &window.rendered_frame.scene.quads;
-            let blue_q = quads.iter().find(|q| q.background.solid == blue()).expect("blue");
-            let red_q = quads.iter().find(|q| q.background.solid == red()).expect("red");
-            let green_q = quads.iter().find(|q| q.background.solid == green()).expect("green");
+            let blue_q = quads
+                .iter()
+                .find(|q| q.background.solid == blue())
+                .expect("blue");
+            let red_q = quads
+                .iter()
+                .find(|q| q.background.solid == red())
+                .expect("red");
+            let green_q = quads
+                .iter()
+                .find(|q| q.background.solid == green())
+                .expect("green");
 
             // Единичное преобразование: края привязаны к целым device pixels без зазора на стыке.
             assert_eq!(blue_q.bounds.origin.x.0.fract(), 0.0);

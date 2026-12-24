@@ -2372,9 +2372,7 @@ impl Interactivity {
                     let transition_state = element_state
                         .transition_state
                         .get_or_insert_with(Default::default);
-                    let active = transition_state
-                        .borrow_mut()
-                        .apply(&mut style, window, cx);
+                    let active = transition_state.borrow_mut().apply(&mut style, window, cx);
                     if active {
                         window.request_animation_frame();
                         #[cfg(feature = "testing-hooks")]
@@ -4338,10 +4336,26 @@ mod tests {
         cx.run_until_parked();
 
         // Начинаем drag из drag-source (0..50, 0..50) и отпускаем над inner-drop-rejects (0..120, 50..170).
-        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, Default::default());
-        cx.simulate_mouse_move(point(px(20.), px(20.)), MouseButton::Left, Default::default());
-        cx.simulate_mouse_move(point(px(40.), px(80.)), MouseButton::Left, Default::default());
-        cx.simulate_mouse_up(point(px(40.), px(80.)), MouseButton::Left, Default::default());
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(20.), px(20.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(40.), px(80.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.simulate_mouse_up(
+            point(px(40.), px(80.)),
+            MouseButton::Left,
+            Default::default(),
+        );
         cx.run_until_parked();
 
         assert!(!inner_dropped.get());
@@ -4360,7 +4374,11 @@ mod tests {
         }
 
         impl Render for ScrollView {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 div()
                     .flex()
                     .size(px(200.))
@@ -4442,7 +4460,11 @@ mod tests {
         }
 
         impl Render for LifecycleView {
-            fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
                 let entered = self.entered.clone();
                 let left = self.left.clone();
                 let cancelled = self.cancelled.clone();
@@ -4492,10 +4514,26 @@ mod tests {
         cx.run_until_parked();
 
         // Старт drag из (10, 10) -> вход в zone (40, 80) -> выход из zone (160, 80) -> Escape.
-        cx.simulate_mouse_down(point(px(10.), px(10.)), MouseButton::Left, Default::default());
-        cx.simulate_mouse_move(point(px(20.), px(20.)), MouseButton::Left, Default::default());
-        cx.simulate_mouse_move(point(px(40.), px(80.)), MouseButton::Left, Default::default());
-        cx.simulate_mouse_move(point(px(160.), px(80.)), MouseButton::Left, Default::default());
+        cx.simulate_mouse_down(
+            point(px(10.), px(10.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(20.), px(20.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(40.), px(80.)),
+            MouseButton::Left,
+            Default::default(),
+        );
+        cx.simulate_mouse_move(
+            point(px(160.), px(80.)),
+            MouseButton::Left,
+            Default::default(),
+        );
         cx.simulate_keystrokes("escape");
         cx.run_until_parked();
 

@@ -572,7 +572,9 @@ impl ColorChannel {
                     channel.active = false;
                     return (target_hsla, false);
                 }
-                timing.sample(elapsed.as_secs_f32() / duration_secs).clamp(0.0, 1.0)
+                timing
+                    .sample(elapsed.as_secs_f32() / duration_secs)
+                    .clamp(0.0, 1.0)
             }
         };
 
@@ -626,12 +628,7 @@ pub(crate) struct StyleTransitionState {
 impl StyleTransitionState {
     /// Applies any active transitions in `style.transitions` to `style`, returning `true`
     /// while at least one property is still animating.
-    pub(crate) fn apply(
-        &mut self,
-        style: &mut Style,
-        window: &Window,
-        cx: &App,
-    ) -> bool {
+    pub(crate) fn apply(&mut self, style: &mut Style, window: &Window, cx: &App) -> bool {
         let Some(transitions) = style.transitions.as_deref() else {
             return false;
         };

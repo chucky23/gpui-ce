@@ -900,7 +900,9 @@ impl Platform for MacPlatform {
         }
 
         let Some(center_class) = objc2::runtime::AnyClass::get(c"UNUserNotificationCenter") else {
-            return Task::ready(Err(anyhow!("UNUserNotificationCenter class is unavailable")));
+            return Task::ready(Err(anyhow!(
+                "UNUserNotificationCenter class is unavailable"
+            )));
         };
 
         let (done_tx, done_rx) = oneshot::channel();
@@ -938,7 +940,10 @@ impl Platform for MacPlatform {
             .spawn(async { crate::Flatten::flatten(done_rx.await.map_err(|e| anyhow!(e))) })
     }
 
-    fn send_system_notification(&self, notification: crate::SystemNotification) -> Task<Result<()>> {
+    fn send_system_notification(
+        &self,
+        notification: crate::SystemNotification,
+    ) -> Task<Result<()>> {
         if let Err(err) = ensure_macos_app_bundle() {
             return Task::ready(Err(err));
         }

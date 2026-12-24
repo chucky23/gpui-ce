@@ -2621,7 +2621,10 @@ impl MetalRenderer {
         })
     }
 
-    fn acquire_opacity_target(&mut self, viewport_size: Size<DevicePixels>) -> Retained<MtlTexture> {
+    fn acquire_opacity_target(
+        &mut self,
+        viewport_size: Size<DevicePixels>,
+    ) -> Retained<MtlTexture> {
         if self.opacity_target_pool_size != Some(viewport_size) {
             self.opacity_target_pool.clear();
             self.opacity_target_pool_size = Some(viewport_size);
@@ -4119,7 +4122,7 @@ impl MetalRenderer {
                     buffer_contents,
                     SurfaceBounds {
                         bounds: surface.bounds,
-                        content_mask: surface.content_mask.clone(),
+                        content_mask: surface.content_mask,
                     },
                 );
 
@@ -4177,7 +4180,7 @@ impl MetalRenderer {
                     destination,
                     RasterTileBounds {
                         bounds: tile.bounds,
-                        content_mask: tile.content_mask.clone(),
+                        content_mask: tile.content_mask,
                         texture_size: size(
                             DevicePixels(texture.allocation.texture.width() as i32),
                             DevicePixels(texture.allocation.texture.height() as i32),

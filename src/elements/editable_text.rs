@@ -114,7 +114,11 @@ impl EditableTextState {
     }
 
     /// Sets the placeholder text displayed when empty.
-    pub fn set_placeholder(&mut self, placeholder: impl Into<SharedString>, cx: &mut Context<Self>) {
+    pub fn set_placeholder(
+        &mut self,
+        placeholder: impl Into<SharedString>,
+        cx: &mut Context<Self>,
+    ) {
         self.placeholder = placeholder.into();
         cx.notify();
     }
@@ -352,10 +356,7 @@ impl EditableTextState {
 
     fn offset_to_utf16(&self, offset_utf8: usize) -> usize {
         let offset_utf8 = self.clamp_to_char_boundary(offset_utf8);
-        self.text[..offset_utf8]
-            .chars()
-            .map(char::len_utf16)
-            .sum()
+        self.text[..offset_utf8].chars().map(char::len_utf16).sum()
     }
 
     fn range_to_utf16(&self, range: &Range<usize>) -> Range<usize> {
@@ -425,7 +426,8 @@ impl EditableTextState {
             let block_height = layout.line_height * visual_rows as f32;
             let is_last = line_ix + 1 == layout.lines.len();
             if local.y < y_cursor + block_height || is_last {
-                let rel_y = (local.y - y_cursor).clamp(px(0.), (block_height - px(0.5)).max(px(0.)));
+                let rel_y =
+                    (local.y - y_cursor).clamp(px(0.), (block_height - px(0.5)).max(px(0.)));
                 let local_in_line = point(local.x, rel_y);
                 let idx_in_line = match wrapped_line
                     .closest_index_for_position(local_in_line, layout.line_height)
@@ -441,7 +443,10 @@ impl EditableTextState {
         self.text.len()
     }
 
-    fn position_for_logical_offset(&self, logical_offset: usize) -> Option<(Point<Pixels>, Pixels)> {
+    fn position_for_logical_offset(
+        &self,
+        logical_offset: usize,
+    ) -> Option<(Point<Pixels>, Pixels)> {
         let layout = self.last_layout.as_ref()?;
         if layout.lines.is_empty() {
             return Some((Point::default(), layout.line_height));
@@ -456,7 +461,9 @@ impl EditableTextState {
             let line_end = line_start + wrapped_line.len();
             let is_last = line_ix + 1 == layout.lines.len();
             if display_offset <= line_end || is_last {
-                let local_idx = display_offset.saturating_sub(line_start).min(wrapped_line.len());
+                let local_idx = display_offset
+                    .saturating_sub(line_start)
+                    .min(wrapped_line.len());
                 let pos = wrapped_line
                     .position_for_index(local_idx, layout.line_height)
                     .unwrap_or_default();
@@ -928,10 +935,7 @@ fn sanitize_single_line(text: &str) -> String {
 }
 
 /// Constructs a headless [`EditableText`] element bound to `state`.
-pub fn editable_text(
-    id: impl Into<ElementId>,
-    state: Entity<EditableTextState>,
-) -> EditableText {
+pub fn editable_text(id: impl Into<ElementId>, state: Entity<EditableTextState>) -> EditableText {
     EditableText {
         id: id.into(),
         state,
@@ -1103,7 +1107,9 @@ impl Element for EditableText {
             }
         } else if let Some(marked) = marked_range {
             let state = self.state.read(cx);
-            let m_start = state.logical_to_display_offset(marked.start).min(shown_text.len());
+            let m_start = state
+                .logical_to_display_offset(marked.start)
+                .min(shown_text.len());
             let m_end = state
                 .logical_to_display_offset(marked.end)
                 .clamp(m_start, shown_text.len());
@@ -1226,74 +1232,72 @@ impl Element for EditableText {
         }
 
         // Регистрируем AccessKit-узел с поддержкой `Action::Focus` и `Action::SetValue`.
-        let semantic = if window.should_build_accessibility_tree()
-            && style.display != crate::Display::None
-        {
-            let role = if multi_line {
-                accesskit::Role::MultilineTextInput
-            } else {
-                accesskit::Role::TextInput
-            };
-            let mut node = accesskit::Node::new(role);
-            if mask_char.is_none() {
-                node.set_value(raw_value);
-            }
-            if !placeholder.is_empty() {
-                node.set_placeholder(placeholder.to_string());
-            }
-            if read_only {
-                node.set_read_only();
-            }
-            if disabled {
-                node.set_disabled();
-            } else {
-                node.add_action(accesskit::Action::Focus);
-                if !read_only {
-                    node.add_action(accesskit::Action::SetValue);
+        let semantic =
+            if window.should_build_accessibility_tree() && style.display != crate::Display::None {
+                let role = if multi_line {
+                    accesskit::Role::MultilineTextInput
+                } else {
+                    accesskit::Role::TextInput
+                };
+                let mut node = accesskit::Node::new(role);
+                if mask_char.is_none() {
+                    node.set_value(raw_value);
                 }
-            }
-            let action_handler: Option<crate::accessibility::ActionCallback> = if !disabled
-                && !read_only
-            {
-                let state = self.state.clone();
-                Some(std::rc::Rc::new(move |request, _window, cx| {
-                    if request.action == accesskit::Action::SetValue
-                        && let Some(accesskit::ActionData::Value(value)) = &request.data
-                    {
-                        state.update(cx, |state, cx| {
-                            state.set_text(value.as_ref(), cx);
-                        });
+                if !placeholder.is_empty() {
+                    node.set_placeholder(placeholder.to_string());
+                }
+                if read_only {
+                    node.set_read_only();
+                }
+                if disabled {
+                    node.set_disabled();
+                } else {
+                    node.add_action(accesskit::Action::Focus);
+                    if !read_only {
+                        node.add_action(accesskit::Action::SetValue);
                     }
-                }))
-            } else {
-                None
-            };
-            #[cfg(feature = "testing-hooks")]
-            let testing_bounds_info = crate::window::testing_compute_node_bounds(
-                &window.content_mask(),
-                bounds,
-                window.element_transform(),
-                window.scale_factor(),
-            );
-            window.begin_semantic_element(
-                global_id,
-                node,
-                bounds,
-                Some(focus_handle.clone()),
-                action_handler,
+                }
+                let action_handler: Option<crate::accessibility::ActionCallback> =
+                    if !disabled && !read_only {
+                        let state = self.state.clone();
+                        Some(std::rc::Rc::new(move |request, _window, cx| {
+                            if request.action == accesskit::Action::SetValue
+                                && let Some(accesskit::ActionData::Value(value)) = &request.data
+                            {
+                                state.update(cx, |state, cx| {
+                                    state.set_text(value.as_ref(), cx);
+                                });
+                            }
+                        }))
+                    } else {
+                        None
+                    };
                 #[cfg(feature = "testing-hooks")]
-                crate::accessibility::TestingSemanticMeta {
-                    selector: None,
-                    hitbox_id: Some(prepaint.hitbox.id),
-                    bounds: testing_bounds_info.0,
-                    raw_bounds: testing_bounds_info.1,
-                    clipped: testing_bounds_info.2,
-                },
-            );
-            true
-        } else {
-            false
-        };
+                let testing_bounds_info = crate::window::testing_compute_node_bounds(
+                    &window.content_mask(),
+                    bounds,
+                    window.element_transform(),
+                    window.scale_factor(),
+                );
+                window.begin_semantic_element(
+                    global_id,
+                    node,
+                    bounds,
+                    Some(focus_handle.clone()),
+                    action_handler,
+                    #[cfg(feature = "testing-hooks")]
+                    crate::accessibility::TestingSemanticMeta {
+                        selector: None,
+                        hitbox_id: Some(prepaint.hitbox.id),
+                        bounds: testing_bounds_info.0,
+                        raw_bounds: testing_bounds_info.1,
+                        clipped: testing_bounds_info.2,
+                    },
+                );
+                true
+            } else {
+                false
+            };
 
         window.handle_input(
             &focus_handle,
@@ -1346,19 +1350,19 @@ impl Element for EditableText {
         let scroll_offset = self.state.read(cx).scroll_offset;
         let selected_range = self.state.read(cx).selected_range.clone();
         let cursor_offset = self.state.read(cx).cursor_offset();
-        let selection_quads = if is_focused && !selected_range.is_empty() && !prepaint.is_placeholder
-        {
-            compute_selection_quads(
-                self.state.read(cx),
-                &selected_range,
-                bounds,
-                scroll_offset,
-                prepaint.line_height,
-                selection_color,
-            )
-        } else {
-            Vec::new()
-        };
+        let selection_quads =
+            if is_focused && !selected_range.is_empty() && !prepaint.is_placeholder {
+                compute_selection_quads(
+                    self.state.read(cx),
+                    &selected_range,
+                    bounds,
+                    scroll_offset,
+                    prepaint.line_height,
+                    selection_color,
+                )
+            } else {
+                Vec::new()
+            };
 
         let caret_quad = if is_focused && selected_range.is_empty() && !disabled && !read_only {
             self.state
@@ -1508,9 +1512,11 @@ mod tests {
 
     impl Render for EditableTestView {
         fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-            div()
-                .size(px(300.))
-                .child(text_input("test-input", self.state.clone()).w(px(240.)).h(px(28.)))
+            div().size(px(300.)).child(
+                text_input("test-input", self.state.clone())
+                    .w(px(240.))
+                    .h(px(28.)),
+            )
         }
     }
 

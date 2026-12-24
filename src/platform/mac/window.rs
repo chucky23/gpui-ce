@@ -2445,7 +2445,8 @@ impl PlatformWindow for MacWindow {
                 let location_in_view: NSPoint =
                     msg_send![view_ref.0, convertPoint: location_in_window, fromView: NIL];
 
-                let items: Id = msg_send![class!(NSMutableArray), arrayWithCapacity: validated_paths.len()];
+                let items: Id =
+                    msg_send![class!(NSMutableArray), arrayWithCapacity: validated_paths.len()];
                 for (index, path) in validated_paths.iter().enumerate() {
                     let ns_path = ns_string(path);
                     let file_url: Id = msg_send![class!(NSURL), fileURLWithPath: &*ns_path];
