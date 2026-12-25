@@ -806,6 +806,11 @@ struct MacWindowState {
     select_previous_tab_callback: Option<Box<dyn FnMut()>>,
     toggle_tab_bar_callback: Option<Box<dyn FnMut()>>,
     activated_least_once: bool,
+    /// Окно было открыто видимым (`show == true`), но AppKit ещё не доставил первое
+    /// `windowDidChangeOcclusionState:`. До этого события `occlusionState` ещё не содержит
+    /// `Visible`, хотя окно уже показано и должно сразу запускать `CVDisplayLink`.
+    awaiting_initial_occlusion: bool,
+    missed_display_layer: bool,
     closed: Arc<AtomicBool>,
     /// Такт DisplayLink, переданный последнему запросу кадра из `step`. Повтор показа,
     /// отложенного из-за неготового drawable, относится к этому же такту.
@@ -942,20 +947,46 @@ impl MacWindowState {
         }
     }
 
-    fn start_display_link(&mut self) {
-        self.stop_display_link();
+    fn has_multiple_native_tabs(&self) -> bool {
         unsafe {
+            let windows: Id = msg_send![self.native_window, tabbedWindows];
+            if windows.is_null() {
+                return false;
+            }
+            let count: NSUInteger = msg_send![windows, count];
+            count > 1
+        }
+    }
+
+    fn start_display_link(&mut self) {
+        let closed = self.closed.load(Ordering::Acquire);
+        let (occlusion_visible, window_visible, window_miniaturized) = unsafe {
             let occlusion_state: NSWindowOcclusionState =
                 msg_send![self.native_window, occlusionState];
-            if !occlusion_state.contains(NSWindowOcclusionState::Visible) {
-                return;
-            }
+            let visible: bool = msg_send![self.native_window, isVisible];
+            let miniaturized: bool = msg_send![self.native_window, isMiniaturized];
+            (
+                occlusion_state.contains(NSWindowOcclusionState::Visible),
+                visible,
+                miniaturized,
+            )
+        };
+        if !should_start_display_link(
+            closed,
+            occlusion_visible,
+            self.awaiting_initial_occlusion,
+            window_visible,
+            window_miniaturized,
+        ) {
+            self.stop_display_link();
+            return;
         }
         let Some(display_id) = (unsafe {
             let screen: Id = msg_send![self.native_window, screen];
             display_id_for_screen(screen)
         }) else {
             // AppKit может временно вернуть nil во время переконфигурации мониторов.
+            self.stop_display_link();
             return;
         };
         let data = self.native_view.as_ptr() as *mut c_void;
@@ -1258,6 +1289,8 @@ impl MacWindow {
                 select_previous_tab_callback: None,
                 toggle_tab_bar_callback: None,
                 activated_least_once: false,
+                awaiting_initial_occlusion: show,
+                missed_display_layer: false,
                 closed: Arc::new(AtomicBool::new(false)),
                 #[cfg(feature = "frame-trace")]
                 last_requested_trace_display_tick: None,
@@ -1283,20 +1316,6 @@ impl MacWindow {
                 WINDOW_STATE_IVAR,
                 Arc::into_raw(window.0.clone()) as *mut c_void,
             );
-
-            #[cfg(not(feature = "macos-blade"))]
-            {
-                #[cfg(feature = "testing-hooks")]
-                let skip_prefetch = !show && !focus;
-                #[cfg(not(feature = "testing-hooks"))]
-                let skip_prefetch = false;
-                if !skip_prefetch {
-                    let window_state = MainThreadWindowState(Arc::downgrade(&window.0));
-                    window.0.lock().renderer.start_drawable_prefetch(move || {
-                        window_state.request_frame_on_main_thread()
-                    });
-                }
-            }
 
             if let Some(title) = titlebar
                 .as_ref()
@@ -1460,6 +1479,22 @@ impl MacWindow {
                 let mut window_state = window.0.lock();
                 window_state.move_traffic_light();
                 window_state.sheet_parent = sheet_parent;
+            }
+
+            #[cfg(not(feature = "macos-blade"))]
+            {
+                #[cfg(feature = "testing-hooks")]
+                let skip_prefetch = !show && !focus;
+                #[cfg(not(feature = "testing-hooks"))]
+                let skip_prefetch = false;
+                if !skip_prefetch {
+                    // Запускаем предвыборку drawable после добавления view и настройки
+                    // `drawableSize` / `contentsScale`, чтобы первый drawable сразу совпал с размером окна.
+                    let window_state = MainThreadWindowState(Arc::downgrade(&window.0));
+                    window.0.lock().renderer.start_drawable_prefetch(move || {
+                        window_state.request_frame_on_main_thread()
+                    });
+                }
             }
 
             window
@@ -2073,7 +2108,15 @@ impl PlatformWindow for MacWindow {
     }
 
     fn on_request_frame(&self, callback: Box<dyn FnMut(RequestFrameOptions)>) {
-        self.0.as_ref().lock().request_frame_callback = Some(callback);
+        let mut lock = self.0.as_ref().lock();
+        lock.request_frame_callback = Some(callback);
+        if mem::take(&mut lock.missed_display_layer) && !lock.closed.load(Ordering::Acquire) {
+            let layer = lock.renderer.layer_ptr() as Id;
+            drop(lock);
+            unsafe {
+                let _: () = msg_send![layer, setNeedsDisplay];
+            }
+        }
     }
 
     fn request_frame(&self) {
@@ -2968,6 +3011,7 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: Id) {
 extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: Id) {
     let window_state = unsafe { get_window_state(this) };
     let lock = &mut *window_state.lock();
+    lock.awaiting_initial_occlusion = false;
     unsafe {
         let occlusion_state: NSWindowOcclusionState = msg_send![lock.native_window, occlusionState];
         if occlusion_state.contains(NSWindowOcclusionState::Visible) {
@@ -3095,20 +3139,28 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: I
         let mut lock = window_state.lock();
 
         if lock.activated_least_once {
-            if let Some(mut callback) = lock.request_frame_callback.take() {
-                #[cfg(not(feature = "macos-blade"))]
-                lock.renderer.set_presents_with_transaction(true);
-                lock.stop_display_link();
-                drop(lock);
-                callback(Default::default());
-
-                let mut lock = window_state.lock();
-                if !lock.closed.load(Ordering::Acquire) {
-                    lock.request_frame_callback = Some(callback);
+            // Синхронный кадр с `presentsWithTransaction` нужен только при переключении
+            // нативных вкладок macOS, где AppKit меняет слои окон внутри CATransaction.
+            // При обычной смене фокуса геометрия окна не меняется, и `activate_callback`
+            // обновит кадр штатно по DisplayLink без остановки `CVDisplayLink` и ожидания GPU.
+            if lock.has_multiple_native_tabs() {
+                if let Some(mut callback) = lock.request_frame_callback.take() {
                     #[cfg(not(feature = "macos-blade"))]
-                    lock.renderer.set_presents_with_transaction(false);
-                    lock.start_display_link();
+                    lock.renderer.set_presents_with_transaction(true);
+                    lock.stop_display_link();
+                    drop(lock);
+                    callback(Default::default());
+
+                    let mut lock = window_state.lock();
+                    if !lock.closed.load(Ordering::Acquire) {
+                        lock.request_frame_callback = Some(callback);
+                        #[cfg(not(feature = "macos-blade"))]
+                        lock.renderer.set_presents_with_transaction(false);
+                        lock.start_display_link();
+                    }
                 }
+            } else if !lock.closed.load(Ordering::Acquire) {
+                lock.start_display_link();
             }
         } else {
             lock.activated_least_once = true;
@@ -3229,6 +3281,8 @@ extern "C" fn display_layer(this: &AnyObject, _: Sel, _: Id) {
             lock.renderer.set_presents_with_transaction(false);
             lock.start_display_link();
         }
+    } else if !lock.closed.load(Ordering::Acquire) {
+        lock.missed_display_layer = true;
     }
 }
 
@@ -3861,9 +3915,40 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: Id) {
     }
 }
 
+fn should_start_display_link(
+    closed: bool,
+    occlusion_visible: bool,
+    awaiting_initial_occlusion: bool,
+    window_visible: bool,
+    window_miniaturized: bool,
+) -> bool {
+    if closed {
+        return false;
+    }
+    occlusion_visible || (awaiting_initial_occlusion && window_visible && !window_miniaturized)
+}
+
 #[cfg(test)]
 mod idle_wake_tests {
     use super::*;
+
+    #[test]
+    fn display_link_start_policy_handles_initial_show_occlusion_and_close() {
+        // Только что открытое видимое окно запускает DisplayLink до первого `windowDidChangeOcclusionState:`.
+        assert!(should_start_display_link(false, false, true, true, false));
+        // Скрытое (`show == false`) или свёрнутое окно не запускает DisplayLink.
+        assert!(!should_start_display_link(
+            false, false, false, false, false
+        ));
+        assert!(!should_start_display_link(false, false, true, false, false));
+        assert!(!should_start_display_link(false, false, true, true, true));
+        // После первого `windowDidChangeOcclusionState:` решение полностью следует `occlusionState`.
+        assert!(!should_start_display_link(false, false, false, true, false));
+        assert!(should_start_display_link(false, true, false, true, false));
+        // Закрытое окно никогда не перезапускает DisplayLink (сохраняет фикс d2cacecbaa).
+        assert!(!should_start_display_link(true, true, false, true, false));
+        assert!(!should_start_display_link(true, false, true, true, false));
+    }
 
     // Без окна: проверяет селекторы и передачу CAFrameRateRange, на которых опыт упал бы ночью.
     #[test]

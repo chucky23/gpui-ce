@@ -354,6 +354,12 @@ impl WindowFrameSource {
     }
 
     pub fn start(&mut self, display_id: CGDirectDisplayID) -> Result<()> {
+        if self
+            .registration
+            .is_some_and(|(current_display_id, _)| current_display_id == display_id)
+        {
+            return Ok(());
+        }
         self.stop();
         let subscription = subscribe(display_id, self.frame_requests.clone())?;
         self.registration = Some((display_id, subscription.subscriber_id));

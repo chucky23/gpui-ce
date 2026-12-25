@@ -243,6 +243,13 @@ pub(crate) trait Platform: 'static {
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>>;
 
+    /// Нужно ли `App::open_window` синхронно выполнять первичный `window.draw` до возврата.
+    /// На macOS видимое нативное окно сразу получает синхронную отрисовку и показ из
+    /// `displayLayer:`, поэтому холостой `draw` в `open_window` дублирует первый кадр.
+    fn should_draw_window_on_open(&self, _show: bool) -> bool {
+        true
+    }
+
     /// Returns the appearance of the application's windows.
     fn window_appearance(&self) -> WindowAppearance;
 

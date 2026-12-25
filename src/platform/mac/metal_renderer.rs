@@ -286,26 +286,29 @@ fn frame_trace_presentation_event(
     callback_observed_ns: u64,
     drawable_id: u64,
     previous_queue_depth: u64,
+    presents_with_transaction: bool,
 ) -> crate::frame_trace::FrameTraceEvent {
     let submitted_drawable_id = event.drawable_id;
-    event.kind = if presented_time_ns == 0 {
-        crate::frame_trace::FrameTraceEventKind::DrawableDropped
-    } else {
+    let presented = presented_time_ns != 0 || presents_with_transaction;
+    event.kind = if presented {
         crate::frame_trace::FrameTraceEventKind::DrawablePresented
-    };
-    event.timestamp_ns = if presented_time_ns == 0 {
-        callback_observed_ns
     } else {
+        crate::frame_trace::FrameTraceEventKind::DrawableDropped
+    };
+    event.timestamp_ns = if presented_time_ns != 0 {
         presented_time_ns
+    } else {
+        callback_observed_ns
     };
     event.callback_observed_ns = callback_observed_ns;
     event.drawable_id = crate::frame_trace::encode_drawable_id(drawable_id);
     event.presentation_queue_depth = previous_queue_depth.saturating_sub(1);
-    if presented_time_ns == 0 {
+    if !presented {
         event.flags |= crate::frame_trace::FLAG_PRESENTATION_TIMESTAMP_INVALID;
     }
     if event.presentation_target_display_time_ns != 0
-        && presented_time_ns
+        && presented
+        && event.timestamp_ns
             > event
                 .presentation_target_display_time_ns
                 .saturating_add(1_000_000)
@@ -319,6 +322,35 @@ fn frame_trace_presentation_event(
         event.flags |= crate::frame_trace::FLAG_DRAWABLE_ID_MISMATCH;
     }
     event
+}
+
+fn resolve_presentation_timing(
+    raw_presented_time_seconds: f64,
+    current_host_time: f64,
+    submitted_at: Instant,
+    observed_at: Instant,
+    presents_with_transaction: bool,
+) -> (f64, Instant) {
+    let presented_time_seconds = if raw_presented_time_seconds > 0.
+        && raw_presented_time_seconds.is_finite()
+    {
+        raw_presented_time_seconds
+    } else if presents_with_transaction && current_host_time > 0. && current_host_time.is_finite() {
+        current_host_time
+    } else {
+        raw_presented_time_seconds
+    };
+    let callback_delay = (presented_time_seconds > 0.
+        && current_host_time.is_finite()
+        && presented_time_seconds.is_finite()
+        && current_host_time >= presented_time_seconds)
+        .then(|| Duration::from_secs_f64(current_host_time - presented_time_seconds))
+        .unwrap_or_default();
+    let presented_at = observed_at
+        .checked_sub(callback_delay)
+        .unwrap_or(submitted_at)
+        .max(submitted_at);
+    (presented_time_seconds, presented_at)
 }
 
 // Exported to metal
@@ -1667,6 +1699,7 @@ impl MetalRenderer {
                     let root_presentation_queue = self.root_presentation_queue.clone();
                     let root_presentation_sequence = self.root_presentation_queue.submit();
                     let measured_command_buffer = command_buffer.clone();
+                    let presents_with_transaction = self.presents_with_transaction;
                     #[cfg(feature = "frame-trace")]
                     let trace_drawable_id =
                         crate::frame_trace::encode_drawable_id(drawable.drawableID() as u64);
@@ -1694,9 +1727,12 @@ impl MetalRenderer {
                         move |presented_drawable: NonNull<ProtocolObject<dyn MTLDrawable>>| {
                             let presented_drawable = unsafe { presented_drawable.as_ref() };
                             root_presentation_queue.complete(root_presentation_sequence);
-                            // presentedTime == 0: drawable отброшен. Если это последний отправленный
-                            // кадр, его содержимое так и не попадёт на экран без повторного показа.
-                            if presented_drawable.presentedTime() > 0. {
+                            let raw_presented_time_seconds = presented_drawable.presentedTime();
+                            // При `presentsWithTransaction = YES` QuartzCore показывает drawable
+                            // синхронно в текущей CATransaction, но Metal не заполняет
+                            // `MTLDrawable.presentedTime` (0.0). Считать такой кадр отброшенным
+                            // неверно: отброшен только асинхронный drawable с `presentedTime == 0`.
+                            if raw_presented_time_seconds > 0. || presents_with_transaction {
                                 consecutive_dropped_frames.store(0, Ordering::Release);
                             } else if last_submitted_frame.load(Ordering::Acquire) == frame_id
                                 && consecutive_dropped_frames.fetch_add(1, Ordering::AcqRel)
@@ -1706,14 +1742,13 @@ impl MetalRenderer {
                             }
                             #[cfg(feature = "frame-trace")]
                             let callback_observed_ns = crate::frame_trace::monotonic_time_ns();
-                            #[cfg(feature = "frame-trace")]
-                            let presented_time_seconds = presented_drawable.presentedTime();
                             let gpu_start = measured_command_buffer.GPUStartTime();
                             let gpu_end = measured_command_buffer.GPUEndTime();
                             #[cfg(feature = "frame-trace")]
                             {
-                                let presented_time_ns =
-                                    crate::frame_trace::host_seconds_to_ns(presented_time_seconds);
+                                let presented_time_ns = crate::frame_trace::host_seconds_to_ns(
+                                    raw_presented_time_seconds,
+                                );
                                 trace_presentation_queue.record_presentation(
                                     |previous_queue_depth| {
                                         let mut event = frame_trace_presentation_event(
@@ -1722,6 +1757,7 @@ impl MetalRenderer {
                                             callback_observed_ns,
                                             presented_drawable.drawableID() as u64,
                                             previous_queue_depth,
+                                            presents_with_transaction,
                                         );
                                         project_frame_trace_gpu_interval(
                                             &mut event,
@@ -1735,23 +1771,16 @@ impl MetalRenderer {
                             }
                             let gpu_duration = (gpu_start > 0. && gpu_end >= gpu_start)
                                 .then(|| Duration::from_secs_f64(gpu_end - gpu_start));
-                            #[cfg(not(feature = "frame-trace"))]
-                            let presented_time_seconds = presented_drawable.presentedTime();
                             let observed_at = Instant::now();
                             let current_host_time = CACurrentMediaTime();
-                            let callback_delay = (current_host_time.is_finite()
-                                && presented_time_seconds.is_finite()
-                                && current_host_time >= presented_time_seconds)
-                                .then(|| {
-                                    Duration::from_secs_f64(
-                                        current_host_time - presented_time_seconds,
-                                    )
-                                })
-                                .unwrap_or_default();
-                            let presented_at = observed_at
-                                .checked_sub(callback_delay)
-                                .unwrap_or(submitted_at)
-                                .max(submitted_at);
+                            let (presented_time_seconds, presented_at) =
+                                resolve_presentation_timing(
+                                    raw_presented_time_seconds,
+                                    current_host_time,
+                                    submitted_at,
+                                    observed_at,
+                                    presents_with_transaction,
+                                );
                             samples.lock().push(FramePresentationSample {
                                 frame_id,
                                 drawable_id: presented_drawable.drawableID() as u64,
@@ -4681,7 +4710,7 @@ mod raster_comparison_tests {
 
             let mut template = FrameTraceEvent::now(FrameTraceEventKind::DrawablePresented);
             scene.populate_frame_trace_event(&mut template);
-            let mut presented = frame_trace_presentation_event(template, 3_000, 3_100, 0, 1);
+            let mut presented = frame_trace_presentation_event(template, 3_000, 3_100, 0, 1, false);
             project_frame_trace_gpu_interval(&mut presented, reference_timed, 1.25, 1.5);
             assert_eq!(presented.kind, FrameTraceEventKind::DrawablePresented);
             assert_eq!(presented.logical_frame_started_ns, 1_000);
@@ -4794,7 +4823,7 @@ mod raster_comparison_tests {
         template.drawable_id = crate::frame_trace::encode_drawable_id(7);
         template.presentation_target_display_time_ns = 1_000_000;
 
-        let presented = frame_trace_presentation_event(template, 1_500_000, 1_600_000, 7, 1);
+        let presented = frame_trace_presentation_event(template, 1_500_000, 1_600_000, 7, 1, false);
         assert_eq!(
             presented.kind,
             crate::frame_trace::FrameTraceEventKind::DrawablePresented
@@ -4805,7 +4834,7 @@ mod raster_comparison_tests {
             0
         );
 
-        let dropped = frame_trace_presentation_event(template, 0, 2_000_000, 8, 0);
+        let dropped = frame_trace_presentation_event(template, 0, 2_000_000, 8, 0, false);
         assert_eq!(
             dropped.kind,
             crate::frame_trace::FrameTraceEventKind::DrawableDropped
@@ -4822,6 +4851,51 @@ mod raster_comparison_tests {
             dropped.flags & crate::frame_trace::FLAG_DRAWABLE_ID_MISMATCH,
             0
         );
+
+        let mut untargeted_template = crate::frame_trace::FrameTraceEvent::now(
+            crate::frame_trace::FrameTraceEventKind::DrawablePresented,
+        );
+        untargeted_template.drawable_id = crate::frame_trace::encode_drawable_id(9);
+        let transaction_presented =
+            frame_trace_presentation_event(untargeted_template, 0, 2_500_000, 9, 1, true);
+        assert_eq!(
+            transaction_presented.kind,
+            crate::frame_trace::FrameTraceEventKind::DrawablePresented
+        );
+        assert_eq!(transaction_presented.timestamp_ns, 2_500_000);
+        assert_eq!(transaction_presented.callback_observed_ns, 2_500_000);
+        assert_eq!(
+            transaction_presented.flags & crate::frame_trace::FLAG_PRESENTATION_TIMESTAMP_INVALID,
+            0
+        );
+        assert_eq!(
+            transaction_presented.flags & crate::frame_trace::FLAG_PRESENTED_AFTER_DISPLAY_TARGET,
+            0
+        );
+    }
+
+    #[test]
+    fn resolve_presentation_timing_handles_transaction_and_dropped_frames() {
+        let submitted_at = Instant::now();
+        let observed_at = submitted_at + Duration::from_millis(12);
+
+        let (async_seconds, async_presented_at) =
+            resolve_presentation_timing(100.0, 100.004, submitted_at, observed_at, false);
+        assert_eq!(async_seconds, 100.0);
+        assert_eq!(
+            async_presented_at.duration_since(submitted_at),
+            Duration::from_millis(8)
+        );
+
+        let (transaction_seconds, transaction_presented_at) =
+            resolve_presentation_timing(0.0, 100.012, submitted_at, observed_at, true);
+        assert_eq!(transaction_seconds, 100.012);
+        assert_eq!(transaction_presented_at, observed_at);
+
+        let (dropped_seconds, dropped_presented_at) =
+            resolve_presentation_timing(0.0, 100.012, submitted_at, observed_at, false);
+        assert_eq!(dropped_seconds, 0.0);
+        assert_eq!(dropped_presented_at, observed_at);
     }
 
     #[cfg(feature = "frame-trace")]

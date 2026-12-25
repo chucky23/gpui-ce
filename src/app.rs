@@ -1205,6 +1205,7 @@ impl App {
             }
             let id = cx.windows.insert(None);
             let handle = WindowHandle::new(id);
+            let show = options.show;
             match Window::new(handle.into(), options, cx) {
                 Ok(mut window) => {
                     cx.window_update_stack.push(id);
@@ -1213,12 +1214,13 @@ impl App {
                     window.root.replace(root_view.into());
                     window.defer(cx, |window: &mut Window, cx| window.appearance_changed(cx));
 
-                    // allow a window to draw at least once before returning
-                    // this didn't cause any issues on non windows platforms as it seems we always won the race to on_request_frame
-                    // on windows we quite frequently lose the race and return a window that has never rendered, which leads to a crash
-                    // where DispatchTree::root_node_id asserts on empty nodes
-                    let clear = window.draw(cx);
-                    clear.clear();
+                    // Платформы с гонкой до первого `on_request_frame` (Windows) и `TestPlatform`
+                    // требуют готовый `DispatchTree` сразу после `open_window`. На нативном macOS
+                    // видимое окно отрисовывает и показывает первый кадр в `displayLayer:`.
+                    if cx.platform.should_draw_window_on_open(show) {
+                        let clear = window.draw(cx);
+                        clear.clear();
+                    }
 
                     cx.window_handles.insert(id, window.handle);
                     cx.windows.get_mut(id).unwrap().replace(Box::new(window));

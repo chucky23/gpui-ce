@@ -296,8 +296,8 @@ pub(crate) struct MacPlatformState {
     renderer_context: renderer::Context,
     headless: bool,
     activation_policy: Option<MacActivationPolicy>,
-    pasteboard: Retained<NSPasteboard>,
-    find_pasteboard: Retained<NSPasteboard>,
+    pasteboard: Option<Retained<NSPasteboard>>,
+    find_pasteboard: Option<Retained<NSPasteboard>>,
     text_hash_pasteboard_type: Retained<NSString>,
     metadata_pasteboard_type: Retained<NSString>,
     haptics: MacHaptics,
@@ -358,8 +358,6 @@ impl MacPlatform {
         let keyboard_layout = MacKeyboardLayout::new();
         let keyboard_mapper = Rc::new(MacKeyboardMapper::new(keyboard_layout.id()));
 
-        let find_pasteboard = unsafe { NSPasteboard::pasteboardWithName(NSPasteboardNameFind) };
-
         Self(Mutex::new(MacPlatformState {
             headless,
             activation_policy: None,
@@ -367,8 +365,8 @@ impl MacPlatform {
             background_executor: BackgroundExecutor::new(dispatcher.clone()),
             foreground_executor: ForegroundExecutor::new(dispatcher),
             renderer_context: renderer::Context::default(),
-            pasteboard: NSPasteboard::generalPasteboard(),
-            find_pasteboard,
+            pasteboard: None,
+            find_pasteboard: None,
             text_hash_pasteboard_type: ns_string("zed-text-hash"),
             metadata_pasteboard_type: ns_string("zed-metadata"),
             haptics: MacHaptics::new(headless),
@@ -816,6 +814,10 @@ impl Platform for MacPlatform {
             renderer_context,
             cursor_visible,
         )))
+    }
+
+    fn should_draw_window_on_open(&self, show: bool) -> bool {
+        should_draw_mac_window_on_open(self.0.lock().headless, show)
     }
 
     fn window_appearance(&self) -> WindowAppearance {
@@ -1384,23 +1386,43 @@ impl Platform for MacPlatform {
     }
 
     fn write_to_clipboard(&self, item: ClipboardItem) {
-        let state = self.0.lock();
-        self.write_to_pasteboard(&state, &state.pasteboard, item);
+        let mut state = self.0.lock();
+        let pasteboard = state
+            .pasteboard
+            .get_or_insert_with(NSPasteboard::generalPasteboard)
+            .clone();
+        self.write_to_pasteboard(&state, &pasteboard, item);
     }
 
     fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        let state = self.0.lock();
-        self.write_to_pasteboard(&state, &state.find_pasteboard, item);
+        let mut state = self.0.lock();
+        let pasteboard = state
+            .find_pasteboard
+            .get_or_insert_with(|| unsafe {
+                NSPasteboard::pasteboardWithName(NSPasteboardNameFind)
+            })
+            .clone();
+        self.write_to_pasteboard(&state, &pasteboard, item);
     }
 
     fn read_from_clipboard(&self) -> Option<ClipboardItem> {
-        let state = self.0.lock();
-        self.read_item_from_pasteboard(&state, &state.pasteboard)
+        let mut state = self.0.lock();
+        let pasteboard = state
+            .pasteboard
+            .get_or_insert_with(NSPasteboard::generalPasteboard)
+            .clone();
+        self.read_item_from_pasteboard(&state, &pasteboard)
     }
 
     fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
-        let state = self.0.lock();
-        self.read_item_from_pasteboard(&state, &state.find_pasteboard)
+        let mut state = self.0.lock();
+        let pasteboard = state
+            .find_pasteboard
+            .get_or_insert_with(|| unsafe {
+                NSPasteboard::pasteboardWithName(NSPasteboardNameFind)
+            })
+            .clone();
+        self.read_item_from_pasteboard(&state, &pasteboard)
     }
 
     fn write_credentials(&self, url: &str, username: &str, password: &[u8]) -> Task<Result<()>> {
@@ -2143,6 +2165,8 @@ mod tests {
             .0
             .lock()
             .pasteboard
+            .as_ref()
+            .expect("test pasteboard initialized")
             .setData_forType(Some(&bytes), unsafe { NSPasteboardTypeString });
         assert_eq!(
             platform.read_from_clipboard(),
@@ -2155,6 +2179,14 @@ mod tests {
     }
 
     #[test]
+    fn mac_platform_only_skips_initial_open_draw_for_visible_native_windows() {
+        assert!(!should_draw_mac_window_on_open(false, true));
+        assert!(should_draw_mac_window_on_open(false, false));
+        assert!(should_draw_mac_window_on_open(true, true));
+        assert!(should_draw_mac_window_on_open(true, false));
+    }
+
+    #[test]
     fn macos_notification_bundle_guard_rejects_unbundled_test_binary() {
         // В тестовом бинаре вне `.app` бандла guard обязан вернуть ошибку,
         // не вызывая `UNUserNotificationCenter::currentNotificationCenter` (иначе SIGABRT).
@@ -2164,8 +2196,8 @@ mod tests {
     fn build_platform() -> MacPlatform {
         let platform = MacPlatform::new(false);
         let mut state = platform.0.lock();
-        state.pasteboard = NSPasteboard::pasteboardWithUniqueName();
-        state.find_pasteboard = NSPasteboard::pasteboardWithUniqueName();
+        state.pasteboard = Some(NSPasteboard::pasteboardWithUniqueName());
+        state.find_pasteboard = Some(NSPasteboard::pasteboardWithUniqueName());
         drop(state);
         platform
     }
@@ -2173,6 +2205,10 @@ mod tests {
 
 #[link(name = "UserNotifications", kind = "framework")]
 unsafe extern "C" {}
+
+fn should_draw_mac_window_on_open(headless: bool, show: bool) -> bool {
+    !show || headless
+}
 
 fn ensure_macos_app_bundle() -> Result<()> {
     unsafe {

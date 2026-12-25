@@ -2180,6 +2180,9 @@ impl Window {
         cx.defer(move |cx| {
             window
                 .update(cx, |_, window, cx| {
+                    if window.rendered_frame.dispatch_tree.is_empty() {
+                        window.draw(cx).clear();
+                    }
                     let node_id = window.focus_node_id_in_rendered_frame(focus_id);
                     window.dispatch_action_on_node(node_id, action.as_ref(), cx);
                 })
@@ -2686,6 +2689,9 @@ impl Window {
 
     /// Determine whether the given action is available along the dispatch path to the currently focused element.
     pub fn is_action_available(&self, action: &dyn Action, cx: &App) -> bool {
+        if self.rendered_frame.dispatch_tree.is_empty() {
+            return false;
+        }
         let node_id =
             self.focus_node_id_in_rendered_frame(self.focused(cx).map(|handle| handle.id));
         self.rendered_frame
@@ -2695,6 +2701,9 @@ impl Window {
 
     /// Determine whether the given action is available along the dispatch path to `focus_handle`.
     pub fn is_action_available_in(&self, action: &dyn Action, focus_handle: &FocusHandle) -> bool {
+        if self.rendered_frame.dispatch_tree.is_empty() {
+            return false;
+        }
         let node_id = self.focus_node_id_in_rendered_frame(Some(focus_handle.id));
         self.rendered_frame
             .dispatch_tree
@@ -5778,6 +5787,9 @@ impl Window {
 
     /// Returns the current context stack.
     pub fn context_stack(&self) -> Vec<KeyContext> {
+        if self.rendered_frame.dispatch_tree.is_empty() {
+            return Vec::new();
+        }
         let node_id = self.focus_node_id_in_rendered_frame(self.focus);
         let dispatch_tree = &self.rendered_frame.dispatch_tree;
         dispatch_tree
@@ -5789,8 +5801,12 @@ impl Window {
 
     /// Returns all available actions for the focused element.
     pub fn available_actions(&self, cx: &App) -> Vec<Box<dyn Action>> {
-        let node_id = self.focus_node_id_in_rendered_frame(self.focus);
-        let mut actions = self.rendered_frame.dispatch_tree.available_actions(node_id);
+        let mut actions = if self.rendered_frame.dispatch_tree.is_empty() {
+            Vec::new()
+        } else {
+            let node_id = self.focus_node_id_in_rendered_frame(self.focus);
+            self.rendered_frame.dispatch_tree.available_actions(node_id)
+        };
         for action_type in cx.global_action_listeners.keys() {
             if let Err(ix) = actions.binary_search_by_key(action_type, |a| a.as_any().type_id()) {
                 let action = cx.actions.build_action_type(action_type).ok();
@@ -9067,5 +9083,66 @@ mod tests {
                 );
             });
         }
+    }
+
+    #[gpui::test]
+    fn empty_dispatch_tree_before_first_draw_handles_queries_and_actions(cx: &mut TestAppContext) {
+        crate::actions!(empty_dispatch_tree_test, [TestOpenWindowAction]);
+
+        struct ActionView {
+            focus_handle: FocusHandle,
+            handled: Rc<Cell<bool>>,
+        }
+
+        impl Render for ActionView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let handled = self.handled.clone();
+                div()
+                    .track_focus(&self.focus_handle)
+                    .on_action(move |_: &TestOpenWindowAction, _window, _cx| {
+                        handled.set(true);
+                    })
+                    .size_full()
+            }
+        }
+
+        let handled = Rc::new(Cell::new(false));
+        let (view, cx) = cx.add_window_view(|window, cx| {
+            let focus_handle = cx.focus_handle();
+            window.focus(&focus_handle);
+            ActionView {
+                focus_handle,
+                handled: handled.clone(),
+            }
+        });
+
+        // На TestPlatform `open_window` по-прежнему выполняет первичный `draw` синхронно.
+        cx.update(|window, _| {
+            assert!(!window.rendered_frame.dispatch_tree.is_empty());
+        });
+
+        // Имитируем состояние окна на macOS между возвратом из `open_window` и первым `displayLayer:`.
+        let focus_handle = view.read_with(cx, |view, _| view.focus_handle.clone());
+        cx.update(|window, cx| {
+            window.rendered_frame.dispatch_tree.clear();
+            assert!(window.rendered_frame.dispatch_tree.is_empty());
+            assert!(window.context_stack().is_empty());
+            assert!(window.available_actions(cx).is_empty());
+            assert!(!window.is_action_available(&TestOpenWindowAction, cx));
+            assert!(!window.is_action_available_in(&TestOpenWindowAction, &focus_handle));
+
+            window.dispatch_action(Box::new(TestOpenWindowAction), cx);
+        });
+        cx.run_until_parked();
+
+        assert!(handled.get());
+        cx.update(|window, cx| {
+            assert!(!window.rendered_frame.dispatch_tree.is_empty());
+            assert!(window.is_action_available(&TestOpenWindowAction, cx));
+        });
     }
 }
