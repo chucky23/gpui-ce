@@ -412,11 +412,16 @@ impl EditableTextState {
         if self.text.is_empty() || layout.lines.is_empty() {
             return 0;
         }
+        let y_offset = single_line_vertical_offset(
+            self.multi_line,
+            layout.bounds.size.height,
+            layout.line_height,
+        );
         let local = point(
             position.x - layout.bounds.origin.x + self.scroll_offset.x,
-            position.y - layout.bounds.origin.y + self.scroll_offset.y,
+            position.y - layout.bounds.origin.y - y_offset + self.scroll_offset.y,
         );
-        if local.y < px(0.) {
+        if self.multi_line && local.y < px(0.) {
             return 0;
         }
 
@@ -448,14 +453,19 @@ impl EditableTextState {
         logical_offset: usize,
     ) -> Option<(Point<Pixels>, Pixels)> {
         let layout = self.last_layout.as_ref()?;
+        let y_offset = single_line_vertical_offset(
+            self.multi_line,
+            layout.bounds.size.height,
+            layout.line_height,
+        );
         if layout.lines.is_empty() {
-            return Some((Point::default(), layout.line_height));
+            return Some((point(px(0.), y_offset), layout.line_height));
         }
         let display_offset = self
             .logical_to_display_offset(logical_offset)
             .min(layout.display_len);
 
-        let mut y_cursor = px(0.);
+        let mut y_cursor = y_offset;
         for (line_ix, wrapped_line) in layout.lines.iter().enumerate() {
             let line_start = layout.line_byte_starts[line_ix];
             let line_end = line_start + wrapped_line.len();
@@ -473,7 +483,7 @@ impl EditableTextState {
             y_cursor += layout.line_height * visual_rows as f32;
         }
 
-        Some((Point::default(), layout.line_height))
+        Some((point(px(0.), y_offset), layout.line_height))
     }
 
     fn ensure_caret_visible(&mut self, bounds: Bounds<Pixels>) {
@@ -934,6 +944,18 @@ fn sanitize_single_line(text: &str) -> String {
     text.replace(['\r', '\n'], " ")
 }
 
+fn single_line_vertical_offset(
+    multi_line: bool,
+    bounds_height: Pixels,
+    line_height: Pixels,
+) -> Pixels {
+    if multi_line {
+        px(0.)
+    } else {
+        ((bounds_height - line_height) * 0.5).max(px(0.))
+    }
+}
+
 /// Constructs a headless [`EditableText`] element bound to `state`.
 pub fn editable_text(id: impl Into<ElementId>, state: Entity<EditableTextState>) -> EditableText {
     EditableText {
@@ -1041,7 +1063,9 @@ impl Element for EditableText {
     ) -> (LayoutId, Self::RequestLayoutState) {
         let mut style = Style::default();
         style.refine(&self.style);
-        let line_height = window.line_height();
+        let mut text_style = window.text_style();
+        text_style.refine(&style.text);
+        let line_height = text_style.line_height_in_pixels(window.rem_size());
         if style.min_size.height == Length::Auto {
             style.min_size.height = line_height.into();
         }
@@ -1391,7 +1415,11 @@ impl Element for EditableText {
                     window.paint_quad(selection_quad);
                 }
 
-                let mut y_cursor = px(0.);
+                let mut y_cursor = single_line_vertical_offset(
+                    multi_line,
+                    bounds.size.height,
+                    prepaint.line_height,
+                );
                 for wrapped_line in &prepaint.lines {
                     let origin = point(
                         bounds.origin.x - scroll_offset.x,
@@ -1640,5 +1668,187 @@ mod tests {
         assert_eq!(base.text.font_weight, Some(FontWeight::MEDIUM));
         assert_eq!(base.text.line_height, Some(px(16.).into()));
         assert_eq!(base.text.color, Some(hsla(0., 0., 0.9, 1.)));
+    }
+
+    #[crate::test]
+    fn single_line_editable_text_respects_own_line_height_without_ancestor_line_height(
+        cx: &mut TestAppContext,
+    ) {
+        struct CenteredInputView {
+            state: Entity<EditableTextState>,
+            ancestor_text_size: Option<Pixels>,
+        }
+
+        impl Render for CenteredInputView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                let mut container = div().w(px(240.)).h(px(24.)).flex().items_center();
+                if let Some(size) = self.ancestor_text_size {
+                    container = container.text_size(size);
+                }
+                container.child(
+                    editable_text("centered-input", self.state.clone())
+                        .w_full()
+                        .text_size(px(13.))
+                        .line_height(px(18.))
+                        .h(px(18.)),
+                )
+            }
+        }
+
+        for ancestor_text_size in [None, Some(px(13.))] {
+            let state = cx.new(|cx| {
+                let mut state = EditableTextState::single_line(cx);
+                state.set_placeholder("Найти участника", cx);
+                state
+            });
+            let state_clone = state.clone();
+            let window = cx.add_window(move |_, _| CenteredInputView {
+                state: state_clone,
+                ancestor_text_size,
+            });
+            let mut cx = VisualTestContext::from_window(window.into(), cx);
+            cx.run_until_parked();
+
+            state.read_with(&cx, |input, _| {
+                let layout = input
+                    .last_layout
+                    .as_ref()
+                    .expect("layout must be cached after render");
+                assert_eq!(
+                    layout.line_height,
+                    px(18.),
+                    "ancestor_text_size={ancestor_text_size:?}"
+                );
+                assert_eq!(
+                    layout.bounds.size.height,
+                    px(18.),
+                    "min_size.height must use refined style.text line_height, not ancestor window.line_height (ancestor_text_size={ancestor_text_size:?})"
+                );
+                let (caret_pos, caret_height) = input
+                    .position_for_logical_offset(0)
+                    .expect("caret position for empty placeholder input");
+                let painted_center_y =
+                    layout.bounds.origin.y + caret_pos.y + caret_height * 0.5;
+                assert!(
+                    (painted_center_y - px(12.)).abs() < px(0.01),
+                    "expected vertical center 12px inside 24px container, got {painted_center_y:?} (bounds={:?}, ancestor_text_size={ancestor_text_size:?})",
+                    layout.bounds
+                );
+            });
+        }
+    }
+
+    #[crate::test]
+    fn single_line_editable_text_centers_line_and_caret_when_taller_than_line_height(
+        cx: &mut TestAppContext,
+    ) {
+        struct TallSingleLineView {
+            state: Entity<EditableTextState>,
+        }
+
+        impl Render for TallSingleLineView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size(px(300.)).child(
+                    text_input("tall-single-line", self.state.clone())
+                        .w(px(240.))
+                        .h(px(28.))
+                        .text_size(px(13.))
+                        .line_height(px(18.)),
+                )
+            }
+        }
+
+        let state = cx.new(|cx| {
+            let mut state = EditableTextState::single_line(cx);
+            state.set_placeholder("Плейсхолдер", cx);
+            state
+        });
+        let state_clone = state.clone();
+        let window = cx.add_window(move |_, _| TallSingleLineView { state: state_clone });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        state.read_with(&cx, |input, _| {
+            let layout = input.last_layout.as_ref().expect("layout cached");
+            assert_eq!(layout.bounds.size.height, px(28.));
+            let (pos, line_height) = input.position_for_logical_offset(0).expect("caret pos");
+            assert_eq!(line_height, px(18.));
+            assert_eq!(pos.y, px(5.));
+        });
+
+        state.update(&mut cx, |input, cx| {
+            input.set_text("Статус", cx);
+        });
+        cx.run_until_parked();
+
+        cx.update(|window, cx| {
+            state.update(cx, |input, cx| {
+                let bounds = input.last_layout.as_ref().expect("layout cached").bounds;
+                let range_bounds = input
+                    .bounds_for_range(0..input.text().len(), bounds, window, cx)
+                    .expect("range bounds");
+                assert_eq!(range_bounds.origin.y, bounds.origin.y + px(5.));
+                assert_eq!(range_bounds.size.height, px(18.));
+
+                // Клик в верхнем поле центрирования должен попадать в текст по X, а не в индекс 0.
+                let hit_end = input
+                    .character_index_for_point(
+                        point(bounds.origin.x + px(200.), bounds.origin.y + px(2.)),
+                        window,
+                        cx,
+                    )
+                    .expect("hit index");
+                assert_eq!(hit_end, input.text().encode_utf16().count());
+            });
+        });
+    }
+
+    #[crate::test]
+    fn multi_line_editable_text_stays_top_aligned_when_taller_than_line_height(
+        cx: &mut TestAppContext,
+    ) {
+        struct TallMultiLineView {
+            state: Entity<EditableTextState>,
+        }
+
+        impl Render for TallMultiLineView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                div().size(px(300.)).child(
+                    text_area("tall-multi-line", self.state.clone())
+                        .w(px(240.))
+                        .h(px(80.))
+                        .text_size(px(13.))
+                        .line_height(px(18.)),
+                )
+            }
+        }
+
+        let state = cx.new(|cx| {
+            let mut state = EditableTextState::multi_line(cx);
+            state.set_text("Первая строка", cx);
+            state
+        });
+        let state_clone = state.clone();
+        let window = cx.add_window(move |_, _| TallMultiLineView { state: state_clone });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.run_until_parked();
+
+        state.read_with(&cx, |input, _| {
+            let (pos, line_height) = input.position_for_logical_offset(0).expect("caret pos");
+            assert_eq!(line_height, px(18.));
+            assert_eq!(pos.y, px(0.));
+        });
     }
 }
