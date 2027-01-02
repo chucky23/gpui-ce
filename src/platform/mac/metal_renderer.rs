@@ -35,10 +35,12 @@ use objc2_metal::{
     MTLCreateSystemDefaultDevice, MTLDevice, MTLDrawable, MTLGPUFamily, MTLLibrary, MTLLoadAction,
     MTLOrigin, MTLPixelFormat, MTLPrimitiveType, MTLRenderCommandEncoder,
     MTLRenderPassColorAttachmentDescriptor, MTLRenderPassDescriptor, MTLRenderPipelineDescriptor,
-    MTLRenderPipelineState, MTLResourceOptions, MTLSize, MTLStorageMode, MTLStoreAction,
-    MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
+    MTLRenderPipelineState, MTLResourceOptions, MTLScissorRect, MTLSize, MTLStorageMode,
+    MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
-use objc2_quartz_core::{CAAutoresizingMask, CACurrentMediaTime, CAMetalDrawable, CAMetalLayer};
+use objc2_quartz_core::{
+    CAAutoresizingMask, CACurrentMediaTime, CALayer, CAMetalDrawable, CAMetalLayer,
+};
 use parking_lot::Mutex;
 
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -369,6 +371,12 @@ const PATH_INTERMEDIATE_QUANTUM: i32 = 256;
 const MAX_PATH_INTERMEDIATE_DIMENSION: i32 = 16_384;
 /// Сколько кадров без ресайза выдерживаем до сброса избыточной промежуточной текстуры путей.
 const PATH_INTERMEDIATE_SHRINK_IDLE_FRAMES: u64 = 120;
+/// Шаг квантования `CAMetalLayer.drawableSize` при расширении окна (в пикселях устройства).
+const BACKING_DRAWABLE_GROW_QUANTUM: i32 = 512;
+/// Предел стороны `CAMetalLayer.drawableSize` при квантовании вверх.
+const MAX_BACKING_DRAWABLE_DIMENSION: i32 = 16_384;
+/// Сколько кадров без ресайза выдерживаем до сжатия избыточного `CAMetalLayer.drawableSize`.
+const BACKING_DRAWABLE_SHRINK_IDLE_FRAMES: u64 = 120;
 /// Сколько раз подряд показывать заново сцену, чей последний drawable Metal отбросил.
 const MAX_DROPPED_FRAME_REPRESENTS: u64 = 3;
 
@@ -380,19 +388,27 @@ fn unpack_drawable_size(packed: u64) -> (usize, usize) {
     ((packed >> 32) as usize, (packed as u32) as usize)
 }
 
-fn quantize_path_intermediate_dimension(dimension: i32) -> i32 {
+fn quantize_up_dimension(dimension: i32, quantum: i32, max_dimension: i32) -> i32 {
     if dimension <= 0 {
         return 0;
     }
     let quantized = dimension
-        .saturating_add(PATH_INTERMEDIATE_QUANTUM - 1)
-        .saturating_div(PATH_INTERMEDIATE_QUANTUM)
-        .saturating_mul(PATH_INTERMEDIATE_QUANTUM);
-    if dimension <= MAX_PATH_INTERMEDIATE_DIMENSION {
-        quantized.min(MAX_PATH_INTERMEDIATE_DIMENSION)
+        .saturating_add(quantum - 1)
+        .saturating_div(quantum)
+        .saturating_mul(quantum);
+    if dimension <= max_dimension {
+        quantized.min(max_dimension)
     } else {
         dimension
     }
+}
+
+fn quantize_path_intermediate_dimension(dimension: i32) -> i32 {
+    quantize_up_dimension(
+        dimension,
+        PATH_INTERMEDIATE_QUANTUM,
+        MAX_PATH_INTERMEDIATE_DIMENSION,
+    )
 }
 
 fn quantize_path_intermediate_size(required: Size<DevicePixels>) -> Option<Size<DevicePixels>> {
@@ -413,6 +429,120 @@ fn path_intermediate_should_shrink(
     let target_area =
         u64::from(target.width.0.max(0) as u32) * u64::from(target.height.0.max(0) as u32);
     allocated_area > target_area.saturating_mul(2)
+}
+
+/// Целевой физический `drawableSize` для дочернего `CAMetalLayer`.
+///
+/// При открытии окна используется точный размер (без лишней VRAM для окон без ресайза).
+/// Пока новый `viewport` помещается в текущий `backing`, `drawableSize` не меняется, чтобы
+/// QuartzCore не сбрасывал асинхронные кадры в очереди показа (`DrawableDropped`). При росте
+/// превышенная ось расширяется монотонно шагами по 512 dev px.
+fn next_backing_drawable_size(
+    current_backing: Size<DevicePixels>,
+    viewport: Size<DevicePixels>,
+) -> Size<DevicePixels> {
+    if viewport.width.0 <= 0 || viewport.height.0 <= 0 {
+        return size(DevicePixels(0), DevicePixels(0));
+    }
+    if current_backing.width.0 <= 0 || current_backing.height.0 <= 0 {
+        return viewport;
+    }
+    if viewport.width <= current_backing.width && viewport.height <= current_backing.height {
+        return current_backing;
+    }
+    let width = if viewport.width > current_backing.width {
+        quantize_up_dimension(
+            viewport.width.0,
+            BACKING_DRAWABLE_GROW_QUANTUM,
+            MAX_BACKING_DRAWABLE_DIMENSION,
+        )
+    } else {
+        current_backing.width.0
+    };
+    let height = if viewport.height > current_backing.height {
+        quantize_up_dimension(
+            viewport.height.0,
+            BACKING_DRAWABLE_GROW_QUANTUM,
+            MAX_BACKING_DRAWABLE_DIMENSION,
+        )
+    } else {
+        current_backing.height.0
+    };
+    size(DevicePixels(width), DevicePixels(height))
+}
+
+fn backing_drawable_should_shrink(
+    backing: Size<DevicePixels>,
+    viewport: Size<DevicePixels>,
+    frames_since_resize: u64,
+    in_flight: u64,
+) -> bool {
+    // Сжимаем `drawableSize` только при пустой очереди показа, иначе вызов `setDrawableSize`
+    // синхронно отменит асинхронные кадры в полёте.
+    if frames_since_resize < BACKING_DRAWABLE_SHRINK_IDLE_FRAMES || in_flight != 0 {
+        return false;
+    }
+    if viewport.width.0 <= 0 || viewport.height.0 <= 0 {
+        return backing.width.0 > 0 || backing.height.0 > 0;
+    }
+    if backing == viewport {
+        return false;
+    }
+    let backing_area =
+        u64::from(backing.width.0.max(0) as u32) * u64::from(backing.height.0.max(0) as u32);
+    let viewport_area =
+        u64::from(viewport.width.0.max(0) as u32) * u64::from(viewport.height.0.max(0) as u32);
+    backing_area > viewport_area.saturating_mul(2)
+}
+
+/// Положение и размер дочернего `CAMetalLayer` в координатах `host_layer` (в пойнтах),
+/// привязывающие верхний левый угол Metal-поверхности к верхнему левому углу окна.
+fn metal_sublayer_frame(
+    viewport_size: Size<DevicePixels>,
+    backing_size: Size<DevicePixels>,
+    host_bounds_height: f64,
+    contents_scale: f64,
+    host_geometry_flipped: bool,
+) -> NSRect {
+    let scale = if contents_scale.is_finite() && contents_scale > 0.0 {
+        contents_scale
+    } else {
+        1.0
+    };
+    let surface_width = backing_size.width.0.max(0) as f64 / scale;
+    let surface_height = backing_size.height.0.max(0) as f64 / scale;
+    let view_height = if host_bounds_height.is_finite() && host_bounds_height > 0.0 {
+        host_bounds_height
+    } else {
+        viewport_size.height.0.max(0) as f64 / scale
+    };
+    let origin_y = if host_geometry_flipped {
+        0.0
+    } else {
+        view_height - surface_height
+    };
+    NSRect {
+        origin: NSPoint {
+            x: 0.0,
+            y: origin_y,
+        },
+        size: NSSize {
+            width: surface_width,
+            height: surface_height,
+        },
+    }
+}
+
+fn disable_layer_implicit_actions(layer_ptr: Id) {
+    autoreleasepool(|_| unsafe {
+        let null_action: Id = msg_send![class!(NSNull), null];
+        let actions: Id = msg_send![class!(NSMutableDictionary), dictionaryWithCapacity: 4usize];
+        for key in ["bounds", "position", "contentsScale", "sublayers"] {
+            let key = NSString::from_str(key);
+            let _: () = msg_send![actions, setObject: null_action, forKey: &*key];
+        }
+        let _: () = msg_send![layer_ptr, setActions: actions];
+    });
 }
 
 /// Очередь показа корневого слоя: порядковые номера отправленных кадров и последнего, чей
@@ -537,7 +667,7 @@ const SYNC_FRAME_DRAWABLE_WAIT: std::time::Duration = std::time::Duration::from_
 
 fn new_raster_compositor_layer(
     device: &MtlDevice,
-    root_layer: &CAMetalLayer,
+    root_layer: &CALayer,
     handle: crate::RasterCompositorTransformHandle,
     captured_transform: crate::RasterCompositorTransform,
     clip_bounds: Bounds<ScaledPixels>,
@@ -552,7 +682,7 @@ fn new_raster_compositor_layer(
     let container: Id = unsafe { msg_send![class!(CALayer), new] };
     unsafe {
         let layer_ptr = Retained::as_ptr(&layer) as Id;
-        let root_ptr = root_layer as *const CAMetalLayer as Id;
+        let root_ptr = root_layer as *const CALayer as Id;
         let _: () = msg_send![container, setMasksToBounds: Bool::YES];
         let _: () = msg_send![container, setGeometryFlipped: Bool::YES];
         let _: () = msg_send![layer_ptr, setGeometryFlipped: Bool::YES];
@@ -574,11 +704,8 @@ fn new_raster_compositor_layer(
     compositor
 }
 
-fn configure_raster_compositor_geometry(
-    compositor: &RasterCompositorLayer,
-    root_layer: &CAMetalLayer,
-) {
-    let root_ptr = root_layer as *const CAMetalLayer as Id;
+fn configure_raster_compositor_geometry(compositor: &RasterCompositorLayer, root_layer: &CALayer) {
+    let root_ptr = root_layer as *const CALayer as Id;
     let layer_ptr = Retained::as_ptr(&compositor.layer) as Id;
     let contents_scale: f64 = unsafe { msg_send![root_ptr, contentsScale] };
     let contents_scale = contents_scale.max(1.);
@@ -835,7 +962,15 @@ enum DrawableMiss {
 
 pub(crate) struct MetalRenderer {
     device: Retained<MtlDevice>,
+    /// Контейнерный слой `NSView` (`masksToBounds = YES`): обрезает квантованный дочерний
+    /// `CAMetalLayer` по точным границам окна, не вызывая пересоздание swapchain при ресайзе.
+    host_layer: Retained<CALayer>,
     layer: Retained<CAMetalLayer>,
+    /// Точный логический размер окна в физических пикселях устройства.
+    viewport_size: Size<DevicePixels>,
+    /// Фактический `CAMetalLayer.drawableSize` (`>= viewport_size` при ресайзе).
+    backing_size: Size<DevicePixels>,
+    last_metal_layer_geometry: Option<(f64, NSRect)>,
     is_unified_memory: bool,
     presents_with_transaction: bool,
     /// Заранее взятые drawable основного слоя (по умолчанию; `GPUI_ASYNC_DRAWABLE=0` отключает). `None` — прежний
@@ -944,6 +1079,7 @@ impl MetalRenderer {
         let is_unified_memory = device.hasUnifiedMemory();
         let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
 
+        let host_layer = CALayer::new();
         let layer = CAMetalLayer::new();
         layer.setDevice(Some(&device));
         layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
@@ -954,13 +1090,20 @@ impl MetalRenderer {
         layer.setMaximumDrawableCount(2);
         layer.setAllowsNextDrawableTimeout(false);
         unsafe {
+            let host_ptr = Retained::as_ptr(&host_layer) as Id;
             let layer_ptr = Retained::as_ptr(&layer) as Id;
-            let _: () = msg_send![layer_ptr, setNeedsDisplayOnBoundsChange: Bool::YES];
+            let _: () = msg_send![host_ptr, setMasksToBounds: Bool::YES];
+            let _: () = msg_send![host_ptr, setOpaque: Bool::from(!transparent)];
+            let _: () = msg_send![host_ptr, setBackgroundColor: NIL];
+            let _: () = msg_send![host_ptr, setNeedsDisplayOnBoundsChange: Bool::YES];
             let _: () = msg_send![
-                layer_ptr,
+                host_ptr,
                 setAutoresizingMask: CAAutoresizingMask::LayerWidthSizable
                     | CAAutoresizingMask::LayerHeightSizable
             ];
+            let _: () = msg_send![layer_ptr, setNeedsDisplayOnBoundsChange: Bool::NO];
+            disable_layer_implicit_actions(layer_ptr);
+            let _: () = msg_send![host_ptr, addSublayer: layer_ptr];
         }
         #[cfg(any(feature = "runtime_shaders", runtime_shaders))]
         let library = device
@@ -1166,7 +1309,11 @@ impl MetalRenderer {
 
         Self {
             device,
+            host_layer,
             layer,
+            viewport_size: size(DevicePixels(0), DevicePixels(0)),
+            backing_size: size(DevicePixels(0), DevicePixels(0)),
+            last_metal_layer_geometry: None,
             is_unified_memory,
             presents_with_transaction: false,
             drawable_prefetcher: None,
@@ -1351,8 +1498,8 @@ impl MetalRenderer {
         }
     }
 
-    pub fn layer_ptr(&self) -> *mut CAMetalLayer {
-        Retained::as_ptr(&self.layer) as *mut CAMetalLayer
+    pub fn layer_ptr(&self) -> *mut CALayer {
+        Retained::as_ptr(&self.host_layer) as *mut CALayer
     }
 
     pub fn sprite_atlas(&self) -> &Arc<MetalAtlas> {
@@ -1390,6 +1537,7 @@ impl MetalRenderer {
         if !async_drawable_enabled() || self.drawable_prefetcher.is_some() {
             return;
         }
+        self.sync_metal_layer_geometry();
         let current_size = self.layer.drawableSize();
         let initial_width = current_size.width.ceil().max(0.) as usize;
         let initial_height = current_size.height.ceil().max(0.) as usize;
@@ -1429,9 +1577,9 @@ impl MetalRenderer {
         if self.presents_with_transaction {
             return true;
         }
-        let viewport_size = self.layer.drawableSize();
-        let width = viewport_size.width.ceil() as usize;
-        let height = viewport_size.height.ceil() as usize;
+        let backing_size = self.layer.drawableSize();
+        let width = backing_size.width.ceil() as usize;
+        let height = backing_size.height.ceil() as usize;
         prefetcher.poll_ready(|drawable: &AssertSend<Retained<MetalDrawable>>| {
             let texture = drawable.texture();
             texture.width() == width && texture.height() == height
@@ -1450,17 +1598,19 @@ impl MetalRenderer {
             .setPresentsWithTransaction(presents_with_transaction);
         if was_transaction && !presents_with_transaction {
             // Выход из синхронного режима (`windowDidEndLiveResize:` / одноразовый `displayLayer:`):
-            // сжимаем избыточный запас промежуточных текстур путей и запускаем фоновую предвыборку
-            // под итоговый размер, чтобы первый такт DisplayLink не ждал `nextDrawable`.
-            let drawable_size = self.layer.drawableSize();
-            let width = drawable_size.width.ceil().max(0.) as i32;
-            let height = drawable_size.height.ceil().max(0.) as i32;
-            self.shrink_path_intermediate_if_oversized(size(
-                DevicePixels(width),
-                DevicePixels(height),
-            ));
-            if width > 0
-                && height > 0
+            // сжимаем избыточные промежуточные текстуры путей и сам `CAMetalLayer` до точного
+            // `viewport_size` (синхронный режим без асинхронной очереди, поэтому кадры не пропадут)
+            // и запускаем фоновую предвыборку под итоговый размер.
+            let viewport_size = self.active_viewport_size();
+            self.shrink_path_intermediate_if_oversized(viewport_size);
+            if viewport_size.width.0 > 0
+                && viewport_size.height.0 > 0
+                && self.backing_size != viewport_size
+            {
+                self.apply_backing_drawable_size(viewport_size, false);
+            }
+            if self.backing_size.width.0 > 0
+                && self.backing_size.height.0 > 0
                 && let Some(prefetcher) = &self.drawable_prefetcher
             {
                 prefetcher.prefetch_if_idle();
@@ -1468,37 +1618,71 @@ impl MetalRenderer {
         }
     }
 
-    pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
-        let width = size.width.0.max(0) as usize;
-        let height = size.height.0.max(0) as usize;
+    pub fn update_drawable_size(&mut self, new_viewport: Size<DevicePixels>) {
+        let clamped_viewport = size(
+            DevicePixels(new_viewport.width.0.max(0)),
+            DevicePixels(new_viewport.height.0.max(0)),
+        );
+        let viewport_changed = self.viewport_size != clamped_viewport;
+        self.viewport_size = clamped_viewport;
+
+        // Нулевой размер встречается до первого layout окна; нулевые текстуры вызывают SIGABRT.
+        // https://github.com/zed-industries/zed/issues/36229
+        if clamped_viewport.width.0 == 0 || clamped_viewport.height.0 == 0 {
+            self.path_intermediate_texture = None;
+            self.path_intermediate_msaa_texture = None;
+            self.apply_backing_drawable_size(size(DevicePixels(0), DevicePixels(0)), false);
+            return;
+        }
+
+        if viewport_changed {
+            self.last_resize_frame = self.frame_index;
+        }
+
+        let target_backing = next_backing_drawable_size(self.backing_size, clamped_viewport);
+        let prefetch_next = !self.presents_with_transaction;
+        self.apply_backing_drawable_size(target_backing, prefetch_next);
+    }
+
+    fn active_viewport_size(&self) -> Size<DevicePixels> {
+        if self.viewport_size.width.0 > 0 && self.viewport_size.height.0 > 0 {
+            return self.viewport_size;
+        }
+        let drawable_size = self.layer.drawableSize();
+        size(
+            DevicePixels(drawable_size.width.ceil().max(0.) as i32),
+            DevicePixels(drawable_size.height.ceil().max(0.) as i32),
+        )
+    }
+
+    fn apply_backing_drawable_size(
+        &mut self,
+        new_backing: Size<DevicePixels>,
+        prefetch_next: bool,
+    ) {
+        let width = new_backing.width.0.max(0) as usize;
+        let height = new_backing.height.0.max(0) as usize;
         let drawable_size = CGSize {
             width: width as f64,
             height: height as f64,
         };
-        let current_size = self.layer.drawableSize();
-        let size_changed = current_size.width != drawable_size.width
-            || current_size.height != drawable_size.height;
-        if size_changed {
+        let current_layer_size = self.layer.drawableSize();
+        let normalized_backing = size(DevicePixels(width as i32), DevicePixels(height as i32));
+        let backing_changed = current_layer_size.width != drawable_size.width
+            || current_layer_size.height != drawable_size.height
+            || self.backing_size != normalized_backing;
+        self.backing_size = normalized_backing;
+        if backing_changed {
             self.layer.setDrawableSize(drawable_size);
         }
         self.expected_drawable_size
             .store(pack_drawable_size(width, height), Ordering::Release);
+        self.sync_metal_layer_geometry();
 
-        // Нулевой размер встречается до первого layout окна; нулевые текстуры вызывают SIGABRT.
-        // https://github.com/zed-industries/zed/issues/36229
-        if width == 0 || height == 0 {
-            self.path_intermediate_texture = None;
-            self.path_intermediate_msaa_texture = None;
-            if let Some(prefetcher) = &self.drawable_prefetcher {
+        if backing_changed && let Some(prefetcher) = &self.drawable_prefetcher {
+            if width == 0 || height == 0 {
                 prefetcher.invalidate_target(|_| false, false);
-            }
-            return;
-        }
-
-        if size_changed {
-            self.last_resize_frame = self.frame_index;
-            if let Some(prefetcher) = &self.drawable_prefetcher {
-                let prefetch_next = !self.presents_with_transaction;
+            } else {
                 prefetcher.invalidate_target(
                     |drawable: &AssertSend<Retained<MetalDrawable>>| {
                         let texture = drawable.texture();
@@ -1507,6 +1691,66 @@ impl MetalRenderer {
                     prefetch_next,
                 );
             }
+        }
+    }
+
+    fn sync_metal_layer_geometry(&mut self) {
+        let host_ptr = Retained::as_ptr(&self.host_layer) as Id;
+        let (contents_scale, host_bounds, host_flipped) = unsafe {
+            let scale: f64 = msg_send![host_ptr, contentsScale];
+            let bounds: NSRect = msg_send![host_ptr, bounds];
+            let flipped: bool = msg_send![host_ptr, isGeometryFlipped];
+            (
+                if scale.is_finite() && scale > 0.0 {
+                    scale
+                } else {
+                    1.0
+                },
+                bounds,
+                flipped,
+            )
+        };
+        let frame = metal_sublayer_frame(
+            self.viewport_size,
+            self.backing_size,
+            host_bounds.size.height,
+            contents_scale,
+            host_flipped,
+        );
+        let unchanged = self
+            .last_metal_layer_geometry
+            .is_some_and(|(last_scale, last_frame)| {
+                last_scale == contents_scale
+                    && last_frame.origin.x == frame.origin.x
+                    && last_frame.origin.y == frame.origin.y
+                    && last_frame.size.width == frame.size.width
+                    && last_frame.size.height == frame.size.height
+            });
+        if unchanged {
+            return;
+        }
+        self.last_metal_layer_geometry = Some((contents_scale, frame));
+        let layer_ptr = Retained::as_ptr(&self.layer) as Id;
+        unsafe {
+            let _: () = msg_send![class!(CATransaction), begin];
+            let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
+            let _: () = msg_send![layer_ptr, setContentsScale: contents_scale];
+            let _: () = msg_send![layer_ptr, setFrame: frame];
+            let _: () = msg_send![class!(CATransaction), commit];
+        }
+    }
+
+    fn maybe_shrink_backing_drawable_size(&mut self, viewport_size: Size<DevicePixels>) {
+        if self.presents_with_transaction {
+            return;
+        }
+        if backing_drawable_should_shrink(
+            self.backing_size,
+            viewport_size,
+            self.frame_index.saturating_sub(self.last_resize_frame),
+            self.root_presentation_queue.in_flight(),
+        ) {
+            self.apply_backing_drawable_size(viewport_size, true);
         }
     }
 
@@ -1534,7 +1778,12 @@ impl MetalRenderer {
     }
 
     pub fn update_transparency(&self, transparent: bool) {
-        self.layer.setOpaque(!transparent);
+        let opaque = !transparent;
+        unsafe {
+            let host_ptr = Retained::as_ptr(&self.host_layer) as Id;
+            let _: () = msg_send![host_ptr, setOpaque: Bool::from(opaque)];
+        }
+        self.layer.setOpaque(opaque);
     }
 
     pub fn destroy(&self) {
@@ -1543,7 +1792,7 @@ impl MetalRenderer {
 
     pub fn update_raster_compositor_transforms(&mut self) {
         let contents_scale: f64 =
-            unsafe { msg_send![Retained::as_ptr(&self.layer) as Id, contentsScale] };
+            unsafe { msg_send![Retained::as_ptr(&self.host_layer) as Id, contentsScale] };
         let samples = self.raster_compositor_presentation_samples.clone();
         for compositor in self.raster_compositor_layers.values_mut() {
             apply_raster_compositor_transform(
@@ -1557,7 +1806,7 @@ impl MetalRenderer {
 
     pub fn latch_raster_compositor_transform(&mut self, compositor_id: u64) -> bool {
         let contents_scale: f64 =
-            unsafe { msg_send![Retained::as_ptr(&self.layer) as Id, contentsScale] };
+            unsafe { msg_send![Retained::as_ptr(&self.host_layer) as Id, contentsScale] };
         let samples = self.raster_compositor_presentation_samples.clone();
         let Some(compositor) = self.raster_compositor_layers.get_mut(&compositor_id) else {
             return false;
@@ -1585,7 +1834,7 @@ impl MetalRenderer {
             if !self.raster_compositor_layers.contains_key(&id) {
                 let compositor = new_raster_compositor_layer(
                     &self.device,
-                    &self.layer,
+                    &self.host_layer,
                     surface.handle.clone(),
                     surface.captured_transform,
                     surface.clip_bounds,
@@ -1606,7 +1855,7 @@ impl MetalRenderer {
                 compositor.captured_transform = surface.captured_transform;
                 compositor.clip_bounds = surface.clip_bounds;
                 compositor.raster_bounds = surface.raster_bounds;
-                configure_raster_compositor_geometry(compositor, &self.layer);
+                configure_raster_compositor_geometry(compositor, &self.host_layer);
                 compositor.layer.clone()
             };
             self.draw_scene_to_compositor(&surface.scene, &layer, surface.raster_bounds);
@@ -1695,17 +1944,19 @@ impl MetalRenderer {
         }
         drop(pool);
         self.synchronize_raster_compositors(scene);
-        let layer = self.layer.clone();
-        let viewport_size = layer.drawableSize();
-        let viewport_size: Size<DevicePixels> = size(
-            (viewport_size.width.ceil() as i32).into(),
-            (viewport_size.height.ceil() as i32).into(),
-        );
-        let viewport = Viewport {
-            size: viewport_size,
-            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
-        };
+        self.sync_metal_layer_geometry();
+        let viewport_size = self.active_viewport_size();
+        if viewport_size.width.0 <= 0 || viewport_size.height.0 <= 0 {
+            let deferred = mem::take(&mut self.raster_compositor_deferred_renders);
+            self.commit_deferred_renders(deferred);
+            return;
+        }
+        self.maybe_shrink_backing_drawable_size(viewport_size);
         self.maybe_shrink_path_intermediate_textures(viewport_size);
+        let layer = self.layer.clone();
+        let backing_size = layer.drawableSize();
+        let backing_width = backing_size.width.ceil().max(0.) as usize;
+        let backing_height = backing_size.height.ceil().max(0.) as usize;
         #[cfg(feature = "frame-trace")]
         let frame_trace_detailed = crate::frame_trace::is_detailed_enabled();
         #[cfg(feature = "frame-trace")]
@@ -1724,10 +1975,9 @@ impl MetalRenderer {
             event.timestamp_ns = next_drawable_started_ns.unwrap_or_default();
             crate::frame_trace::record(event);
         }
-        let drawable_matches_viewport = |drawable: &AssertSend<Retained<MetalDrawable>>| {
+        let drawable_matches_backing = |drawable: &AssertSend<Retained<MetalDrawable>>| {
             let texture = drawable.texture();
-            texture.width() == viewport_size.width.0 as usize
-                && texture.height() == viewport_size.height.0 as usize
+            texture.width() == backing_width && texture.height() == backing_height
         };
         let acquired_drawable = match &self.drawable_prefetcher {
             None => layer
@@ -1738,9 +1988,9 @@ impl MetalRenderer {
             // освобождается лишь после фиксации транзакции, которую держит этот же поток, и
             // бесконечное ожидание длилось бы до секунды. Не дождавшись, кадр откладывается.
             Some(prefetcher) => match if self.presents_with_transaction {
-                prefetcher.take_blocking(drawable_matches_viewport, SYNC_FRAME_DRAWABLE_WAIT)
+                prefetcher.take_blocking(drawable_matches_backing, SYNC_FRAME_DRAWABLE_WAIT)
             } else {
-                prefetcher.try_take(drawable_matches_viewport)
+                prefetcher.try_take(drawable_matches_backing)
             } {
                 DrawableTake::Ready(drawable) => Ok(drawable),
                 DrawableTake::NotReady => Err(DrawableMiss::NotReady),
@@ -1767,8 +2017,10 @@ impl MetalRenderer {
                 }
                 match miss {
                     DrawableMiss::Unavailable => log::error!(
-                        "failed to retrieve next drawable, drawable size: {:?}",
-                        viewport_size
+                        "failed to retrieve next drawable, drawable size: {:?} (backing: {}x{})",
+                        viewport_size,
+                        backing_width,
+                        backing_height,
                     ),
                     DrawableMiss::NotReady => self.deferred_presentation = true,
                 }
@@ -1778,6 +2030,14 @@ impl MetalRenderer {
             }
         };
         let drawable: &MetalDrawable = &acquired_drawable.0;
+        let drawable_texture = drawable.texture();
+        let viewport = Viewport {
+            size: size(
+                DevicePixels(viewport_size.width.0.min(drawable_texture.width() as i32)),
+                DevicePixels(viewport_size.height.0.min(drawable_texture.height() as i32)),
+            ),
+            origin: point(ScaledPixels(0.), ScaledPixels(0.)),
+        };
         #[cfg(feature = "frame-trace")]
         let trace_next_drawable_wait_ns = next_drawable_started_ns
             .map(|next_drawable_started_ns| {
@@ -4414,7 +4674,16 @@ fn new_command_encoder(
     viewport: Viewport,
     configure_color_attachment: impl Fn(&MTLRenderPassColorAttachmentDescriptor),
 ) -> Retained<MtlRenderCommandEncoder> {
+    let target_width = target.width().max(1);
+    let target_height = target.height().max(1);
+    let render_width = (viewport.size.width.0.max(1) as usize).min(target_width);
+    let render_height = (viewport.size.height.0.max(1) as usize).min(target_height);
+
     let render_pass_descriptor = MTLRenderPassDescriptor::new();
+    // При квантованном CAMetalLayer ограничиваем render pass, viewport и scissor точным
+    // логическим viewport: GPU не чистит отсечённый хвост и не рисует за его пределы.
+    render_pass_descriptor.setRenderTargetWidth(render_width);
+    render_pass_descriptor.setRenderTargetHeight(render_height);
     let color_attachment = unsafe {
         render_pass_descriptor
             .colorAttachments()
@@ -4430,10 +4699,16 @@ fn new_command_encoder(
     command_encoder.setViewport(MTLViewport {
         originX: 0.0,
         originY: 0.0,
-        width: i32::from(viewport.size.width) as f64,
-        height: i32::from(viewport.size.height) as f64,
+        width: render_width as f64,
+        height: render_height as f64,
         znear: 0.0,
         zfar: 1.0,
+    });
+    command_encoder.setScissorRect(MTLScissorRect {
+        x: 0,
+        y: 0,
+        width: render_width,
+        height: render_height,
     });
     command_encoder
 }
@@ -6441,6 +6716,355 @@ mod path_region_tests {
             assert_eq!(
                 differing, 0,
                 "{name}: {differing} channels differ when rendering from oversized dirty 768x512 intermediate texture"
+            );
+        }
+    }
+
+    #[test]
+    fn backing_drawable_size_policy_and_sublayer_frame_math() {
+        // Первое ненулевое открытие — точный размер без лишней памяти.
+        assert_eq!(
+            next_backing_drawable_size(
+                size(DevicePixels(0), DevicePixels(0)),
+                size(DevicePixels(2560), DevicePixels(1600)),
+            ),
+            size(DevicePixels(2560), DevicePixels(1600)),
+        );
+        // Уменьшение и возврат в пределах текущего backing не меняют `drawableSize`.
+        assert_eq!(
+            next_backing_drawable_size(
+                size(DevicePixels(2560), DevicePixels(1600)),
+                size(DevicePixels(1120), DevicePixels(1600)),
+            ),
+            size(DevicePixels(2560), DevicePixels(1600)),
+        );
+        assert_eq!(
+            next_backing_drawable_size(
+                size(DevicePixels(2560), DevicePixels(1600)),
+                size(DevicePixels(2560), DevicePixels(1600)),
+            ),
+            size(DevicePixels(2560), DevicePixels(1600)),
+        );
+        // Расширение сверх backing квантуется вверх шагом 512 только по превышенной оси.
+        assert_eq!(
+            next_backing_drawable_size(
+                size(DevicePixels(1120), DevicePixels(1600)),
+                size(DevicePixels(1192), DevicePixels(1600)),
+            ),
+            size(DevicePixels(1536), DevicePixels(1600)),
+        );
+        assert_eq!(
+            next_backing_drawable_size(
+                size(DevicePixels(1536), DevicePixels(1600)),
+                size(DevicePixels(1536), DevicePixels(1700)),
+            ),
+            size(DevicePixels(1536), DevicePixels(2048)),
+        );
+        assert_eq!(
+            next_backing_drawable_size(
+                size(DevicePixels(2560), DevicePixels(1600)),
+                size(DevicePixels(0), DevicePixels(1600)),
+            ),
+            size(DevicePixels(0), DevicePixels(0)),
+        );
+
+        // Сжатие разрешено только через >= 120 кадров, при > 2x площади и при пустой очереди показа.
+        let backing = size(DevicePixels(2560), DevicePixels(1600));
+        let small = size(DevicePixels(1120), DevicePixels(1600));
+        assert!(!backing_drawable_should_shrink(
+            backing,
+            small,
+            BACKING_DRAWABLE_SHRINK_IDLE_FRAMES - 1,
+            0
+        ));
+        assert!(!backing_drawable_should_shrink(
+            backing,
+            small,
+            BACKING_DRAWABLE_SHRINK_IDLE_FRAMES,
+            1
+        ));
+        assert!(!backing_drawable_should_shrink(
+            backing,
+            size(DevicePixels(2000), DevicePixels(1600)),
+            BACKING_DRAWABLE_SHRINK_IDLE_FRAMES,
+            0
+        ));
+        assert!(backing_drawable_should_shrink(
+            backing,
+            small,
+            BACKING_DRAWABLE_SHRINK_IDLE_FRAMES,
+            0
+        ));
+
+        // Ось Y (non-flipped): верх дочернего CAMetalLayer привязан к верху host_layer.
+        let frame = metal_sublayer_frame(
+            size(DevicePixels(1120), DevicePixels(1000)),
+            size(DevicePixels(2560), DevicePixels(1600)),
+            500.0,
+            2.0,
+            false,
+        );
+        assert_eq!(frame.origin.x, 0.0);
+        assert_eq!(frame.origin.y, -300.0);
+        assert_eq!(frame.size.width, 1280.0);
+        assert_eq!(frame.size.height, 800.0);
+        assert_eq!(frame.origin.y + frame.size.height, 500.0);
+
+        let flipped_frame = metal_sublayer_frame(
+            size(DevicePixels(1120), DevicePixels(1000)),
+            size(DevicePixels(2560), DevicePixels(1600)),
+            500.0,
+            2.0,
+            true,
+        );
+        assert_eq!(flipped_frame.origin.y, 0.0);
+        assert_eq!(flipped_frame.size.width, 1280.0);
+        assert_eq!(flipped_frame.size.height, 800.0);
+    }
+
+    #[test]
+    fn host_layer_and_quantized_metal_sublayer_lifecycle() {
+        if MTLCreateSystemDefaultDevice().is_none() {
+            return;
+        }
+        let pool = Arc::new(Mutex::new(InstanceBufferPool {
+            buffer_size: 4 * 1024 * 1024,
+            buffers: Vec::new(),
+        }));
+        let mut renderer = MetalRenderer::new(pool, false);
+        unsafe {
+            let host_ptr = renderer.layer_ptr() as Id;
+            let metal_ptr = Retained::as_ptr(&renderer.layer) as Id;
+            let masks_to_bounds: bool = msg_send![host_ptr, masksToBounds];
+            let host_redraw: bool = msg_send![host_ptr, needsDisplayOnBoundsChange];
+            let metal_redraw: bool = msg_send![metal_ptr, needsDisplayOnBoundsChange];
+            assert!(masks_to_bounds);
+            assert!(host_redraw);
+            assert!(!metal_redraw);
+        }
+
+        // Открытие 2560x1600, затем цикл сжатия/возврата 1280 -> 560 -> 1280 без смены drawableSize.
+        renderer.update_drawable_size(size(DevicePixels(2560), DevicePixels(1600)));
+        assert_eq!(
+            (
+                renderer.layer.drawableSize().width as i32,
+                renderer.layer.drawableSize().height as i32
+            ),
+            (2560, 1600)
+        );
+        renderer.update_drawable_size(size(DevicePixels(1120), DevicePixels(1600)));
+        assert_eq!(
+            renderer.viewport_size,
+            size(DevicePixels(1120), DevicePixels(1600))
+        );
+        assert_eq!(
+            (
+                renderer.layer.drawableSize().width as i32,
+                renderer.layer.drawableSize().height as i32
+            ),
+            (2560, 1600)
+        );
+        renderer.update_drawable_size(size(DevicePixels(2560), DevicePixels(1600)));
+        assert_eq!(
+            (
+                renderer.layer.drawableSize().width as i32,
+                renderer.layer.drawableSize().height as i32
+            ),
+            (2560, 1600)
+        );
+
+        // Рост за пределы 2560 квантуется шагом 512 -> 3072.
+        renderer.update_drawable_size(size(DevicePixels(2600), DevicePixels(1600)));
+        assert_eq!(
+            (
+                renderer.layer.drawableSize().width as i32,
+                renderer.layer.drawableSize().height as i32
+            ),
+            (3072, 1600)
+        );
+
+        // Прозрачность синхронно обновляется на обоих слоях.
+        renderer.update_transparency(true);
+        unsafe {
+            let host_opaque: bool = msg_send![renderer.layer_ptr() as Id, isOpaque];
+            assert!(!host_opaque);
+            assert!(!renderer.layer.isOpaque());
+        }
+        renderer.update_transparency(false);
+        unsafe {
+            let host_opaque: bool = msg_send![renderer.layer_ptr() as Id, isOpaque];
+            assert!(host_opaque);
+            assert!(renderer.layer.isOpaque());
+        }
+
+        // Выход из `presentsWithTransaction` сжимает backing до точного viewport_size.
+        renderer.update_drawable_size(size(DevicePixels(1120), DevicePixels(1600)));
+        renderer.set_presents_with_transaction(true);
+        renderer.set_presents_with_transaction(false);
+        assert_eq!(
+            (
+                renderer.layer.drawableSize().width as i32,
+                renderer.layer.drawableSize().height as i32
+            ),
+            (1120, 1600)
+        );
+
+        // Асинхронный отложенный shrink ждёт и >= 120 кадров, и `in_flight == 0`.
+        renderer.update_drawable_size(size(DevicePixels(2600), DevicePixels(1600)));
+        renderer.frame_index = 20;
+        renderer.update_drawable_size(size(DevicePixels(1120), DevicePixels(1600)));
+        renderer.frame_index = 20 + BACKING_DRAWABLE_SHRINK_IDLE_FRAMES;
+        let in_flight_seq = renderer.root_presentation_queue.submit();
+        renderer.maybe_shrink_backing_drawable_size(size(DevicePixels(1120), DevicePixels(1600)));
+        assert_eq!(
+            renderer.layer.drawableSize().width as i32,
+            3072,
+            "backing must not shrink while frames are in flight"
+        );
+        renderer.root_presentation_queue.complete(in_flight_seq);
+        renderer.maybe_shrink_backing_drawable_size(size(DevicePixels(1120), DevicePixels(1600)));
+        assert_eq!(
+            (
+                renderer.layer.drawableSize().width as i32,
+                renderer.layer.drawableSize().height as i32
+            ),
+            (1120, 1600)
+        );
+    }
+
+    #[test]
+    fn oversized_target_texture_renders_exact_viewport_and_preserves_tail_outside_scissor() {
+        if MTLCreateSystemDefaultDevice().is_none() {
+            return;
+        }
+        let pool = Arc::new(Mutex::new(InstanceBufferPool {
+            buffer_size: 4 * 1024 * 1024,
+            buffers: Vec::new(),
+        }));
+        let mut renderer = MetalRenderer::new(pool, false);
+        let scene = scene_with_crossing_batches();
+        let reference = render(&mut renderer, &scene);
+
+        const BACKING_W: usize = 768;
+        const BACKING_H: usize = 512;
+        let descriptor = MTLTextureDescriptor::new();
+        unsafe {
+            descriptor.setWidth(BACKING_W);
+            descriptor.setHeight(BACKING_H);
+        }
+        descriptor.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        descriptor.setStorageMode(MTLStorageMode::Private);
+        descriptor.setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
+        let target = renderer
+            .device
+            .newTextureWithDescriptor(&descriptor)
+            .expect("failed to allocate oversized target texture");
+
+        // Заливаем всю 768x512 текстуру контрольным цветом BGRA=(0x11, 0x22, 0x33, 0xFF).
+        let command_buffer = renderer
+            .command_queue
+            .commandBuffer()
+            .expect("failed to create test command buffer");
+        let sentinel_pass = MTLRenderPassDescriptor::new();
+        let attachment = unsafe { sentinel_pass.colorAttachments().objectAtIndexedSubscript(0) };
+        attachment.setTexture(Some(&target));
+        attachment.setLoadAction(MTLLoadAction::Clear);
+        attachment.setStoreAction(MTLStoreAction::Store);
+        attachment.setClearColor(MTLClearColor {
+            red: f64::from(0x33) / 255.0,
+            green: f64::from(0x22) / 255.0,
+            blue: f64::from(0x11) / 255.0,
+            alpha: 1.0,
+        });
+        let sentinel_encoder = command_buffer
+            .renderCommandEncoderWithDescriptor(&sentinel_pass)
+            .expect("sentinel clear encoder");
+        sentinel_encoder.endEncoding();
+
+        let mut instance_buffer = renderer
+            .instance_buffer_pool
+            .lock()
+            .acquire(&renderer.device, renderer.is_unified_memory);
+        let mut offset = 0;
+        renderer
+            .encode_scene(
+                &scene,
+                &target,
+                viewport(),
+                &command_buffer,
+                &mut instance_buffer,
+                &mut offset,
+                1.,
+            )
+            .expect("scene fits the instance buffer");
+
+        let bytes_per_row = BACKING_W * 4;
+        let length = bytes_per_row * BACKING_H;
+        let readback = renderer
+            .device
+            .newBufferWithLength_options(length, MTLResourceOptions::StorageModeShared)
+            .expect("failed to allocate oversized readback buffer");
+        let blit = command_buffer
+            .blitCommandEncoder()
+            .expect("failed to create blit encoder");
+        unsafe {
+            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toBuffer_destinationOffset_destinationBytesPerRow_destinationBytesPerImage_options(
+                &target,
+                0,
+                0,
+                MTLOrigin { x: 0, y: 0, z: 0 },
+                MTLSize {
+                    width: BACKING_W,
+                    height: BACKING_H,
+                    depth: 1,
+                },
+                &readback,
+                0,
+                bytes_per_row,
+                length,
+                MTLBlitOption::None,
+            );
+        }
+        blit.endEncoding();
+        command_buffer.commit();
+        command_buffer.waitUntilCompleted();
+        renderer
+            .instance_buffer_pool
+            .lock()
+            .release(instance_buffer);
+
+        let full_pixels = unsafe {
+            std::slice::from_raw_parts(readback.contents().as_ptr() as *const u8, length)
+        };
+
+        // Верхний левый прямоугольник [0..WIDTH, 0..HEIGHT] обязан побитово совпасть с эталоном.
+        let mut differing = 0usize;
+        for y in 0..HEIGHT as usize {
+            let ref_row = &reference[y * WIDTH as usize * 4..(y + 1) * WIDTH as usize * 4];
+            let cand_row = &full_pixels[y * bytes_per_row..y * bytes_per_row + WIDTH as usize * 4];
+            differing += ref_row
+                .iter()
+                .zip(cand_row)
+                .filter(|(left, right)| left != right)
+                .count();
+        }
+        assert_eq!(
+            differing, 0,
+            "{differing} channels differ inside [0..{WIDTH}, 0..{HEIGHT}] of oversized 768x512 target"
+        );
+
+        // Хвост вне [0..WIDTH, 0..HEIGHT] не должен затрагиваться ни clear, ни draw.
+        for (x, y) in [
+            (WIDTH as usize, 0),
+            (300, 50),
+            (0, HEIGHT as usize),
+            (BACKING_W - 1, BACKING_H - 1),
+        ] {
+            let pixel_offset = y * bytes_per_row + x * 4;
+            assert_eq!(
+                &full_pixels[pixel_offset..pixel_offset + 4],
+                &[0x11, 0x22, 0x33, 0xFF],
+                "tail pixel ({x}, {y}) outside logical viewport was modified"
             );
         }
     }
