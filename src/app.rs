@@ -632,6 +632,12 @@ impl GpuiMode {
         }
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    #[inline]
+    pub(crate) fn is_test(&self) -> bool {
+        matches!(self, GpuiMode::Test { .. })
+    }
+
     #[inline]
     pub(crate) fn skip_drawing(&self) -> bool {
         match self {
@@ -1511,18 +1517,24 @@ impl App {
                     }
                 }
             } else {
+                // Синхронный `window.draw` в конце цикла эффектов нужен только тестовому
+                // контуру (`TestAppContext`), где нет платформенного цикла кадров.
+                // На нативном `Application` при активной фиче `test-support` он вызывал бы
+                // лишние холостые отрисовки с немедленным `.clear()` поверх `on_request_frame`.
                 #[cfg(any(test, feature = "test-support"))]
-                for window in self
-                    .windows
-                    .values()
-                    .filter_map(|window| {
-                        let window = window.as_deref()?;
-                        window.invalidator.is_dirty().then_some(window.handle)
-                    })
-                    .collect::<Vec<_>>()
-                {
-                    self.update_window(window, |_, window, cx| window.draw(cx).clear())
-                        .unwrap();
+                if self.mode.is_test() {
+                    for window in self
+                        .windows
+                        .values()
+                        .filter_map(|window| {
+                            let window = window.as_deref()?;
+                            window.invalidator.is_dirty().then_some(window.handle)
+                        })
+                        .collect::<Vec<_>>()
+                    {
+                        self.update_window(window, |_, window, cx| window.draw(cx).clear())
+                            .log_err();
+                    }
                 }
 
                 if self.pending_effects.is_empty() {
@@ -2788,5 +2800,105 @@ mod test {
         });
 
         assert_eq!(*observation_count.borrow(), 2);
+    }
+
+    #[test]
+    fn test_flush_effects_draws_dirty_windows_only_in_test_mode() -> super::Result<()> {
+        use std::{cell::Cell, sync::Arc};
+
+        use rand::{SeedableRng, rngs::StdRng};
+
+        use super::{App, NullHttpClient};
+        use crate::{
+            BackgroundExecutor, Bounds, Context, Empty, ForegroundExecutor, IntoElement,
+            NoopTextSystem, Render, TestDispatcher, TestPlatform, Window, WindowBounds,
+            WindowOptions,
+        };
+
+        struct CountingView {
+            render_count: Rc<Cell<usize>>,
+        }
+
+        impl Render for CountingView {
+            fn render(
+                &mut self,
+                _window: &mut Window,
+                _cx: &mut Context<Self>,
+            ) -> impl IntoElement {
+                self.render_count.set(self.render_count.get() + 1);
+                Empty
+            }
+        }
+
+        // В `TestAppContext` (`GpuiMode::Test`) `flush_effects` синхронно рисует dirty-окно.
+        let test_render_count = Rc::new(Cell::new(0));
+        let mut test_cx = TestAppContext::single();
+        let test_window = test_cx.add_window(|_, _| CountingView {
+            render_count: test_render_count.clone(),
+        });
+        assert_eq!(test_render_count.get(), 1);
+
+        test_cx.update(|cx| {
+            test_window.update(cx, |_, window, cx| {
+                window.refresh();
+                cx.notify();
+            })
+        })?;
+        assert_eq!(test_render_count.get(), 2);
+        let test_dirty = test_cx
+            .update(|cx| test_window.update(cx, |_, window, _| window.invalidator.is_dirty()))?;
+        assert!(!test_dirty);
+        test_cx.quit();
+
+        // В не-тестовом `App` (`GpuiMode::Production`, как у нативного `Application`)
+        // `flush_effects` не запускает синхронный `window.draw().clear()` даже при `test-support`.
+        let dispatcher = Arc::new(TestDispatcher::new(StdRng::seed_from_u64(0)));
+        let background_executor = BackgroundExecutor::new(dispatcher.clone());
+        let foreground_executor = ForegroundExecutor::new(dispatcher);
+        let platform = TestPlatform::new_with_text_system(
+            background_executor,
+            foreground_executor,
+            Arc::new(NoopTextSystem),
+        );
+        let production_app = App::new_app(platform, Arc::new(()), Arc::new(NullHttpClient));
+        let bounds = Bounds::maximized(None, &production_app.borrow());
+        let production_render_count = Rc::new(Cell::new(0));
+        let production_window = production_app.borrow_mut().open_window(
+            WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            },
+            |_, cx| {
+                cx.new(|_| CountingView {
+                    render_count: production_render_count.clone(),
+                })
+            },
+        )?;
+        assert_eq!(production_render_count.get(), 1);
+
+        production_app.borrow_mut().update(|cx| {
+            production_window.update(cx, |_, window, cx| {
+                window.refresh();
+                cx.notify();
+            })
+        })?;
+        assert_eq!(production_render_count.get(), 1);
+        let production_dirty = production_app.borrow_mut().update(|cx| {
+            production_window.update(cx, |_, window, _| window.invalidator.is_dirty())
+        })?;
+        assert!(production_dirty);
+
+        // Явный такт отрисовки (`request_frame` / `window.draw`) снимает dirty и рисует кадр.
+        let production_any_window: crate::AnyWindowHandle = production_window.into();
+        production_app.borrow_mut().update(|cx| {
+            cx.update_window(production_any_window, |_, window, cx| {
+                window.draw(cx).clear();
+                assert!(!window.invalidator.is_dirty());
+            })
+        })?;
+        assert_eq!(production_render_count.get(), 2);
+        production_app.borrow_mut().shutdown();
+
+        Ok(())
     }
 }
