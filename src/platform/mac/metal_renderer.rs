@@ -18,7 +18,7 @@ use objc2::{
     rc::{Retained, autoreleasepool},
     runtime::{Bool, ProtocolObject},
 };
-use objc2_core_foundation::{CFRetained, CGAffineTransform, CGSize};
+use objc2_core_foundation::{CFRetained, CGAffineTransform, CGPoint, CGRect, CGSize};
 use objc2_core_video::{
     CVMetalTexture, CVMetalTextureCache, CVMetalTextureGetTexture, CVPixelBufferGetHeight,
     CVPixelBufferGetHeightOfPlane, CVPixelBufferGetPixelFormatType, CVPixelBufferGetWidth,
@@ -39,7 +39,7 @@ use objc2_metal::{
     MTLStoreAction, MTLTexture, MTLTextureDescriptor, MTLTextureType, MTLTextureUsage, MTLViewport,
 };
 use objc2_quartz_core::{
-    CAAutoresizingMask, CACurrentMediaTime, CALayer, CAMetalDrawable, CAMetalLayer,
+    CAAutoresizingMask, CACurrentMediaTime, CALayer, CAMetalDrawable, CAMetalLayer, CATransaction,
 };
 use parking_lot::Mutex;
 
@@ -503,7 +503,7 @@ fn metal_sublayer_frame(
     host_bounds_height: f64,
     contents_scale: f64,
     host_geometry_flipped: bool,
-) -> NSRect {
+) -> CGRect {
     let scale = if contents_scale.is_finite() && contents_scale > 0.0 {
         contents_scale
     } else {
@@ -521,20 +521,21 @@ fn metal_sublayer_frame(
     } else {
         view_height - surface_height
     };
-    NSRect {
-        origin: NSPoint {
+    CGRect {
+        origin: CGPoint {
             x: 0.0,
             y: origin_y,
         },
-        size: NSSize {
+        size: CGSize {
             width: surface_width,
             height: surface_height,
         },
     }
 }
 
-fn disable_layer_implicit_actions(layer_ptr: Id) {
+fn disable_layer_implicit_actions(layer: &CALayer) {
     autoreleasepool(|_| unsafe {
+        let layer_ptr = layer as *const CALayer as Id;
         let null_action: Id = msg_send![class!(NSNull), null];
         let actions: Id = msg_send![class!(NSMutableDictionary), dictionaryWithCapacity: 4usize];
         for key in ["bounds", "position", "contentsScale", "sublayers"] {
@@ -970,7 +971,7 @@ pub(crate) struct MetalRenderer {
     viewport_size: Size<DevicePixels>,
     /// Фактический `CAMetalLayer.drawableSize` (`>= viewport_size` при ресайзе).
     backing_size: Size<DevicePixels>,
-    last_metal_layer_geometry: Option<(f64, NSRect)>,
+    last_metal_layer_geometry: Option<(f64, CGRect)>,
     is_unified_memory: bool,
     presents_with_transaction: bool,
     /// Заранее взятые drawable основного слоя (по умолчанию; `GPUI_ASYNC_DRAWABLE=0` отключает). `None` — прежний
@@ -1089,22 +1090,16 @@ impl MetalRenderer {
         // adding a full frame of latency to interactive surfaces with short GPU workloads.
         layer.setMaximumDrawableCount(2);
         layer.setAllowsNextDrawableTimeout(false);
-        unsafe {
-            let host_ptr = Retained::as_ptr(&host_layer) as Id;
-            let layer_ptr = Retained::as_ptr(&layer) as Id;
-            let _: () = msg_send![host_ptr, setMasksToBounds: Bool::YES];
-            let _: () = msg_send![host_ptr, setOpaque: Bool::from(!transparent)];
-            let _: () = msg_send![host_ptr, setBackgroundColor: NIL];
-            let _: () = msg_send![host_ptr, setNeedsDisplayOnBoundsChange: Bool::YES];
-            let _: () = msg_send![
-                host_ptr,
-                setAutoresizingMask: CAAutoresizingMask::LayerWidthSizable
-                    | CAAutoresizingMask::LayerHeightSizable
-            ];
-            let _: () = msg_send![layer_ptr, setNeedsDisplayOnBoundsChange: Bool::NO];
-            disable_layer_implicit_actions(layer_ptr);
-            let _: () = msg_send![host_ptr, addSublayer: layer_ptr];
-        }
+        // У свежесозданного `CALayer::new()` свойство `backgroundColor` уже равно `nil`.
+        host_layer.setMasksToBounds(true);
+        host_layer.setOpaque(!transparent);
+        host_layer.setNeedsDisplayOnBoundsChange(true);
+        host_layer.setAutoresizingMask(
+            CAAutoresizingMask::LayerWidthSizable | CAAutoresizingMask::LayerHeightSizable,
+        );
+        layer.setNeedsDisplayOnBoundsChange(false);
+        disable_layer_implicit_actions(&layer);
+        host_layer.addSublayer(&layer);
         #[cfg(any(feature = "runtime_shaders", runtime_shaders))]
         let library = device
             .newLibraryWithSource_options_error(
@@ -1695,21 +1690,14 @@ impl MetalRenderer {
     }
 
     fn sync_metal_layer_geometry(&mut self) {
-        let host_ptr = Retained::as_ptr(&self.host_layer) as Id;
-        let (contents_scale, host_bounds, host_flipped) = unsafe {
-            let scale: f64 = msg_send![host_ptr, contentsScale];
-            let bounds: NSRect = msg_send![host_ptr, bounds];
-            let flipped: bool = msg_send![host_ptr, isGeometryFlipped];
-            (
-                if scale.is_finite() && scale > 0.0 {
-                    scale
-                } else {
-                    1.0
-                },
-                bounds,
-                flipped,
-            )
+        let raw_scale = self.host_layer.contentsScale();
+        let contents_scale = if raw_scale.is_finite() && raw_scale > 0.0 {
+            raw_scale
+        } else {
+            1.0
         };
+        let host_bounds = self.host_layer.bounds();
+        let host_flipped = self.host_layer.isGeometryFlipped();
         let frame = metal_sublayer_frame(
             self.viewport_size,
             self.backing_size,
@@ -1730,14 +1718,11 @@ impl MetalRenderer {
             return;
         }
         self.last_metal_layer_geometry = Some((contents_scale, frame));
-        let layer_ptr = Retained::as_ptr(&self.layer) as Id;
-        unsafe {
-            let _: () = msg_send![class!(CATransaction), begin];
-            let _: () = msg_send![class!(CATransaction), setDisableActions: Bool::YES];
-            let _: () = msg_send![layer_ptr, setContentsScale: contents_scale];
-            let _: () = msg_send![layer_ptr, setFrame: frame];
-            let _: () = msg_send![class!(CATransaction), commit];
-        }
+        CATransaction::begin();
+        CATransaction::setDisableActions(true);
+        self.layer.setContentsScale(contents_scale);
+        self.layer.setFrame(frame);
+        CATransaction::commit();
     }
 
     fn maybe_shrink_backing_drawable_size(&mut self, viewport_size: Size<DevicePixels>) {
@@ -1779,10 +1764,7 @@ impl MetalRenderer {
 
     pub fn update_transparency(&self, transparent: bool) {
         let opaque = !transparent;
-        unsafe {
-            let host_ptr = Retained::as_ptr(&self.host_layer) as Id;
-            let _: () = msg_send![host_ptr, setOpaque: Bool::from(opaque)];
-        }
+        self.host_layer.setOpaque(opaque);
         self.layer.setOpaque(opaque);
     }
 
@@ -1791,8 +1773,7 @@ impl MetalRenderer {
     }
 
     pub fn update_raster_compositor_transforms(&mut self) {
-        let contents_scale: f64 =
-            unsafe { msg_send![Retained::as_ptr(&self.host_layer) as Id, contentsScale] };
+        let contents_scale = self.host_layer.contentsScale();
         let samples = self.raster_compositor_presentation_samples.clone();
         for compositor in self.raster_compositor_layers.values_mut() {
             apply_raster_compositor_transform(
@@ -1805,8 +1786,7 @@ impl MetalRenderer {
     }
 
     pub fn latch_raster_compositor_transform(&mut self, compositor_id: u64) -> bool {
-        let contents_scale: f64 =
-            unsafe { msg_send![Retained::as_ptr(&self.host_layer) as Id, contentsScale] };
+        let contents_scale = self.host_layer.contentsScale();
         let samples = self.raster_compositor_presentation_samples.clone();
         let Some(compositor) = self.raster_compositor_layers.get_mut(&compositor_id) else {
             return false;
@@ -6832,16 +6812,9 @@ mod path_region_tests {
             buffers: Vec::new(),
         }));
         let mut renderer = MetalRenderer::new(pool, false);
-        unsafe {
-            let host_ptr = renderer.layer_ptr() as Id;
-            let metal_ptr = Retained::as_ptr(&renderer.layer) as Id;
-            let masks_to_bounds: bool = msg_send![host_ptr, masksToBounds];
-            let host_redraw: bool = msg_send![host_ptr, needsDisplayOnBoundsChange];
-            let metal_redraw: bool = msg_send![metal_ptr, needsDisplayOnBoundsChange];
-            assert!(masks_to_bounds);
-            assert!(host_redraw);
-            assert!(!metal_redraw);
-        }
+        assert!(renderer.host_layer.masksToBounds());
+        assert!(renderer.host_layer.needsDisplayOnBoundsChange());
+        assert!(!renderer.layer.needsDisplayOnBoundsChange());
 
         // Открытие 2560x1600, затем цикл сжатия/возврата 1280 -> 560 -> 1280 без смены drawableSize.
         renderer.update_drawable_size(size(DevicePixels(2560), DevicePixels(1600)));
@@ -6885,17 +6858,11 @@ mod path_region_tests {
 
         // Прозрачность синхронно обновляется на обоих слоях.
         renderer.update_transparency(true);
-        unsafe {
-            let host_opaque: bool = msg_send![renderer.layer_ptr() as Id, isOpaque];
-            assert!(!host_opaque);
-            assert!(!renderer.layer.isOpaque());
-        }
+        assert!(!renderer.host_layer.isOpaque());
+        assert!(!renderer.layer.isOpaque());
         renderer.update_transparency(false);
-        unsafe {
-            let host_opaque: bool = msg_send![renderer.layer_ptr() as Id, isOpaque];
-            assert!(host_opaque);
-            assert!(renderer.layer.isOpaque());
-        }
+        assert!(renderer.host_layer.isOpaque());
+        assert!(renderer.layer.isOpaque());
 
         // Выход из `presentsWithTransaction` сжимает backing до точного viewport_size.
         renderer.update_drawable_size(size(DevicePixels(1120), DevicePixels(1600)));
@@ -7053,19 +7020,26 @@ mod path_region_tests {
             "{differing} channels differ inside [0..{WIDTH}, 0..{HEIGHT}] of oversized 768x512 target"
         );
 
-        // Хвост вне [0..WIDTH, 0..HEIGHT] не должен затрагиваться ни clear, ни draw.
+        // Хвост вне [0..WIDTH, 0..HEIGHT] за пределами тайла TBDR (32x32) не затрагивается
+        // ни clear, ни draw; внутри граничного тайла scissor не пропускает примитивы.
         for (x, y) in [
             (WIDTH as usize, 0),
             (300, 50),
-            (0, HEIGHT as usize),
+            (0, (HEIGHT as usize).div_ceil(32) * 32),
             (BACKING_W - 1, BACKING_H - 1),
         ] {
             let pixel_offset = y * bytes_per_row + x * 4;
             assert_eq!(
                 &full_pixels[pixel_offset..pixel_offset + 4],
                 &[0x11, 0x22, 0x33, 0xFF],
-                "tail pixel ({x}, {y}) outside logical viewport was modified"
+                "tail pixel ({x}, {y}) outside logical viewport tile was modified"
             );
         }
+        let border_pixel_offset = (HEIGHT as usize) * bytes_per_row;
+        let border_pixel = &full_pixels[border_pixel_offset..border_pixel_offset + 4];
+        assert!(
+            border_pixel == [0x11, 0x22, 0x33, 0xFF] || border_pixel == [0, 0, 0, 0xFF],
+            "border pixel (0, {HEIGHT}) outside scissor unexpectedly received drawn geometry: {border_pixel:?}"
+        );
     }
 }
