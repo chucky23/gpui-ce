@@ -5,6 +5,18 @@ set -euo pipefail
 set -x
 "${CARGO:-cargo}" clippy "$@" --release --all-targets --all-features -- --deny warnings
 
+# На macOS `--all-features` включает `macos-blade`, который отключает компиляцию
+# основного Metal-бэкенда (`metal_renderer.rs`, `drawable_prefetch.rs`, Metal-ветки
+# в `window.rs`). Второй проход без `macos-blade` проверяет Metal-код с максимальным
+# набором совместимых фич; `runtime_shaders` не включаем, чтобы при наличии Metal
+# toolchain проверялась компиляция `shaders.metal` и ветка `metallib` (без него
+# `build.rs` сам переключается на `runtime_shaders`).
+if [[ "$(uname -s)" == "Darwin" ]]; then
+    "${CARGO:-cargo}" clippy "$@" --release --all-targets \
+        --features "frame-trace,testing-hooks,test-support,inspector,leak-detection,screen-capture" \
+        -- --deny warnings
+fi
+
 # If local, run other checks if we have the tools installed.
 if [[ -z "${GITHUB_ACTIONS+x}" ]]; then
     which cargo-machete >/dev/null 2>&1 || exit 0
