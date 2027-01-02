@@ -418,6 +418,14 @@ unsafe fn build_window_class(name: &'static CStr, superclass: &AnyClass) -> *con
             window_did_resize as extern "C" fn(&'static AnyObject, Sel, Id),
         );
         decl.add_method(
+            sel!(windowWillStartLiveResize:),
+            window_will_start_live_resize as extern "C" fn(&'static AnyObject, Sel, Id),
+        );
+        decl.add_method(
+            sel!(windowDidEndLiveResize:),
+            window_did_end_live_resize as extern "C" fn(&'static AnyObject, Sel, Id),
+        );
+        decl.add_method(
             sel!(windowDidChangeOcclusionState:),
             window_did_change_occlusion_state as extern "C" fn(&'static AnyObject, Sel, Id),
         );
@@ -811,6 +819,15 @@ struct MacWindowState {
     /// `Visible`, хотя окно уже показано и должно сразу запускать `CVDisplayLink`.
     awaiting_initial_occlusion: bool,
     missed_display_layer: bool,
+    /// Идёт интерактивное изменение размера окна мышью (`windowWillStartLiveResize:`..
+    /// `windowDidEndLiveResize:`): DisplayLink остановлен один раз на всё перетаскивание,
+    /// а кадры синхронно коммитятся в `CATransaction` через `display_layer`.
+    in_live_resize: bool,
+    /// `displayLayer:` пришёл вне live resize при работающем DisplayLink: переносим
+    /// гарантированный показ на ближайший такт `step()` без срыва 120 Гц.
+    display_layer_requested_present: bool,
+    /// Последний запрошенный программный размер окна, ожидающий применения на главном потоке.
+    pending_resize: Option<Size<Pixels>>,
     closed: Arc<AtomicBool>,
     /// Такт DisplayLink, переданный последнему запросу кадра из `step`. Повтор показа,
     /// отложенного из-за неготового drawable, относится к этому же такту.
@@ -973,6 +990,7 @@ impl MacWindowState {
         };
         if !should_start_display_link(
             closed,
+            self.in_live_resize,
             occlusion_visible,
             self.awaiting_initial_occlusion,
             window_visible,
@@ -1291,6 +1309,9 @@ impl MacWindow {
                 activated_least_once: false,
                 awaiting_initial_occlusion: show,
                 missed_display_layer: false,
+                in_live_resize: false,
+                display_layer_requested_present: false,
+                pending_resize: None,
                 closed: Arc::new(AtomicBool::new(false)),
                 #[cfg(feature = "frame-trace")]
                 last_requested_trace_display_tick: None,
@@ -1626,18 +1647,34 @@ impl PlatformWindow for MacWindow {
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
-        let this = self.0.lock();
-        let window = this.native_window;
-        let closed = this.closed.clone();
+        let mut this = self.0.lock();
+        if this.closed.load(Ordering::Acquire) {
+            return;
+        }
+        // Вызов `setContentSize:` синхронно входит в `setFrameSize:` -> `resize_callback`
+        // (`App::update_window_id`), когда `AppCell` уже заимствован изменяемо и окно изъято
+        // из `cx.windows`, поэтому откладываем его на следующий виток main queue с коалесцированием.
+        if !enqueue_pending_resize(&mut this.pending_resize, size) {
+            return;
+        }
+        let window_state = self.0.clone();
         this.executor
             .spawn(async move {
-                if_window_not_closed(closed, || unsafe {
+                let Some((window, size)) = ({
+                    let mut lock = window_state.lock();
+                    let closed = lock.closed.load(Ordering::Acquire);
+                    take_pending_resize(&mut lock.pending_resize, closed)
+                        .map(|size| (lock.native_window, size))
+                }) else {
+                    return;
+                };
+                unsafe {
                     let content_size = NSSize {
                         width: size.width.0 as f64,
                         height: size.height.0 as f64,
                     };
                     let _: () = msg_send![window, setContentSize: content_size];
-                });
+                }
             })
             .detach();
     }
@@ -3028,6 +3065,42 @@ extern "C" fn window_did_resize(this: &AnyObject, _: Sel, _: Id) {
     window_state.as_ref().lock().move_traffic_light();
 }
 
+extern "C" fn window_will_start_live_resize(this: &AnyObject, _: Sel, _: Id) {
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.lock();
+    if lock.closed.load(Ordering::Acquire) {
+        return;
+    }
+    lock.in_live_resize = true;
+    lock.display_layer_requested_present = false;
+    lock.stop_display_link();
+    #[cfg(not(feature = "macos-blade"))]
+    lock.renderer.set_presents_with_transaction(true);
+}
+
+extern "C" fn window_did_end_live_resize(this: &AnyObject, _: Sel, _: Id) {
+    let window_state = unsafe { get_window_state(this) };
+    let mut lock = window_state.lock();
+    if !lock.in_live_resize {
+        return;
+    }
+    lock.in_live_resize = false;
+    #[cfg(not(feature = "macos-blade"))]
+    {
+        // Переход `true -> false` в `MetalRenderer` одновременно возвращает асинхронный
+        // показ, праймит `DrawablePrefetcher` и сжимает лишний запас промежуточных текстур.
+        lock.renderer.set_presents_with_transaction(false);
+        lock.frame_waits_for_drawable = false;
+    }
+    #[cfg(feature = "frame-trace")]
+    {
+        lock.last_requested_trace_display_tick = None;
+    }
+    if !lock.closed.load(Ordering::Acquire) {
+        lock.start_display_link();
+    }
+}
+
 extern "C" fn window_will_enter_fullscreen(this: &AnyObject, _: Sel, _: Id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.as_ref().lock();
@@ -3143,7 +3216,7 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: I
             // нативных вкладок macOS, где AppKit меняет слои окон внутри CATransaction.
             // При обычной смене фокуса геометрия окна не меняется, и `activate_callback`
             // обновит кадр штатно по DisplayLink без остановки `CVDisplayLink` и ожидания GPU.
-            if lock.has_multiple_native_tabs() {
+            if lock.has_multiple_native_tabs() && !lock.in_live_resize {
                 if let Some(mut callback) = lock.request_frame_callback.take() {
                     #[cfg(not(feature = "macos-blade"))]
                     lock.renderer.set_presents_with_transaction(true);
@@ -3154,9 +3227,11 @@ extern "C" fn window_did_change_key_status(this: &AnyObject, selector: Sel, _: I
                     let mut lock = window_state.lock();
                     if !lock.closed.load(Ordering::Acquire) {
                         lock.request_frame_callback = Some(callback);
-                        #[cfg(not(feature = "macos-blade"))]
-                        lock.renderer.set_presents_with_transaction(false);
-                        lock.start_display_link();
+                        if !lock.in_live_resize {
+                            #[cfg(not(feature = "macos-blade"))]
+                            lock.renderer.set_presents_with_transaction(false);
+                            lock.start_display_link();
+                        }
                     }
                 }
             } else if !lock.closed.load(Ordering::Acquire) {
@@ -3202,6 +3277,9 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             lock.closed.store(true, Ordering::Release);
+            lock.in_live_resize = false;
+            lock.display_layer_requested_present = false;
+            lock.pending_resize = None;
             lock.stop_display_link();
             lock.request_frame_callback = None;
             (
@@ -3267,22 +3345,65 @@ extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: Id) {
     let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
-    if let Some(mut callback) = lock.request_frame_callback.take() {
-        #[cfg(not(feature = "macos-blade"))]
-        lock.renderer.set_presents_with_transaction(true);
-        lock.stop_display_link();
-        drop(lock);
-        callback(Default::default());
+    let closed = lock.closed.load(Ordering::Acquire);
+    let has_callback = lock.request_frame_callback.is_some();
+    let display_link_running = lock
+        .frame_source
+        .as_ref()
+        .is_some_and(WindowFrameSource::is_running);
+    let appkit_in_live_resize = if closed || lock.in_live_resize {
+        false
+    } else {
+        unsafe { msg_send![lock.native_window, inLiveResize] }
+    };
 
-        let mut lock = window_state.lock();
-        if !lock.closed.load(Ordering::Acquire) {
-            lock.request_frame_callback = Some(callback);
-            #[cfg(not(feature = "macos-blade"))]
-            lock.renderer.set_presents_with_transaction(false);
-            lock.start_display_link();
+    match display_layer_action(
+        closed,
+        has_callback,
+        lock.in_live_resize,
+        appkit_in_live_resize,
+        display_link_running,
+    ) {
+        DisplayLayerAction::Ignore => {}
+        DisplayLayerAction::MarkMissed => {
+            lock.missed_display_layer = true;
         }
-    } else if !lock.closed.load(Ordering::Acquire) {
-        lock.missed_display_layer = true;
+        DisplayLayerAction::DrawSyncInLiveResize => {
+            if let Some(mut callback) = lock.request_frame_callback.take() {
+                drop(lock);
+                callback(Default::default());
+
+                let mut lock = window_state.lock();
+                if !lock.closed.load(Ordering::Acquire) {
+                    lock.request_frame_callback = Some(callback);
+                }
+            }
+        }
+        DisplayLayerAction::DrawSyncOneShot => {
+            if let Some(mut callback) = lock.request_frame_callback.take() {
+                #[cfg(not(feature = "macos-blade"))]
+                lock.renderer.set_presents_with_transaction(true);
+                lock.stop_display_link();
+                drop(lock);
+                callback(Default::default());
+
+                let mut lock = window_state.lock();
+                if !lock.closed.load(Ordering::Acquire) {
+                    lock.request_frame_callback = Some(callback);
+                    if !lock.in_live_resize {
+                        #[cfg(not(feature = "macos-blade"))]
+                        lock.renderer.set_presents_with_transaction(false);
+                        lock.start_display_link();
+                    }
+                }
+            }
+        }
+        DisplayLayerAction::DeferToDisplayLink => {
+            // При программном `setContentSize:` и работающем DisplayLink не переключаем
+            // `presentsWithTransaction` и не перезапускаем `CVDisplayLink`: ближайший такт
+            // `step()` отрисует окно асинхронно без потери ритма 120 Гц.
+            lock.display_layer_requested_present = true;
+        }
     }
 }
 
@@ -3331,15 +3452,18 @@ extern "C" fn step(view: *mut c_void) {
     #[allow(unused_variables)]
     let waited_for_drawable = false;
 
+    let display_layer_requested_present = mem::take(&mut lock.display_layer_requested_present);
     #[cfg(not(feature = "macos-blade"))]
     let deferred_presentation = lock.renderer.take_deferred_presentation();
     #[cfg(feature = "macos-blade")]
     #[allow(unused_variables)]
     let deferred_presentation = false;
     #[cfg(not(feature = "macos-blade"))]
-    let require_presentation = lock.renderer.take_dropped_latest_frame() | deferred_presentation;
+    let require_presentation = lock.renderer.take_dropped_latest_frame()
+        | deferred_presentation
+        | display_layer_requested_present;
     #[cfg(feature = "macos-blade")]
-    let require_presentation = false;
+    let require_presentation = display_layer_requested_present;
     #[cfg(not(feature = "macos-blade"))]
     let presentation_would_block = lock.renderer.root_presentation_would_block();
     #[cfg(feature = "macos-blade")]
@@ -3917,15 +4041,61 @@ extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: Id) {
 
 fn should_start_display_link(
     closed: bool,
+    in_live_resize: bool,
     occlusion_visible: bool,
     awaiting_initial_occlusion: bool,
     window_visible: bool,
     window_miniaturized: bool,
 ) -> bool {
-    if closed {
+    if closed || in_live_resize {
         return false;
     }
     occlusion_visible || (awaiting_initial_occlusion && window_visible && !window_miniaturized)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DisplayLayerAction {
+    Ignore,
+    MarkMissed,
+    DrawSyncInLiveResize,
+    DrawSyncOneShot,
+    DeferToDisplayLink,
+}
+
+fn display_layer_action(
+    closed: bool,
+    has_callback: bool,
+    in_live_resize: bool,
+    appkit_in_live_resize: bool,
+    display_link_running: bool,
+) -> DisplayLayerAction {
+    if closed {
+        return DisplayLayerAction::Ignore;
+    }
+    if !has_callback {
+        return DisplayLayerAction::MarkMissed;
+    }
+    if in_live_resize {
+        return DisplayLayerAction::DrawSyncInLiveResize;
+    }
+    if appkit_in_live_resize || !display_link_running {
+        return DisplayLayerAction::DrawSyncOneShot;
+    }
+    DisplayLayerAction::DeferToDisplayLink
+}
+
+fn enqueue_pending_resize(pending_resize: &mut Option<Size<Pixels>>, size: Size<Pixels>) -> bool {
+    let should_schedule = pending_resize.is_none();
+    *pending_resize = Some(size);
+    should_schedule
+}
+
+fn take_pending_resize(
+    pending_resize: &mut Option<Size<Pixels>>,
+    closed: bool,
+) -> Option<Size<Pixels>> {
+    let size = pending_resize.take();
+    if closed { None } else { size }
 }
 
 #[cfg(test)]
@@ -3935,19 +4105,108 @@ mod idle_wake_tests {
     #[test]
     fn display_link_start_policy_handles_initial_show_occlusion_and_close() {
         // Только что открытое видимое окно запускает DisplayLink до первого `windowDidChangeOcclusionState:`.
-        assert!(should_start_display_link(false, false, true, true, false));
+        assert!(should_start_display_link(
+            false, false, false, true, true, false
+        ));
         // Скрытое (`show == false`) или свёрнутое окно не запускает DisplayLink.
         assert!(!should_start_display_link(
-            false, false, false, false, false
+            false, false, false, false, false, false
         ));
-        assert!(!should_start_display_link(false, false, true, false, false));
-        assert!(!should_start_display_link(false, false, true, true, true));
+        assert!(!should_start_display_link(
+            false, false, false, true, false, false
+        ));
+        assert!(!should_start_display_link(
+            false, false, false, true, true, true
+        ));
         // После первого `windowDidChangeOcclusionState:` решение полностью следует `occlusionState`.
-        assert!(!should_start_display_link(false, false, false, true, false));
-        assert!(should_start_display_link(false, true, false, true, false));
+        assert!(!should_start_display_link(
+            false, false, false, false, true, false
+        ));
+        assert!(should_start_display_link(
+            false, false, true, false, true, false
+        ));
+        // Во время интерактивного live resize DisplayLink не перезапускается даже при видимом окне.
+        assert!(!should_start_display_link(
+            false, true, true, false, true, false
+        ));
+        assert!(!should_start_display_link(
+            false, true, false, true, true, false
+        ));
         // Закрытое окно никогда не перезапускает DisplayLink (сохраняет фикс d2cacecbaa).
-        assert!(!should_start_display_link(true, true, false, true, false));
-        assert!(!should_start_display_link(true, false, true, true, false));
+        assert!(!should_start_display_link(
+            true, false, true, false, true, false
+        ));
+        assert!(!should_start_display_link(
+            true, false, false, true, true, false
+        ));
+    }
+
+    #[test]
+    fn display_layer_action_separates_programmatic_resize_live_resize_and_initial_frame() {
+        // Закрытое окно всегда игнорирует `displayLayer:`.
+        assert_eq!(
+            display_layer_action(true, false, false, false, false),
+            DisplayLayerAction::Ignore
+        );
+        assert_eq!(
+            display_layer_action(true, true, true, true, true),
+            DisplayLayerAction::Ignore
+        );
+
+        // До регистрации `on_request_frame` отмечаем пропущенный `displayLayer:`.
+        assert_eq!(
+            display_layer_action(false, false, false, false, false),
+            DisplayLayerAction::MarkMissed
+        );
+        assert_eq!(
+            display_layer_action(false, false, true, true, false),
+            DisplayLayerAction::MarkMissed
+        );
+
+        // Интерактивный live resize (`windowWillStartLiveResize:`): синхронный кадр без перезапуска DisplayLink.
+        assert_eq!(
+            display_layer_action(false, true, true, false, false),
+            DisplayLayerAction::DrawSyncInLiveResize
+        );
+        assert_eq!(
+            display_layer_action(false, true, true, true, false),
+            DisplayLayerAction::DrawSyncInLiveResize
+        );
+
+        // Первый кадр до запуска DisplayLink или `inLiveResize` без уведомления: одноразовый синхронный кадр.
+        assert_eq!(
+            display_layer_action(false, true, false, false, false),
+            DisplayLayerAction::DrawSyncOneShot
+        );
+        assert_eq!(
+            display_layer_action(false, true, false, true, true),
+            DisplayLayerAction::DrawSyncOneShot
+        );
+
+        // Программный `setContentSize:` при работающем DisplayLink: не срываем такт 120 Гц.
+        assert_eq!(
+            display_layer_action(false, true, false, false, true),
+            DisplayLayerAction::DeferToDisplayLink
+        );
+    }
+
+    #[test]
+    fn pending_resize_coalesces_bursts_and_drops_on_close() {
+        let mut pending = None;
+        let first = size(px(800.), px(600.));
+        let second = size(px(900.), px(600.));
+        let third = size(px(1024.), px(768.));
+
+        assert!(enqueue_pending_resize(&mut pending, first));
+        assert!(!enqueue_pending_resize(&mut pending, second));
+        assert_eq!(take_pending_resize(&mut pending, false), Some(second));
+        assert_eq!(take_pending_resize(&mut pending, false), None);
+
+        // После снятия задачи новый `resize` снова планирует применение.
+        assert!(enqueue_pending_resize(&mut pending, third));
+        // После закрытия окна отложенный `setContentSize:` не выполняется.
+        assert_eq!(take_pending_resize(&mut pending, true), None);
+        assert!(pending.is_none());
     }
 
     // Без окна: проверяет селекторы и передачу CAFrameRateRange, на которых опыт упал бы ночью.
