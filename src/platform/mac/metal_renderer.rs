@@ -363,8 +363,57 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 // Use 4x MSAA, all devices support it.
 // https://developer.apple.com/documentation/metal/mtldevice/1433355-supportstexturesamplecount
 const PATH_SAMPLE_COUNT: u32 = 4;
+/// Шаг квантования промежуточных текстур путей в пикселях устройства.
+const PATH_INTERMEDIATE_QUANTUM: i32 = 256;
+/// Предел стороны текстуры Metal при квантовании вверх.
+const MAX_PATH_INTERMEDIATE_DIMENSION: i32 = 16_384;
+/// Сколько кадров без ресайза выдерживаем до сброса избыточной промежуточной текстуры путей.
+const PATH_INTERMEDIATE_SHRINK_IDLE_FRAMES: u64 = 120;
 /// Сколько раз подряд показывать заново сцену, чей последний drawable Metal отбросил.
 const MAX_DROPPED_FRAME_REPRESENTS: u64 = 3;
+
+fn pack_drawable_size(width: usize, height: usize) -> u64 {
+    ((width as u64) << 32) | (height as u64 & u64::from(u32::MAX))
+}
+
+fn unpack_drawable_size(packed: u64) -> (usize, usize) {
+    ((packed >> 32) as usize, (packed as u32) as usize)
+}
+
+fn quantize_path_intermediate_dimension(dimension: i32) -> i32 {
+    if dimension <= 0 {
+        return 0;
+    }
+    let quantized = dimension
+        .saturating_add(PATH_INTERMEDIATE_QUANTUM - 1)
+        .saturating_div(PATH_INTERMEDIATE_QUANTUM)
+        .saturating_mul(PATH_INTERMEDIATE_QUANTUM);
+    if dimension <= MAX_PATH_INTERMEDIATE_DIMENSION {
+        quantized.min(MAX_PATH_INTERMEDIATE_DIMENSION)
+    } else {
+        dimension
+    }
+}
+
+fn quantize_path_intermediate_size(required: Size<DevicePixels>) -> Option<Size<DevicePixels>> {
+    let width = quantize_path_intermediate_dimension(required.width.0);
+    let height = quantize_path_intermediate_dimension(required.height.0);
+    (width > 0 && height > 0).then_some(size(DevicePixels(width), DevicePixels(height)))
+}
+
+fn path_intermediate_should_shrink(
+    allocated: Size<DevicePixels>,
+    reference_viewport: Size<DevicePixels>,
+) -> bool {
+    let Some(target) = quantize_path_intermediate_size(reference_viewport) else {
+        return true;
+    };
+    let allocated_area =
+        u64::from(allocated.width.0.max(0) as u32) * u64::from(allocated.height.0.max(0) as u32);
+    let target_area =
+        u64::from(target.width.0.max(0) as u32) * u64::from(target.height.0.max(0) as u32);
+    allocated_area > target_area.saturating_mul(2)
+}
 
 /// Очередь показа корневого слоя: порядковые номера отправленных кадров и последнего, чей
 /// drawable Metal показал или отбросил. Metal показывает drawable по порядку, поэтому итог
@@ -792,6 +841,9 @@ pub(crate) struct MetalRenderer {
     /// Заранее взятые drawable основного слоя (по умолчанию; `GPUI_ASYNC_DRAWABLE=0` отключает). `None` — прежний
     /// режим: `nextDrawable` блокирует главный поток.
     drawable_prefetcher: Option<DrawablePrefetcher<AssertSend<Retained<MetalDrawable>>>>,
+    /// Ожидаемый размер drawable (`width << 32 | height`), обновляется при `update_drawable_size`
+    /// и проверяется фоновым потоком предвыборки при смене поколения.
+    expected_drawable_size: Arc<AtomicU64>,
     /// Показ отложен, потому что drawable не был готов. Сцена остаётся в окне, показ
     /// повторяет такт DisplayLink или сигнал готовности.
     deferred_presentation: bool,
@@ -815,6 +867,7 @@ pub(crate) struct MetalRenderer {
     path_intermediate_texture: Option<Retained<MtlTexture>>,
     path_intermediate_msaa_texture: Option<Retained<MtlTexture>>,
     path_sample_count: u32,
+    last_resize_frame: u64,
     /// Тесты сравнивают проходы путей с эталонными: по всему кадру и с прежним копированием.
     #[cfg(test)]
     reference_path_passes: bool,
@@ -1117,6 +1170,7 @@ impl MetalRenderer {
             is_unified_memory,
             presents_with_transaction: false,
             drawable_prefetcher: None,
+            expected_drawable_size: Arc::new(AtomicU64::new(0)),
             deferred_presentation: false,
             command_queue,
             paths_rasterization_pipeline_state,
@@ -1138,6 +1192,7 @@ impl MetalRenderer {
             path_intermediate_texture: None,
             path_intermediate_msaa_texture: None,
             path_sample_count: PATH_SAMPLE_COUNT,
+            last_resize_frame: 0,
             #[cfg(test)]
             reference_path_passes: false,
             raster_textures: HashMap::new(),
@@ -1335,10 +1390,27 @@ impl MetalRenderer {
         if !async_drawable_enabled() || self.drawable_prefetcher.is_some() {
             return;
         }
+        let current_size = self.layer.drawableSize();
+        let initial_width = current_size.width.ceil().max(0.) as usize;
+        let initial_height = current_size.height.ceil().max(0.) as usize;
+        self.expected_drawable_size.store(
+            pack_drawable_size(initial_width, initial_height),
+            Ordering::Release,
+        );
         let layer = AssertSend(self.layer.clone());
-        match DrawablePrefetcher::spawn(
+        let expected_drawable_size = self.expected_drawable_size.clone();
+        match DrawablePrefetcher::spawn_validated(
             "gpui-drawable-prefetch",
             move || autoreleasepool(|_| layer.nextDrawable().map(AssertSend)),
+            move |drawable: &AssertSend<Retained<MetalDrawable>>| {
+                let (expected_width, expected_height) =
+                    unpack_drawable_size(expected_drawable_size.load(Ordering::Acquire));
+                let texture = drawable.texture();
+                expected_width > 0
+                    && expected_height > 0
+                    && texture.width() == expected_width
+                    && texture.height() == expected_height
+            },
             notify_ready,
         ) {
             Ok(prefetcher) => self.drawable_prefetcher = Some(prefetcher),
@@ -1372,38 +1444,93 @@ impl MetalRenderer {
     }
 
     pub fn set_presents_with_transaction(&mut self, presents_with_transaction: bool) {
+        let was_transaction = self.presents_with_transaction;
         self.presents_with_transaction = presents_with_transaction;
         self.layer
             .setPresentsWithTransaction(presents_with_transaction);
+        if was_transaction && !presents_with_transaction {
+            // Выход из синхронного режима (`windowDidEndLiveResize:` / одноразовый `displayLayer:`):
+            // сжимаем избыточный запас промежуточных текстур путей и запускаем фоновую предвыборку
+            // под итоговый размер, чтобы первый такт DisplayLink не ждал `nextDrawable`.
+            let drawable_size = self.layer.drawableSize();
+            let width = drawable_size.width.ceil().max(0.) as i32;
+            let height = drawable_size.height.ceil().max(0.) as i32;
+            self.shrink_path_intermediate_if_oversized(size(
+                DevicePixels(width),
+                DevicePixels(height),
+            ));
+            if width > 0
+                && height > 0
+                && let Some(prefetcher) = &self.drawable_prefetcher
+            {
+                prefetcher.prefetch_if_idle();
+            }
+        }
     }
 
     pub fn update_drawable_size(&mut self, size: Size<DevicePixels>) {
+        let width = size.width.0.max(0) as usize;
+        let height = size.height.0.max(0) as usize;
         let drawable_size = CGSize {
-            width: size.width.0 as f64,
-            height: size.height.0 as f64,
+            width: width as f64,
+            height: height as f64,
         };
-        self.layer.setDrawableSize(drawable_size);
-        let device_pixels_size = Size {
-            width: DevicePixels(drawable_size.width as i32),
-            height: DevicePixels(drawable_size.height as i32),
-        };
-        self.update_path_intermediate_textures(device_pixels_size);
-    }
+        let current_size = self.layer.drawableSize();
+        let size_changed = current_size.width != drawable_size.width
+            || current_size.height != drawable_size.height;
+        if size_changed {
+            self.layer.setDrawableSize(drawable_size);
+        }
+        self.expected_drawable_size
+            .store(pack_drawable_size(width, height), Ordering::Release);
 
-    fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
-        // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
-        // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.
+        // Нулевой размер встречается до первого layout окна; нулевые текстуры вызывают SIGABRT.
         // https://github.com/zed-industries/zed/issues/36229
-        if size.width.0 <= 0 || size.height.0 <= 0 {
+        if width == 0 || height == 0 {
             self.path_intermediate_texture = None;
             self.path_intermediate_msaa_texture = None;
+            if let Some(prefetcher) = &self.drawable_prefetcher {
+                prefetcher.invalidate_target(|_| false, false);
+            }
             return;
         }
 
-        (
-            self.path_intermediate_texture,
-            self.path_intermediate_msaa_texture,
-        ) = self.allocate_path_intermediate_textures(size);
+        if size_changed {
+            self.last_resize_frame = self.frame_index;
+            if let Some(prefetcher) = &self.drawable_prefetcher {
+                let prefetch_next = !self.presents_with_transaction;
+                prefetcher.invalidate_target(
+                    |drawable: &AssertSend<Retained<MetalDrawable>>| {
+                        let texture = drawable.texture();
+                        texture.width() == width && texture.height() == height
+                    },
+                    prefetch_next,
+                );
+            }
+        }
+    }
+
+    fn shrink_path_intermediate_if_oversized(&mut self, reference_viewport: Size<DevicePixels>) {
+        let Some(allocated) = self.path_intermediate_texture.as_ref() else {
+            return;
+        };
+        let allocated_size = size(
+            DevicePixels(allocated.width() as i32),
+            DevicePixels(allocated.height() as i32),
+        );
+        if path_intermediate_should_shrink(allocated_size, reference_viewport) {
+            self.path_intermediate_texture = None;
+            self.path_intermediate_msaa_texture = None;
+        }
+    }
+
+    fn maybe_shrink_path_intermediate_textures(&mut self, viewport_size: Size<DevicePixels>) {
+        if self.frame_index.saturating_sub(self.last_resize_frame)
+            < PATH_INTERMEDIATE_SHRINK_IDLE_FRAMES
+        {
+            return;
+        }
+        self.shrink_path_intermediate_if_oversized(viewport_size);
     }
 
     pub fn update_transparency(&self, transparent: bool) {
@@ -1578,6 +1705,7 @@ impl MetalRenderer {
             size: viewport_size,
             origin: point(ScaledPixels(0.), ScaledPixels(0.)),
         };
+        self.maybe_shrink_path_intermediate_textures(viewport_size);
         #[cfg(feature = "frame-trace")]
         let frame_trace_detailed = crate::frame_trace::is_detailed_enabled();
         #[cfg(feature = "frame-trace")]
@@ -2687,16 +2815,28 @@ impl MetalRenderer {
         instance_offset: &mut usize,
         clear_alpha: f64,
     ) -> Result<()> {
-        // A raster resample batch normally contains only cached tile primitives. Allocating a
-        // full-size color target plus a 4× MSAA target for every such deferred command buffer
-        // needlessly multiplies transient GPU memory and delays exact-zoom completion.
-        let (path_intermediate, path_intermediate_msaa) = if scene_needs_path_intermediate(scene) {
-            self.path_textures_for_viewport(viewport.size)
-        } else {
-            (None, None)
-        };
-
         let path_plan = self.plan_path_passes(scene, viewport);
+        let required_path_size =
+            path_plan
+                .passes
+                .iter()
+                .fold((0i32, 0i32), |(max_width, max_height), pass| {
+                    (
+                        max_width.max(pass.area.width as i32),
+                        max_height.max(pass.area.height as i32),
+                    )
+                });
+        // Выделяем промежуточные текстуры путей лениво и с квантованием вверх: сцены без путей
+        // и шаги ресайза в пределах уже выделенной текстуры не пересоздают GPU-ресурсы.
+        let (path_intermediate, path_intermediate_msaa) =
+            if required_path_size.0 > 0 && required_path_size.1 > 0 {
+                self.ensure_path_intermediate_textures(size(
+                    DevicePixels(required_path_size.0),
+                    DevicePixels(required_path_size.1),
+                ))
+            } else {
+                (None, None)
+            };
         // Первый проход путей идёт до основного: пакеты, которым он подходит, наносятся на кадр
         // без разрыва основного прохода.
         let mut rasterized_path_passes = 0;
@@ -3112,24 +3252,51 @@ impl MetalRenderer {
         Ok(())
     }
 
-    fn path_textures_for_viewport(
-        &self,
-        size: Size<DevicePixels>,
+    fn ensure_path_intermediate_textures(
+        &mut self,
+        required: Size<DevicePixels>,
     ) -> (Option<Retained<MtlTexture>>, Option<Retained<MtlTexture>>) {
-        if self
-            .path_intermediate_texture
-            .as_ref()
-            .is_some_and(|texture| {
-                texture.width() == size.width.0.max(0) as usize
-                    && texture.height() == size.height.0.max(0) as usize
-            })
+        let required_width = required.width.0.max(0) as usize;
+        let required_height = required.height.0.max(0) as usize;
+        if required_width == 0 || required_height == 0 {
+            return (None, None);
+        }
+        if let Some(existing) = &self.path_intermediate_texture
+            && existing.width() >= required_width
+            && existing.height() >= required_height
+            && (self.path_sample_count <= 1
+                || self
+                    .path_intermediate_msaa_texture
+                    .as_ref()
+                    .is_some_and(|msaa| {
+                        msaa.width() == existing.width() && msaa.height() == existing.height()
+                    }))
         {
             return (
                 self.path_intermediate_texture.clone(),
                 self.path_intermediate_msaa_texture.clone(),
             );
         }
-        self.allocate_path_intermediate_textures(size)
+        // Расширяем кэш монотонно по каждой оси, чтобы рост по ширине не сжимал уже
+        // выделенную высоту (и не провоцировал лишние переаллокации при ресайзе).
+        let existing_width = self
+            .path_intermediate_texture
+            .as_ref()
+            .map_or(0, |texture| texture.width() as i32);
+        let existing_height = self
+            .path_intermediate_texture
+            .as_ref()
+            .map_or(0, |texture| texture.height() as i32);
+        let Some(quantized) = quantize_path_intermediate_size(size(
+            DevicePixels(required.width.0.max(existing_width)),
+            DevicePixels(required.height.0.max(existing_height)),
+        )) else {
+            return (None, None);
+        };
+        let (intermediate, msaa) = self.allocate_path_intermediate_textures(quantized);
+        self.path_intermediate_texture = intermediate.clone();
+        self.path_intermediate_msaa_texture = msaa.clone();
+        (intermediate, msaa)
     }
 
     fn allocate_path_intermediate_textures(
@@ -6097,5 +6264,184 @@ mod path_region_tests {
             "unexpected reason: {}",
             structured.reason
         );
+    }
+
+    #[test]
+    fn path_intermediate_quantization_and_shrink_policy() {
+        assert_eq!(
+            quantize_path_intermediate_size(size(DevicePixels(0), DevicePixels(100))),
+            None
+        );
+        assert_eq!(
+            quantize_path_intermediate_size(size(DevicePixels(1), DevicePixels(1))),
+            Some(size(DevicePixels(256), DevicePixels(256)))
+        );
+        assert_eq!(
+            quantize_path_intermediate_size(size(DevicePixels(256), DevicePixels(257))),
+            Some(size(DevicePixels(256), DevicePixels(512)))
+        );
+        assert_eq!(
+            quantize_path_intermediate_size(size(DevicePixels(16_300), DevicePixels(16_384))),
+            Some(size(DevicePixels(16_384), DevicePixels(16_384)))
+        );
+        assert!(!path_intermediate_should_shrink(
+            size(DevicePixels(512), DevicePixels(512)),
+            size(DevicePixels(256), DevicePixels(512)),
+        ));
+        assert!(path_intermediate_should_shrink(
+            size(DevicePixels(1024), DevicePixels(512)),
+            size(DevicePixels(256), DevicePixels(512)),
+        ));
+        assert!(path_intermediate_should_shrink(
+            size(DevicePixels(512), DevicePixels(512)),
+            size(DevicePixels(0), DevicePixels(512)),
+        ));
+    }
+
+    #[test]
+    fn path_intermediate_lazy_quantized_grow_and_shrink_lifecycle() {
+        if MTLCreateSystemDefaultDevice().is_none() {
+            return;
+        }
+        let pool = Arc::new(Mutex::new(InstanceBufferPool {
+            buffer_size: 4 * 1024 * 1024,
+            buffers: Vec::new(),
+        }));
+        let mut renderer = MetalRenderer::new(pool, false);
+        assert!(renderer.path_intermediate_texture.is_none());
+
+        // Смена размера без путей не выделяет промежуточные текстуры.
+        renderer.update_drawable_size(size(DevicePixels(2560), DevicePixels(1600)));
+        assert!(renderer.path_intermediate_texture.is_none());
+
+        let mut empty_scene = Scene::default();
+        empty_scene.insert_primitive(translucent_quad(0., 0., 50., 50.));
+        empty_scene.finish();
+        let _ = render(&mut renderer, &empty_scene);
+        assert!(renderer.path_intermediate_texture.is_none());
+
+        // Первый кадр с путями выделяет квантованный буфер (256x256 для 160x120).
+        let scene = scene_with_crossing_batches();
+        let _ = render(&mut renderer, &scene);
+        let allocated_texture = renderer
+            .path_intermediate_texture
+            .as_ref()
+            .expect("path intermediate texture must be allocated lazily");
+        assert_eq!(
+            (allocated_texture.width(), allocated_texture.height()),
+            (256, 256)
+        );
+        let allocated_ptr = Retained::as_ptr(allocated_texture);
+
+        // Шаги ресайза не пересоздают уже выделенную текстуру.
+        renderer.update_drawable_size(size(DevicePixels(1280), DevicePixels(800)));
+        renderer.update_drawable_size(size(DevicePixels(560), DevicePixels(800)));
+        let _ = render(&mut renderer, &scene);
+        let reused_ptr = Retained::as_ptr(
+            renderer
+                .path_intermediate_texture
+                .as_ref()
+                .expect("texture must be reused"),
+        );
+        assert_eq!(allocated_ptr, reused_ptr);
+
+        // Монотонное расширение до большей текстуры (768x512) и проверка отложенного shrink.
+        let (big, big_msaa) = renderer
+            .allocate_path_intermediate_textures(size(DevicePixels(768), DevicePixels(512)));
+        renderer.path_intermediate_texture = big;
+        renderer.path_intermediate_msaa_texture = big_msaa;
+        renderer.frame_index = 10;
+        renderer.update_drawable_size(size(DevicePixels(200), DevicePixels(200)));
+        renderer.frame_index = 10 + PATH_INTERMEDIATE_SHRINK_IDLE_FRAMES - 1;
+        renderer
+            .maybe_shrink_path_intermediate_textures(size(DevicePixels(200), DevicePixels(200)));
+        assert!(renderer.path_intermediate_texture.is_some());
+
+        renderer.frame_index = 10 + PATH_INTERMEDIATE_SHRINK_IDLE_FRAMES;
+        renderer
+            .maybe_shrink_path_intermediate_textures(size(DevicePixels(200), DevicePixels(200)));
+        assert!(renderer.path_intermediate_texture.is_none());
+        assert!(renderer.path_intermediate_msaa_texture.is_none());
+
+        // Выход из `presentsWithTransaction` сразу сжимает избыточную текстуру (> 2x площади).
+        let (big, big_msaa) = renderer
+            .allocate_path_intermediate_textures(size(DevicePixels(768), DevicePixels(512)));
+        renderer.path_intermediate_texture = big;
+        renderer.path_intermediate_msaa_texture = big_msaa;
+        renderer.set_presents_with_transaction(true);
+        renderer.set_presents_with_transaction(false);
+        assert!(renderer.path_intermediate_texture.is_none());
+        assert!(renderer.path_intermediate_msaa_texture.is_none());
+    }
+
+    #[test]
+    fn oversized_dirty_path_intermediate_renders_identically_to_exact_size() {
+        if MTLCreateSystemDefaultDevice().is_none() {
+            return;
+        }
+        let pool = Arc::new(Mutex::new(InstanceBufferPool {
+            buffer_size: 4 * 1024 * 1024,
+            buffers: Vec::new(),
+        }));
+        let mut renderer = MetalRenderer::new(pool, false);
+
+        for (name, scene) in [
+            ("crossing", scene_with_crossing_batches()),
+            ("shared", scene_with_shared_pass()),
+        ] {
+            // Эталон: текстура ровно по размеру viewport (160x120) и полные проходы.
+            let (exact, exact_msaa) = renderer.allocate_path_intermediate_textures(size(
+                DevicePixels(WIDTH),
+                DevicePixels(HEIGHT),
+            ));
+            renderer.path_intermediate_texture = exact;
+            renderer.path_intermediate_msaa_texture = exact_msaa;
+            renderer.reference_path_passes = true;
+            let reference = render(&mut renderer, &scene);
+
+            // Некратная степени двойки увеличенная текстура (768x512), целиком залитая ярким
+            // мусором (magenta) до рендера в меньший viewport 160x120.
+            let (oversized, oversized_msaa) = renderer
+                .allocate_path_intermediate_textures(size(DevicePixels(768), DevicePixels(512)));
+            let dirty_texture = oversized
+                .as_ref()
+                .expect("oversized path intermediate texture");
+            let clear_command_buffer = renderer
+                .command_queue
+                .commandBuffer()
+                .expect("command buffer for dirty fill");
+            let clear_pass = MTLRenderPassDescriptor::new();
+            let attachment = unsafe { clear_pass.colorAttachments().objectAtIndexedSubscript(0) };
+            attachment.setTexture(Some(dirty_texture));
+            attachment.setLoadAction(MTLLoadAction::Clear);
+            attachment.setStoreAction(MTLStoreAction::Store);
+            attachment.setClearColor(MTLClearColor {
+                red: 1.0,
+                green: 0.0,
+                blue: 1.0,
+                alpha: 1.0,
+            });
+            let clear_encoder = clear_command_buffer
+                .renderCommandEncoderWithDescriptor(&clear_pass)
+                .expect("encoder for dirty fill");
+            clear_encoder.endEncoding();
+            clear_command_buffer.commit();
+            clear_command_buffer.waitUntilCompleted();
+
+            renderer.path_intermediate_texture = oversized;
+            renderer.path_intermediate_msaa_texture = oversized_msaa;
+            renderer.reference_path_passes = false;
+            let candidate = render(&mut renderer, &scene);
+
+            let differing = reference
+                .iter()
+                .zip(&candidate)
+                .filter(|(reference, candidate)| reference != candidate)
+                .count();
+            assert_eq!(
+                differing, 0,
+                "{name}: {differing} channels differ when rendering from oversized dirty 768x512 intermediate texture"
+            );
+        }
     }
 }

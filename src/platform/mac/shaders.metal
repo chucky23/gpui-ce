@@ -841,8 +841,10 @@ vertex PathSpriteVertexOutput path_sprite_vertex(
       to_device_position(unit_vertex, sprite.bounds, viewport);
 
   float2 screen_position = float2(sprite.bounds.origin.x, sprite.bounds.origin.y) + unit_vertex * float2(sprite.bounds.size.width, sprite.bounds.size.height);
-  float2 texture_coords = (screen_position - float2(viewport->origin.x, viewport->origin.y) -
-    *intermediate_origin) / float2(viewport->size.width, viewport->size.height);
+  // Пиксельные координаты внутри области прохода не зависят от размера промежуточной
+  // текстуры, поэтому квантованная текстура большего размера не искажает сэмплинг.
+  float2 texture_coords = screen_position - float2(viewport->origin.x, viewport->origin.y) -
+    *intermediate_origin;
 
   return PathSpriteVertexOutput{
     device_position,
@@ -854,7 +856,10 @@ fragment float4 path_sprite_fragment(
   PathSpriteVertexOutput input [[stage_in]],
   texture2d<float> intermediate_texture [[texture(SpriteInputIndex_AtlasTexture)]]
 ) {
-  constexpr sampler intermediate_texture_sampler(mag_filter::linear, min_filter::linear);
+  constexpr sampler intermediate_texture_sampler(
+      coord::pixel,
+      address::clamp_to_edge,
+      filter::nearest);
   return intermediate_texture.sample(intermediate_texture_sampler, input.texture_coords);
 }
 
